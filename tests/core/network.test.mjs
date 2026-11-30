@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openNetwork } from '../../core/network.mjs';
+import { DatabaseSync } from '../../core/sqlite.mjs';
+import { spawnSync } from 'node:child_process';
 
 const tmpDb = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'network-')), 'net.db');
 const clock = (iso) => { let t = new Date(iso).getTime(); const f = () => new Date(t); f.advance = (ms) => { t += ms; }; return f; };
@@ -137,4 +139,32 @@ test('超過 keepDays 的事件開檔時刪掉，承諾留著', () => {
   assert.equal(n2.recent({ sinceMs: 365 * 24 * 3600e3 }).length, 0);
   assert.equal(n2.openPromises({}).length, 1);
   n2.close();
+});
+
+test('唯一索引擋下另一個連線繞過檢查的重複承諾', () => {
+  const dbPath = tmpDb();
+  const net = openNetwork({ dbPath });
+  net.promise({ by: '助手', person: { name: '小明' }, task: '試玩', target: '作品甲', summary: 's' });
+  const raw = new DatabaseSync(dbPath);
+  const ins = (id) => raw.prepare("INSERT INTO promises(id, at, by, person_name, task, target) VALUES (?, 'x', '助手', '小明', '試玩', '作品甲')").run(id);
+  assert.throws(() => ins('dup'), /UNIQUE/);
+  raw.prepare("UPDATE promises SET status = '已完成'").run();
+  ins('again'); // 舊的結掉後可再開一筆
+  raw.close();
+  net.close();
+});
+
+test('多個程序同時下同一個承諾只留一筆', () => {
+  const dbPath = tmpDb();
+  openNetwork({ dbPath }).close();
+  const mod = new URL('../../core/network.mjs', import.meta.url).href;
+  const code = `import { openNetwork } from ${JSON.stringify(mod)};
+    const n = openNetwork({ dbPath: process.argv[1] });
+    for (let i = 0; i < 20; i++) n.promise({ by: '助手', person: { name: '小明' }, task: 't' + i, summary: 's' });
+    n.close();`;
+  const procs = Array.from({ length: 4 }, () => spawnSync(process.execPath, ['--input-type=module', '-e', code, dbPath], { encoding: 'utf8' }));
+  for (const p of procs) assert.equal(p.status, 0, p.stderr);
+  const net = openNetwork({ dbPath });
+  assert.equal(net.openPromises({}).length, 20);
+  net.close();
 });

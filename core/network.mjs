@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS promises(
   work_id TEXT NOT NULL DEFAULT '', audience TEXT NOT NULL DEFAULT 'public', summary TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '未完成', settled_at TEXT, reason TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS promises_work ON promises(work_id);
+CREATE UNIQUE INDEX IF NOT EXISTS promises_one_open ON promises(task, target, COALESCE(person_id, 'n:' || COALESCE(person_name, ''))) WHERE status = '未完成';
 `;
 
 function checkAudience(a) {
@@ -109,16 +110,24 @@ export function openNetwork({ dbPath, now = () => new Date(), staleMinutes = { d
   function promise({ by, person = {}, task, target = '', sourceId = '', workId = '', audience = 'public', summary }) {
     checkAudience(audience);
     if (!by || !task) throw new Error('promise 需要 by 與 task');
-    const same = person.id != null
-      ? db.prepare("SELECT id FROM promises WHERE status = '未完成' AND task = ? AND target = ? AND person_id = ? LIMIT 1").get(task, target, person.id)
-      : db.prepare("SELECT id FROM promises WHERE status = '未完成' AND task = ? AND target = ? AND person_id IS NULL AND person_name IS ? LIMIT 1").get(task, target, person.name ?? null);
-    if (same) return { id: same.id, already: true };
-    const id = ulid();
-    db.prepare(`INSERT INTO promises(id, at, by, person_id, person_name, person_uid, task, target, source_id, work_id, audience, summary)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      id, iso(), by, person.id ?? null, person.name ?? null, person.uid ?? null,
-      task, target, sourceId, workId, audience, summary ?? '');
-    return { id, already: false };
+    // 多個程序共用一個檔：檢查與寫入放在同一個立即交易裡，再加唯一索引當最後防線
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const same = person.id != null
+        ? db.prepare("SELECT id FROM promises WHERE status = '未完成' AND task = ? AND target = ? AND person_id = ? LIMIT 1").get(task, target, person.id)
+        : db.prepare("SELECT id FROM promises WHERE status = '未完成' AND task = ? AND target = ? AND person_id IS NULL AND person_name IS ? LIMIT 1").get(task, target, person.name ?? null);
+      if (same) { db.exec('COMMIT'); return { id: same.id, already: true }; }
+      const id = ulid();
+      db.prepare(`INSERT INTO promises(id, at, by, person_id, person_name, person_uid, task, target, source_id, work_id, audience, summary)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id, iso(), by, person.id ?? null, person.name ?? null, person.uid ?? null,
+        task, target, sourceId, workId, audience, summary ?? '');
+      db.exec('COMMIT');
+      return { id, already: false };
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
   }
 
   function settle({ id, workId } = {}, status, reason = '') {
