@@ -14,6 +14,9 @@ try {
   process.emitWarning = origEmit;
 }
 
+// 共用已載入（且壓掉警告）的 DatabaseSync，讓其他模組（如網路）不必重複這段載入。
+export { DatabaseSync };
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT);

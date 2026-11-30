@@ -136,6 +136,29 @@ npx github:yazelin/mycelium sync
 
 已知限制：人物名稱、摘要與合併視為公開資訊。私下得知的同一人關係，請用 `person:` 標籤的事實來記，不要寫進人物摘要或合併。
 
+### 網路：記自己做過、答應過的事
+
+網路（`core/network.mjs`）是另一個獨立的小資料庫，讓同一個 AI 的多個程序知道彼此做過什麼、答應過什麼。它用自己的 sqlite 檔，不走操作紀錄、不同步，也不改記憶的資料表。事件記「排隊、開始、完成、失敗、取消、中斷」，承諾記「答應了誰什麼事」，同一個人同一件事只會有一筆未完成的承諾。兩者都帶可見範圍標籤，規則與記憶相同，查詢時沒帶標籤就只看得到 `public`。事件預設保留 90 天，承諾不會被清掉。
+
+```js
+import { openNetwork } from './core/network.mjs';
+
+const net = openNetwork({ dbPath: './network.db', staleMinutes: { 試玩: 60, default: 30 } });
+
+// 小明請助手試玩，先記下承諾
+const { id } = net.promise({ by: '助手', person: { name: '小明' }, task: '試玩', target: '作品甲', summary: '答應小明試玩作品甲' });
+
+// 開始做，別的程序問「現在有誰在忙什麼」就查得到；超過時限沒結束會標 stale
+const workId = net.begin({ actor: '助手', task: '試玩', target: '作品甲', person: { name: '小明' }, summary: '試玩作品甲' });
+net.inProgress({});
+
+// 做完：沿用開始那筆的資料，再把承諾結掉
+net.end(workId, '完成', { summary: '試玩完了' });
+net.settle({ id }, '已完成');
+net.done({ task: '試玩', target: '作品甲' }); // { count: 1, last: ... }
+net.close();
+```
+
 ### English summary
 
 The memory core is a zero-dependency (Node 22.13+) relational memory for AI agents: people, events and things, with relations that change over time. Everything stays on your own machine, in a SQLite cache rebuilt from append-only JSONL operation logs. Each device appends only to its own `ops/<device>.jsonl`, so syncing through git never conflicts. Facts carry an `audience` label (`public`, `person:<id>`, `group:`, `role:`), and recall requires the caller's audiences. A narrower audience can never supersede or invalidate a broader fact (only the same audience or `public` can). `person:` labels match exactly and do not follow merges; use the id bound to the handle. Entity names, summaries and merges are treated as public. Run it with `npx github:yazelin/mycelium <command>` and connect Claude Code with `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`.
