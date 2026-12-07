@@ -80,14 +80,38 @@ function cleanFact(store, f, isVisible) {
 }
 
 // 取出某空間所有可見的事實（並丟掉內容引用了不可見事實的那些）。
-function visibleFacts(store, space, isVisible) {
+// subjects：只要這些主體 id 的事實（走主體索引，不掃整個空間）。
+function visibleFacts(store, space, isVisible, subjects) {
   const sp = spaceRow(store, space);
-  return all(store, 'SELECT * FROM facts WHERE space = ?', space).filter((f) => {
+  const rows = subjects
+    ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
+    : all(store, 'SELECT * FROM facts WHERE space = ?', space);
+  return rows.filter((f) => {
     if (!isVisible(f)) return false;
     if (!timeKnown(store, sp, f, ['valid_from', 'valid_to'])) return false;
     if (f.object_fact && !renderObject(store, f, isVisible).ok) return false;
     return true;
   }).map((f) => cleanFact(store, f, isVisible));
+}
+
+// 合併後是同一人的所有 id（自己加上一路併進來的）。
+function idsResolvingTo(store, space, rid) {
+  const ids = [rid];
+  for (const r of all(store, 'SELECT id FROM entities WHERE space = ? AND merged_into IS NOT NULL', space)) {
+    if (r.id !== rid && store.resolve(r.id) === rid) ids.push(r.id);
+  }
+  return ids;
+}
+
+// 一次查詢內記住 resolve 的結果：查詢不寫資料庫，合併狀態在這段時間內不變。
+function memoized(store) {
+  const cache = new Map();
+  const view = Object.create(store);
+  view.resolve = (id) => {
+    if (!cache.has(id)) cache.set(id, store.resolve(id));
+    return cache.get(id);
+  };
+  return view;
 }
 
 function entityRow(store, id) {
@@ -103,7 +127,7 @@ export function getEntity(store, space, id, { at, audiences } = {}) {
   const aliases = all(store, 'SELECT * FROM aliases WHERE space = ?', space)
     .filter((a) => store.resolve(a.entity_id) === rid && isVisible(a))
     .map((a) => ({ id: a.id, alias: a.alias, platform: a.platform, isHandle: !!a.is_handle }));
-  const mine = visibleFacts(store, space, isVisible).filter((f) => store.resolve(f.subject_id) === rid);
+  const mine = visibleFacts(store, space, isVisible, idsResolvingTo(store, space, rid));
   const activeFacts = [];
   const pastFacts = [];
   for (const f of mine) {
@@ -317,10 +341,11 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
 }
 
 export function attachQueries(store) {
-  store.recall = (space, opts) => recall(store, space, opts);
-  store.getEntity = (space, id, opts) => getEntity(store, space, id, opts);
-  store.search = (space, q, opts) => search(store, space, q, opts);
-  store.timeline = (space, opts) => timeline(store, space, opts);
-  store.neighbors = (space, id, opts) => neighbors(store, space, id, opts);
+  store._warnedChapters ??= new Set();
+  store.recall = (space, opts) => recall(memoized(store), space, opts);
+  store.getEntity = (space, id, opts) => getEntity(memoized(store), space, id, opts);
+  store.search = (space, q, opts) => search(memoized(store), space, q, opts);
+  store.timeline = (space, opts) => timeline(memoized(store), space, opts);
+  store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
   return store;
 }

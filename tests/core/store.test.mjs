@@ -366,7 +366,7 @@ test('舊版資料庫（user_version 1、aliases 沒有 audience）：清空重�
   db.exec('PRAGMA user_version = 1');
   db.close();
   const s2 = openStore(cfg);
-  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 3);
   assert.equal(s2.db.prepare('SELECT audience FROM aliases WHERE entity_id=?').get(a).audience, `person:${a}`);
   assert.ok(s2.db.prepare('SELECT 1 FROM facts WHERE id=?').get(f.factId));
   s2.close();
@@ -432,4 +432,53 @@ test('格式不合的操作行：開啟不丟錯、資料都在、各警告一�
   assert.equal(s3.db.prepare('SELECT COUNT(*) c FROM applied').get().c, n);
   assert.equal(s3.db.prepare('SELECT name FROM entities WHERE id=?').get(a).name, '林小雨');
   s3.close();
+});
+
+test('改名後全文索引只留新名字：舊名搜不到、新名搜得到，別名與事實的索引不受影響', () => {
+  const s = openStore(mkdirs());
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  const a = s.upsertEntity('soc', { type: 'person', name: '落雨劍客' }).entityId;
+  s.addAlias('soc', a, '雨中客人');
+  s.remember('soc', { subjectId: a, predicate: '常去', objectText: '城東茶館', validFrom: '2026-01-01', audience: 'public', author: 't' });
+  s.upsertEntity('soc', { entityId: a, name: '黑袍人甲' });
+  const kinds = (q) => s.search('soc', q, { audiences: ['public'] }).map((h) => h.kind).sort();
+  assert.deepEqual(kinds('落雨劍客'), []);
+  assert.deepEqual(kinds('黑袍人甲'), ['entity']);
+  assert.deepEqual(kinds('雨中客人'), ['entity']);
+  assert.deepEqual(kinds('城東茶館'), ['fact']);
+  // 重建後結果相同
+  rebuildAll(s.db, s.oplog.readAll());
+  assert.deepEqual(kinds('落雨劍客'), []);
+  assert.deepEqual(kinds('黑袍人甲'), ['entity']);
+  s.close();
+});
+
+test('寫入時不把整個操作檔讀回（檔案變大寫入不變慢）', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  const orig = fs.readFileSync;
+  const reads = [];
+  fs.readFileSync = function (p, ...rest) {
+    if (String(p).endsWith('.jsonl')) reads.push(String(p));
+    return orig.call(this, p, ...rest);
+  };
+  try {
+    s.upsertEntity('soc', { type: 'person', name: '城主' });
+  } finally {
+    fs.readFileSync = orig;
+  }
+  assert.deepEqual(reads, []);
+  s.close();
+});
+
+test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢不做全表掃描', () => {
+  const s = openStore(mkdirs());
+  const plan = (sql) => s.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => r.detail).join(' | ');
+  assert.match(plan("SELECT entity_id FROM aliases WHERE space = 'x' AND alias_key = 'y'"), /USING (COVERING )?INDEX/);
+  assert.match(plan("SELECT 1 FROM aliases WHERE entity_id = 'x'"), /USING (COVERING )?INDEX/);
+  assert.match(plan("SELECT * FROM facts WHERE space = 'x' AND predicate = 'y'"), /USING INDEX/);
+  assert.match(plan("SELECT * FROM facts WHERE subject_id = 'x'"), /USING INDEX/);
+  assert.match(plan("SELECT * FROM episodes WHERE space = 'x'"), /USING INDEX/);
+  s.close();
 });

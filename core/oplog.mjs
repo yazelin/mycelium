@@ -42,6 +42,36 @@ export function loadDevice(dir) {
   return info;
 }
 
+// 檔案最後一個位元組不是換行時，回傳最後一段（上一個換行之後）的內容與起點；否則回 null。
+// 從檔尾往回一塊一塊讀，只讀到上一個換行為止。
+function readTail(full) {
+  let fd;
+  try { fd = fs.openSync(full, 'r'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return null;
+    const last = Buffer.alloc(1);
+    fs.readSync(fd, last, 0, 1, size - 1);
+    if (last[0] === 0x0a) return null;
+    const CHUNK = 64 * 1024;
+    const parts = [];
+    let pos = size;
+    let cut = 0;
+    while (pos > 0) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      const nl = buf.lastIndexOf(0x0a);
+      if (nl >= 0) { parts.unshift(buf.subarray(nl + 1)); cut = pos + nl + 1; break; }
+      parts.unshift(buf);
+    }
+    return { text: Buffer.concat(parts).toString('utf8'), cut };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // 每個裝置一個 append-only 的 jsonl，放在本機 git repo；讀回的順序是檔案順序，排序由呼叫端負責。
 export class OpLog {
   constructor({ dir, device, deviceName, autoCommit = true }) {
@@ -221,19 +251,17 @@ export class OpLog {
 
   append(op) {
     const full = path.join(this.dir, this.file);
-    // 當機可能留下沒換行的半行；該行從未生效，先截掉再寫，避免新紀錄接在殘片後面
-    if (fs.existsSync(full)) {
-      const buf = fs.readFileSync(full);
-      if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) {
-        const cut = buf.lastIndexOf(0x0a) + 1;
-        let valid = true;
-        try { JSON.parse(buf.subarray(cut).toString('utf8').replace(/\r$/, '')); } catch { valid = false; }
-        if (valid) {
-          fs.appendFileSync(full, '\n'); // 完整紀錄只缺換行：補上，不能刪
-        } else {
-          fs.truncateSync(full, cut);
-          console.warn(`截掉不完整的最後一行：${this.file}`);
-        }
+    // 當機可能留下沒換行的半行；該行從未生效，先截掉再寫，避免新紀錄接在殘片後面。
+    // 只讀檔尾：先看最後一個位元組，不是換行才往回找上一個換行（檔案再大，寫入也不必整個讀回）。
+    const tail = readTail(full);
+    if (tail) {
+      let valid = true;
+      try { JSON.parse(tail.text.replace(/\r$/, '')); } catch { valid = false; }
+      if (valid) {
+        fs.appendFileSync(full, '\n'); // 完整紀錄只缺換行：補上，不能刪
+      } else {
+        fs.truncateSync(full, tail.cut);
+        console.warn(`截掉不完整的最後一行：${this.file}`);
       }
     }
     fs.appendFileSync(full, JSON.stringify(op) + '\n');

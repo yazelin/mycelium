@@ -27,9 +27,12 @@ export function compareOps(a, b) {
 
 const nul = (v) => (v === undefined ? null : v);
 
+// 每筆紀錄在 fts 裡只有一列，rowid 取自 fts_rows（kind、ref_id 有主鍵索引），改寫時用 rowid 刪舊列。
 function ftsSet(db, kind, refId, space, text) {
-  db.prepare('DELETE FROM fts WHERE kind = ? AND ref_id = ?').run(kind, nul(refId));
-  db.prepare('INSERT INTO fts(kind, ref_id, space, text) VALUES (?,?,?,?)').run(kind, nul(refId), nul(space), nul(text));
+  db.prepare('INSERT OR IGNORE INTO fts_rows(kind, ref_id) VALUES (?,?)').run(kind, String(nul(refId)));
+  const { rowid } = db.prepare('SELECT rowid FROM fts_rows WHERE kind = ? AND ref_id = ?').get(kind, String(nul(refId)));
+  db.prepare('DELETE FROM fts WHERE rowid = ?').run(rowid);
+  db.prepare('INSERT INTO fts(rowid, kind, ref_id, space, text) VALUES (?,?,?,?,?)').run(rowid, kind, nul(refId), nul(space), nul(text));
 }
 
 function getSpace(db, id) {

@@ -45,17 +45,29 @@ CREATE TABLE IF NOT EXISTS vectors(
   ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   kind UNINDEXED, ref_id UNINDEXED, space UNINDEXED, text, tokenize='trigram');
+-- fts 的 kind、ref_id 沒有索引：用這張對照表記每筆紀錄在 fts 的 rowid，改寫時直接用 rowid 刪，不必掃整張全文表。
+CREATE TABLE IF NOT EXISTS fts_rows(kind TEXT NOT NULL, ref_id TEXT NOT NULL, PRIMARY KEY(kind, ref_id));
+CREATE INDEX IF NOT EXISTS aliases_key ON aliases(space, alias_key);
+CREATE INDEX IF NOT EXISTS aliases_entity ON aliases(entity_id);
+CREATE INDEX IF NOT EXISTS entities_space ON entities(space);
+CREATE INDEX IF NOT EXISTS facts_space_pred ON facts(space, predicate);
+CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
+CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
+CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 `;
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-export const SCHEMA_VERSION = 2;
-const DERIVED = ['fts', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
+export const SCHEMA_VERSION = 3;
+const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
 
 export function openDb(path) {
   const db = new DatabaseSync(path);
   // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA journal_mode = WAL');
+  // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
+  // 每次寫入不必等磁碟同步，寫入快好幾倍。
+  db.exec('PRAGMA synchronous = NORMAL');
   const ver = db.prepare('PRAGMA user_version').get().user_version;
   if (ver !== SCHEMA_VERSION) {
     const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();

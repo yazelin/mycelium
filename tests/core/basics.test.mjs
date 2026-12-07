@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nameKey } from '../../core/names.mjs';
 import { openDb } from '../../core/sqlite.mjs';
@@ -16,7 +19,7 @@ test('nameKey', () => {
 
 test('openDb 建表', () => {
   const db = openDb(':memory:');
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
   const names = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
   for (const t of ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors', 'fts']) {
     assert.ok(names.includes(t), `缺表：${t}`);
@@ -112,4 +115,12 @@ test('Hlc 同一毫秒連續 10001 次 now()：計數到 9999 後進位到下一
     }
   } finally { Date.now = realNow; }
   assert.equal(prev, '1700000000001-0000-DEV');
+});
+
+test('openDb：WAL 加 synchronous NORMAL（資料庫是可重建的快取）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const db = openDb(path.join(dir, 'x.db'));
+  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  assert.equal(db.prepare('PRAGMA synchronous').get().synchronous, 1);
+  db.close();
 });
