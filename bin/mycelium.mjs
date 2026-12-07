@@ -11,12 +11,17 @@ import { runMcp } from '../core/mcp.mjs';
 
 const USAGE = `用法：mycelium <指令> [選項]
 指令：
-  init --space <id> --name <名> --kind social|story --axis date|chapter   建立空間
+  init --space <id> --name <名> --kind social|story --axis date|chapter [--chapters 序章,ch01,ch02]
+                                                                          建立空間（章節軸可同時給章節清單）
+  chapters --space <id> [--chapters 序章,ch01,ch02]                       看或設定章節清單（設定時給完整清單）
   mcp                                                                     啟動 MCP server（stdio）
   export --space <id>                                                     把該空間的操作以 JSONL 印出
   sync                                                                    與 git 遠端同步
   rebuild                                                                 從操作紀錄重建資料庫
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
+
+// 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
+const splitChapters = (v) => String(v).split(/[,，]/u).map((c) => c.trim()).filter(Boolean);
 
 function usageExit() {
   process.stderr.write(USAGE + '\n');
@@ -25,12 +30,13 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'mcp', 'export', 'sync', 'rebuild'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
+      chapters: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -51,9 +57,19 @@ async function main() {
       const axis = need('axis', '--axis');
       if (!['social', 'story'].includes(kind)) { process.stderr.write('--kind 只能是 social 或 story\n'); process.exit(1); }
       if (!['date', 'chapter'].includes(axis)) { process.stderr.write('--axis 只能是 date 或 chapter\n'); process.exit(1); }
+      if (values.chapters != null && axis !== 'chapter') { process.stderr.write('--chapters 只能用在 --axis chapter\n'); process.exit(1); }
       if (store.listSpaces().some((s) => s.id === id)) { process.stderr.write(`空間已存在：${id}\n`); process.exit(1); }
-      store.createSpace({ id, name, kind, timeAxis: axis });
+      const chapters = values.chapters != null ? splitChapters(values.chapters) : undefined;
+      store.createSpace({ id, name, kind, timeAxis: axis, chapters });
       process.stdout.write(`已建立空間：${id}\n`);
+    } else if (cmd === 'chapters') {
+      const id = need('space', '--space');
+      const sp = store.listSpaces().find((s) => s.id === id);
+      if (!sp) { process.stderr.write(`找不到空間：${id}\n`); process.exit(1); }
+      if (values.chapters != null) store.setChapters(id, splitChapters(values.chapters));
+      const now = store.listSpaces().find((s) => s.id === id);
+      const list = now.chapters_json ? JSON.parse(now.chapters_json) : [];
+      process.stdout.write(list.map((c) => c + '\n').join(''));
     } else if (cmd === 'export') {
       const id = need('space', '--space');
       const ops = store.oplog.readAll().filter((o) => isValidOp(o) && o.space === id).sort(compareOps);

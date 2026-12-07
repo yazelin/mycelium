@@ -65,6 +65,24 @@ const TOOLS = [
     run: (st, a) => { st.unmerge(a.space, a.mergeId); return { ok: true }; },
   },
   {
+    name: 'list_merges',
+    description: '列出合併紀錄，附兩邊名稱。status 可給 pending（同一人物被併到不同對象、待人決定）、active、undone；不給就全列。pending 的要給使用者看過再用 resolve_merge 決定。',
+    inputSchema: obj({ space, status: { ...S, description: 'pending、active 或 undone（可省）' } }, ['space']),
+    run: (st, a) => st.listMerges(a.space, a),
+  },
+  {
+    name: 'resolve_merge',
+    description: '同一人物被合併到不同對象（pending）時，選定保留哪一次合併（keepMergeId），其餘標成已還原。要由使用者確認後才呼叫。',
+    inputSchema: obj({ space, keepMergeId: S }, ['space', 'keepMergeId']),
+    run: (st, a) => { st.resolveMerge(a.space, a.keepMergeId); return { ok: true }; },
+  },
+  {
+    name: 'set_chapters',
+    description: '設定章節軸空間的章節清單（依故事順序，例如 ["序章","ch01","ch02"]）。章節軸的時間只能用清單裡的章節；已被事實或紀錄用到的章節不能移除。新增章節時給完整清單。',
+    inputSchema: obj({ space, chapters: { type: 'array', items: S, description: '完整的章節清單，依順序' } }, ['space', 'chapters']),
+    run: (st, a) => { st.setChapters(a.space, a.chapters); return { ok: true, chapters: a.chapters }; },
+  },
+  {
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要。${AUD_READ}`,
     inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' } }, ['space', 'audiences']),
@@ -84,7 +102,7 @@ const TOOLS = [
   },
   {
     name: 'timeline',
-    description: `依時間排列事實與片段，可限定某個人物。${AUD_READ}`,
+    description: `依故事時間（valid_from）排列事實，可限定某個人物（主詞或受詞是他）。${AUD_READ}`,
     inputSchema: obj({ space, entityId: S, audiences }, ['space', 'audiences']),
     run: (st, a) => st.timeline(a.space, a),
   },

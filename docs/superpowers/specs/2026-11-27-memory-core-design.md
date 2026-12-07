@@ -221,3 +221,9 @@
   - 無共同歷史的合併（`--allow-unrelated-histories`）只在 `git merge-base HEAD <抓到的 ref>` 找不到共同祖先、且本機沒有同步標記 `refs/mycelium/synced` 時允許；每次推送成功後更新這個標記（只在本機，不推送）。同步過卻遇到無關歷史就拒絕合併、不推送。
   - 心跳只在 sync 的步驟前後手動 touch；長的 rebuildAll 中間不 touch。跨主機共用 ops 目錄時，超過 60 秒的重建可能被別台當成殘留搶走（已知限制）。
 - 可見範圍完全比對：`audience` 一律字串完全相同才算符合，`person:` 的對象不經 resolve。查詢的可見範圍濾網、寫入範圍的寬窄檢查（較窄不能改動較寬）、`remember` 回傳的同類事實、`upsert_entity` 候選的別名比對都用同一規則。主體與關係仍照常 resolve，所以公開事實跟著合併歸到合併後的人物，私下事實不擴散（第十三節）。`findByHandle` 回傳 `{ entityId, resolvedId }`，`person:` 標籤用 entityId；`upsert_entity` 的候選同時帶 entityId（命中的那一列）與 resolvedId，名稱、別名、全文三類一致，同一個 resolvedId 只列一次。
+
+## 十五、補齊與效能（2026-12-08）
+
+- 章節清單：`init --chapters`、`chapters` 指令、MCP `set_chapters`。之前章節軸空間沒有任何公開介面能設章節，寫入一定被「未知的章節」擋下。章節清單只能設在章節軸空間，每項是不重複的非空字串。
+- 待決定的合併：MCP `list_merges`（可依 pending／active／undone 篩選，附兩邊名稱）、`resolve_merge`。審閱頁做好之前，由 agent 列給使用者看、使用者選定後才呼叫。`unmerge`、`resolve_merge` 給不存在的合併 id 會被拒，不留下墓碑操作。
+- 效能：資料庫格式版本 3，加上別名、事實、紀錄、合併的索引；全文索引用對照表 `fts_rows` 記 rowid，改寫時不再掃整張全文表；寫入操作檔只讀檔尾；資料庫 `synchronous = NORMAL`（資料庫是可重建的快取）；查詢內記住 resolve 結果，`get_entity` 與 `remember` 的同類事實走主體索引。300 人、3,000 事實、3,000 紀錄的實測：寫 3,000 筆紀錄 26.8 秒→1.0 秒，寫 3,000 筆事實 12.4 秒→1.5 秒，重建 3.8 秒→0.45 秒，get_entity 20 次 412 毫秒→38 毫秒（不含 git 自動提交）。

@@ -9,7 +9,7 @@ import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
-const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'fts'];
+const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -103,6 +103,17 @@ function checkTime(db, space, ...values) {
     } else if (typeof v !== 'string' || !ISO_RE.test(v)) {
       throw new Error(`日期格式要用 YYYY-MM-DD 或完整 ISO 時間：${v}`);
     }
+  }
+}
+
+// 章節清單：陣列、每項是非空字串、不重複。
+function checkChapterList(chapters) {
+  if (!Array.isArray(chapters)) throw new Error('章節清單要是陣列');
+  const seen = new Set();
+  for (const c of chapters) {
+    if (typeof c !== 'string' || c.trim() === '') throw new Error(`章節名稱要是非空字串：${JSON.stringify(c)}`);
+    if (seen.has(c)) throw new Error(`章節重複：${c}`);
+    seen.add(c);
   }
 }
 
@@ -205,7 +216,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     _emit: emit, // 測試用
 
     createSpace({ id, name, kind, timeAxis, chapters }) {
-      if (chapters != null) checkChaptersKept(db, id, chapters);
+      if (chapters != null) {
+        if (timeAxis !== 'chapter') throw new Error('只有章節軸（chapter）的空間能設章節清單');
+        checkChapterList(chapters);
+        checkChaptersKept(db, id, chapters);
+      }
       const data = { name, kind, timeAxis };
       if (chapters != null) data.chapters = chapters;
       emit('create_space', id, data);
@@ -213,7 +228,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     setChapters(space, chapters) {
-      if (!Array.isArray(chapters)) throw new Error('章節清單要是陣列');
+      const sp = get('SELECT time_axis FROM spaces WHERE id = ?', space ?? null);
+      if (!sp) throw new Error(`找不到空間：${space}`);
+      if (sp.time_axis !== 'chapter') throw new Error(`空間 ${space} 不是章節軸，不能設章節清單`);
+      checkChapterList(chapters);
       checkChaptersKept(db, space, chapters);
       emit('set_chapters', space, { chapters });
     },
@@ -311,12 +329,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       for (const [k, v] of Object.entries(opt)) if (v != null) data[k] = v;
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。
+      // 主體範圍：合併後是同一人的所有 id，走主體索引，不必把同謂語的事實全部讀出來逐筆 resolve。
       const subj = resolve(subjectId);
+      const subjIds = [subj, ...all_('SELECT id FROM entities WHERE space = ? AND merged_into IS NOT NULL', space)
+        .map((r) => r.id).filter((id) => id !== subj && resolve(id) === subj)];
       const sameKindActive = all_(
         `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, audience FROM facts
-         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '')`,
-        space, predicate ?? null)
-        .filter((f) => resolve(f.subject_id) === subj)
+         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '')
+           AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
+        space, predicate ?? null, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)
         .filter((f) => !(supersedes ?? []).includes(f.id))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
@@ -349,11 +370,27 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     unmerge(space, mergeId) {
+      const m = get('SELECT from_id FROM merges WHERE id = ? AND space = ?', mergeId ?? null, space ?? null);
+      if (!m || m.from_id == null) throw new Error(`找不到合併：${mergeId}`);
       emit('unmerge', space, { mergeId });
     },
 
+    // 同一人物被合併到不同對象（待決定）時，選定保留哪一次合併，其餘標成已還原。
     resolveMerge(space, keepMergeId) {
+      const m = get('SELECT from_id, status FROM merges WHERE id = ? AND space = ?', keepMergeId ?? null, space ?? null);
+      if (!m || m.from_id == null) throw new Error(`找不到合併：${keepMergeId}`);
       emit('resolve_merge', space, { keepMergeId });
+    },
+
+    // 列出合併紀錄（可依狀態篩選：active、pending、undone），附兩邊的名稱。合併視為公開資訊。
+    listMerges(space, { status } = {}) {
+      if (status != null && !['active', 'pending', 'undone'].includes(status)) throw new Error(`未知的合併狀態：${status}`);
+      const rows = all_(`SELECT m.id, m.from_id, m.to_id, m.reason, m.status, m.hlc, f.name AS from_name, t.name AS to_name
+        FROM merges m LEFT JOIN entities f ON f.id = m.from_id LEFT JOIN entities t ON t.id = m.to_id
+        WHERE m.space = ? AND m.from_id IS NOT NULL ${status ? 'AND m.status = ?' : ''} ORDER BY m.hlc, m.id`,
+      ...(status ? [space, status] : [space]));
+      return rows.map((r) => ({ mergeId: r.id, fromId: r.from_id, fromName: r.from_name, toId: r.to_id,
+        toName: r.to_name, reason: r.reason, status: r.status, hlc: r.hlc }));
     },
 
     close() {

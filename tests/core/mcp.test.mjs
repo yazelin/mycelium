@@ -41,8 +41,8 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'get_entity', 'invalidate', 'list_spaces', 'log_episode', 'merge_entities',
-    'neighbors', 'recall', 'remember', 'search', 'timeline', 'unmerge', 'upsert_entity']);
+  assert.deepEqual(names, ['add_alias', 'get_entity', 'invalidate', 'list_merges', 'list_spaces', 'log_episode', 'merge_entities',
+    'neighbors', 'recall', 'remember', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -74,7 +74,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 13);
+  assert.equal(out[1].result.tools.length, 16);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -137,4 +137,58 @@ test('tools/list 的 inputSchema 頂層沒有 anyOf／oneOf／allOf', async () =
   }
   const up = out[0].result.tools.find((t) => t.name === 'upsert_entity');
   assert.match(up.description, /type、name 必填/);
+});
+
+test('set_chapters：補上章節後就能用新章節寫入；移除已用到的章節回 isError', async () => {
+  const { out, store } = await session([
+    call(1, 'upsert_entity', { space: 'demo', type: 'person', name: '白衣客' }),
+    call(2, 'set_chapters', { space: 'demo', chapters: ['一', '二', '三'] }),
+  ]);
+  assert.equal(out[1].result.isError, undefined, out[1].result.content[0].text);
+  const bai = JSON.parse(out[0].result.content[0].text).entityId;
+  const input = new PassThrough(); const output = new PassThrough(); let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const p = runMcp(store, { input, output });
+  const fact = { space: 'demo', subjectId: bai, predicate: '出場', objectText: '第三章登場', validFrom: '三', audience: 'public', author: 'test' };
+  input.write(JSON.stringify(call(1, 'remember', fact)) + '\n');
+  input.write(JSON.stringify(call(2, 'set_chapters', { space: 'demo', chapters: ['一', '二'] })) + '\n');
+  input.end(); await p;
+  const r = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(r[0].result.isError, undefined, r[0].result.content[0].text);
+  assert.equal(r[1].result.isError, true);
+  assert.match(r[1].result.content[0].text, /三/);
+});
+
+test('list_merges 列出待決定的合併，resolve_merge 選定後生效', async () => {
+  const { out, store } = await session([
+    call(1, 'upsert_entity', { space: 'demo', type: 'person', name: '林小雨' }),
+    call(2, 'upsert_entity', { space: 'demo', type: 'person', name: '白衣客' }),
+    call(3, 'upsert_entity', { space: 'demo', type: 'person', name: '黑袍人' }),
+  ]);
+  const [lin, bai, hei] = out.map((o) => JSON.parse(o.result.content[0].text).entityId);
+  const m1 = store.mergeEntities('demo', lin, bai, '同一人');
+  store.mergeEntities('demo', lin, hei, '另一台裝置認為是黑袍人');
+  assert.equal(store.resolve(lin), lin); // 兩個對象：待決定、暫不指向任何人
+  const input = new PassThrough(); const output = new PassThrough(); let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const p = runMcp(store, { input, output });
+  for (const l of [
+    call(1, 'list_merges', { space: 'demo', status: 'pending' }),
+    call(2, 'resolve_merge', { space: 'demo', keepMergeId: m1 }),
+    call(3, 'list_merges', { space: 'demo', status: 'pending' }),
+    call(4, 'list_merges', { space: 'demo' }),
+    call(5, 'resolve_merge', { space: 'demo', keepMergeId: 'no-such-merge' }),
+  ]) input.write(JSON.stringify(l) + '\n');
+  input.end(); await p;
+  const r = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const pending = JSON.parse(r[0].result.content[0].text);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending.map((m) => m.toName).sort(), ['白衣客', '黑袍人'].sort());
+  assert.ok(pending.every((m) => m.fromName === '林小雨' && m.status === 'pending'));
+  assert.equal(r[1].result.isError, undefined, r[1].result.content[0].text);
+  assert.equal(JSON.parse(r[2].result.content[0].text).length, 0);
+  const allM = JSON.parse(r[3].result.content[0].text);
+  assert.deepEqual(allM.map((m) => m.status).sort(), ['active', 'undone']);
+  assert.equal(store.resolve(lin), bai);
+  assert.equal(r[4].result.isError, true);
 });

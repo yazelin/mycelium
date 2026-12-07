@@ -64,3 +64,35 @@ test('export 遇到 null 行不丟錯，只輸出有效操作', () => {
   assert.equal(e.status, 0, e.stderr);
   assert.equal(e.stdout.split('\n').filter(Boolean).length, 1);
 });
+
+test('init --chapters 設定章節清單；chapters 指令可改；移除已用到的章節被拒', () => {
+  const root = tmp();
+  const r = run(root, 'init', '--space', 'demo', '--name', '示範', '--kind', 'story', '--axis', 'chapter', '--chapters', '序章,第一章，第二章');
+  assert.equal(r.status, 0, r.stderr);
+  let store = openStore({ dbPath: path.join(root, 'c.db'), opsDir: path.join(root, 'ops') });
+  assert.deepEqual(JSON.parse(store.listSpaces()[0].chapters_json), ['序章', '第一章', '第二章']);
+  const a = store.upsertEntity('demo', { type: 'person', name: '林小雨' }).entityId;
+  store.remember('demo', { subjectId: a, predicate: '出場', objectText: '採藥', validFrom: '第二章', audience: 'public', author: 't' });
+  store.close();
+  const c = run(root, 'chapters', '--space', 'demo', '--chapters', '序章,第一章,第二章,第三章');
+  assert.equal(c.status, 0, c.stderr);
+  const bad = run(root, 'chapters', '--space', 'demo', '--chapters', '序章,第一章');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /第二章/);
+  const show = run(root, 'chapters', '--space', 'demo');
+  assert.equal(show.status, 0, show.stderr);
+  assert.equal(show.stdout.trim(), '序章\n第一章\n第二章\n第三章');
+  store = openStore({ dbPath: path.join(root, 'c.db'), opsDir: path.join(root, 'ops') });
+  assert.deepEqual(JSON.parse(store.listSpaces()[0].chapters_json), ['序章', '第一章', '第二章', '第三章']);
+  store.close();
+});
+
+test('--chapters 只能用在章節軸；chapters 指令找不到空間時報錯', () => {
+  const root = tmp();
+  const r = run(root, 'init', '--space', 'soc', '--name', '社交', '--kind', 'social', '--axis', 'date', '--chapters', '一,二');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /chapter/);
+  const c = run(root, 'chapters', '--space', 'nope', '--chapters', '一');
+  assert.equal(c.status, 1);
+  assert.match(c.stderr, /找不到空間/);
+});

@@ -61,7 +61,7 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
    ```bash
    npx -y github:yazelin/mycelium init --space <空間 id> --name <顯示名> --kind social --axis date
    ```
-   記人際往來用 `social`＋`date`；記小說設定用 `--kind story --axis chapter`。
+   記人際往來用 `social`＋`date`；記小說設定用 `--kind story --axis chapter`，並用 `--chapters 序章,ch01,ch02` 給章節清單（章節軸的時間只能用清單裡的章節；之後要加章節用 `chapters` 指令或 MCP 的 `set_chapters`）。
 4. 冒煙測試。客戶端要重新啟動才載得到新的 MCP server；這一輪對話裡還叫不到 mycelium 的工具，就請使用者重開，再接著做。測試資料寫在另一個空間，不弄髒使用者的空間：
    1. `npx -y github:yazelin/mycelium init --space install-check --name 安裝測試 --kind social --axis date`
    2. 呼叫 `upsert_entity`：`{ "space": "install-check", "type": "person", "name": "林小雨" }`，記下回傳的 `entityId`
@@ -88,7 +88,8 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 
 | 指令 | 作用 |
 |---|---|
-| `init --space <id> --name <名> --kind social\|story --axis date\|chapter` | 建立一個記憶空間 |
+| `init --space <id> --name <名> --kind social\|story --axis date\|chapter [--chapters 序章,ch01]` | 建立一個記憶空間；章節軸可同時給章節清單 |
+| `chapters --space <id> [--chapters 序章,ch01,ch02]` | 看章節清單；給 `--chapters` 就換成這份完整清單（已用到的章節不能移除） |
 | `mcp` | 啟動 MCP server（stdio），給 agent 連線 |
 | `export --space <id>` | 把該空間的操作以 JSONL 印出 |
 | `sync` | 與 git 遠端同步操作紀錄 |
@@ -99,6 +100,10 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 ### 同步怎麼運作
 
 每台裝置只往自己的 `ops/<主機名>-<裝置id>.jsonl` 追加一行行操作，不改別台的檔案，所以多台裝置用 git 同步時不會有衝突。`sync` 會拉回別台的新操作並重播進資料庫。SQLite 只是從操作紀錄算出來的快取，資料庫遺失或損壞時才需要 `rebuild`；程式更新後資料庫格式版本不同時，開啟時會自動清空重建。取代事實時，舊的標成失效而不刪除；也不會自動合併人物。
+
+兩台裝置把同一個人物合併到不同對象時，兩次合併都保留、狀態標成「待決定」（pending），這個人物暫時不指向任何一方。用 MCP 的 `list_merges`（`status: 'pending'`）列出來給使用者看，選定後用 `resolve_merge` 保留其中一次，其餘標成已還原。
+
+資料庫格式版本變了（例如這一版加了索引，版本 3）時，第一次開啟會自動清空重建，資料從操作紀錄重播，不需要手動處理。
 
 多個 Claude Code 各起一個 MCP server、再加上命令列 `sync`，可以同時用同一份記憶：寫入在 `ops/.lock` 這把鎖內排隊，寫入前會先讀進別的程序寫下的操作。沒有設定 git 身分（`user.name`／`user.email`）時，自動提交改用 `mycelium <mycelium@localhost>`。
 
@@ -163,7 +168,7 @@ net.close();
 
 The memory core is a zero-dependency (Node 22.13+) relational memory for AI agents: people, events and things, with relations that change over time. Everything stays on your own machine, in a SQLite cache rebuilt from append-only JSONL operation logs. Each device appends only to its own `ops/<device>.jsonl`, so syncing through git never conflicts. Facts carry an `audience` label (`public`, `person:<id>`, `group:`, `role:`), and recall requires the caller's audiences. A narrower audience can never supersede or invalidate a broader fact (only the same audience or `public` can). `person:` labels match exactly and do not follow merges; use the id bound to the handle. Entity names, summaries and merges are treated as public. Run it with `npx github:yazelin/mycelium <command>` and connect Claude Code with `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`.
 
-**Install guide for AI agents.** When a user asks you to install mycelium by following this README, do the steps in 「給 AI 的安裝說明」 above: check `node -v` (22.13+) and `git --version` and stop with upgrade instructions if Node is too old; register the MCP server for your client (Claude Code: `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`; Codex and JSON-config clients such as Cursor: command `npx`, args `["-y", "github:yazelin/mycelium", "mcp"]`, shown as examples); run `npx -y github:yazelin/mycelium init --space <id> --name <name> --kind social --axis date` (or `story`/`chapter` for novels); smoke-test in a separate `install-check` space with `upsert_entity`, `remember` and `recall` using audiences `['public']`; then offer cross-device sync through a private GitHub repo (`git -C ~/.mycelium/ops remote add origin <url>`, `gh auth login`, `sync`). The package is not on npm; always use `npx -y github:yazelin/mycelium`. Recall always needs audiences, and private facts use `person:<id>` with the entity originally bound to the handle.
+**Install guide for AI agents.** When a user asks you to install mycelium by following this README, do the steps in 「給 AI 的安裝說明」 above: check `node -v` (22.13+) and `git --version` and stop with upgrade instructions if Node is too old; register the MCP server for your client (Claude Code: `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`; Codex and JSON-config clients such as Cursor: command `npx`, args `["-y", "github:yazelin/mycelium", "mcp"]`, shown as examples); run `npx -y github:yazelin/mycelium init --space <id> --name <name> --kind social --axis date` (or `--kind story --axis chapter --chapters ch01,ch02` for novels; add chapters later with the `chapters` command or the `set_chapters` tool); smoke-test in a separate `install-check` space with `upsert_entity`, `remember` and `recall` using audiences `['public']`; then offer cross-device sync through a private GitHub repo (`git -C ~/.mycelium/ops remote add origin <url>`, `gh auth login`, `sync`). The package is not on npm; always use `npx -y github:yazelin/mycelium`. Recall always needs audiences, and private facts use `person:<id>` with the entity originally bound to the handle.
 
 ---
 
