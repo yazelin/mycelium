@@ -23,6 +23,8 @@ const DECL = (ops) => { if (!declCache.has(ops)) declCache.set(ops, M.declined(o
 
 // 預設固定一組種子；要多跑幾組就設環境變數 PROP_SEED（整數）
 const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
+// 涵蓋量的門檻是照預設種子調的，只在預設種子檢查；另外指定種子時只驗正確性
+const enough = (ok, msg) => { if (process.env.PROP_SEED == null) assert.ok(ok, msg); };
 const SEQUENCES = 300;
 const SPEC_ONLY = 1500; // 另外只跑規格斷言的組數（不比模型、不比到達順序，便宜）
 const SP = 's1';
@@ -431,23 +433,23 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
     return;
   }
   // 產生器要真的產生得出這些情境，否則上面的檢查是空的
-  assert.ok(total.spec.checked > 1500, `規格斷言檢查到的移動太少：${total.spec.checked}`);
-  assert.ok(total.spec.guarded >= 300, `寫的人沒看過別人的擺放而被擱置的移動太少：${total.spec.guarded}`);
-  assert.ok(total.spec.removes > 500, `規格斷言檢查到的移除太少：${total.spec.removes}`);
-  assert.ok(total.spec.guardedRemoves >= 100, `寫的人沒看過別人的擺放而被擱置的移除太少：${total.spec.guardedRemoves}`);
-  assert.ok(total.spec.viaList >= 50, `帶自己那份清單節點、其實沒看過別人擺放的移動太少：${total.spec.viaList}`);
-  assert.ok(total.ties > 200, `完整 hlc 相同、dev 不同的操作太少：${total.ties}`);
-  assert.ok(total.selfTies > 20, `同一台同一個 hlc 的操作太少：${total.selfTies}`);
+  enough(total.spec.checked > 1500, `規格斷言檢查到的移動太少：${total.spec.checked}`);
+  enough(total.spec.guarded >= 300, `寫的人沒看過別人的擺放而被擱置的移動太少：${total.spec.guarded}`);
+  enough(total.spec.removes > 500, `規格斷言檢查到的移除太少：${total.spec.removes}`);
+  enough(total.spec.guardedRemoves >= 100, `寫的人沒看過別人的擺放而被擱置的移除太少：${total.spec.guardedRemoves}`);
+  enough(total.spec.viaList >= 50, `帶自己那份清單節點、其實沒看過別人擺放的移動太少：${total.spec.viaList}`);
+  enough(total.ties > 200, `完整 hlc 相同、dev 不同的操作太少：${total.ties}`);
+  enough(total.selfTies > 20, `同一台同一個 hlc 的操作太少：${total.selfTies}`);
   for (const kind of ['time_point_clash', 'time_point_moved', 'time_point_violation', 'time_list_overwrite']) {
-    assert.ok((total.byKind[kind] ?? 0) > 20, `${kind} 的衝突太少：${total.byKind[kind]}`);
+    enough((total.byKind[kind] ?? 0) > 20, `${kind} 的衝突太少：${total.byKind[kind]}`);
   }
-  assert.ok(total.legacyHeld > 20, `還沒用過增量操作時被擱置的整份清單太少：${total.legacyHeld}`);
-  assert.ok(total.resolved > 20, `被解決的衝突太少：${total.resolved}`);
-  assert.ok(total.aliasMoves >= 5, `節點識別不同卻算同一次擺放的移動太少：${total.aliasMoves}`);
-  assert.ok(total.staleViews >= 20, `拿舊畫面寫的操作太少：${total.staleViews}`);
-  assert.ok(total.invalidates > 50 && total.invalidateSkipped >= 3, `舊格式的失效太少：${total.invalidates}（略過 ${total.invalidateSkipped}）`);
-  assert.ok(total.refBlocked >= 5, `被失效寫下的引用擋住的移動或移除太少：${total.refBlocked}`);
-  assert.ok(total.overwrites > 50, `被蓋掉的 label 紀錄太少：${total.overwrites}`);
+  enough(total.legacyHeld > 20, `還沒用過增量操作時被擱置的整份清單太少：${total.legacyHeld}`);
+  enough(total.resolved > 20, `被解決的衝突太少：${total.resolved}`);
+  enough(total.aliasMoves >= 5, `節點識別不同卻算同一次擺放的移動太少：${total.aliasMoves}`);
+  enough(total.staleViews >= 20, `拿舊畫面寫的操作太少：${total.staleViews}`);
+  enough(total.invalidates > 50 && total.invalidateSkipped >= 3, `舊格式的失效太少：${total.invalidates}（略過 ${total.invalidateSkipped}）`);
+  enough(total.refBlocked >= 5, `被失效寫下的引用擋住的移動或移除太少：${total.refBlocked}`);
+  enough(total.overwrites > 50, `被蓋掉的 label 紀錄太少：${total.overwrites}`);
   console.log(`# 性質測試：${SEQUENCES} 組、共 ${total.ops} 筆操作；完整 hlc 相同而 dev 不同 ${total.ties} 筆、同一台同 hlc ${total.selfTies} 筆；`
     + `節點識別不同卻算同一次擺放的移動 ${total.aliasMoves} 筆、拿舊畫面寫的 ${total.staleViews} 筆、舊格式的失效 ${total.invalidates} 筆（略過 ${total.invalidateSkipped}）、`
     + `被失效的引用擋住 ${total.refBlocked} 筆、被蓋掉的 label ${total.overwrites} 筆；`

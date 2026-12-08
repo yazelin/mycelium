@@ -25,6 +25,8 @@ import { assertThreeWay } from './helpers/threeway.mjs';
 
 // 預設固定一組種子；要多跑幾組就設環境變數 PROP_SEED（整數）
 const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
+// 涵蓋量的門檻是照預設種子調的，只在預設種子檢查；另外指定種子時只驗正確性
+const enough = (ok, msg) => { if (process.env.PROP_SEED == null) assert.ok(ok, msg); };
 const FULL = 60; // 跑三向比對的組數
 const SPEC_ONLY = 340; // 另外只跑逐筆性質與規格斷言的組數
 const SP = 's1';
@@ -397,19 +399,19 @@ test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
     for (const k of Object.keys(total)) total[k] += stats[k];
   }
   // 產生器要真的走到這幾條路，不然上面的斷言是空的
-  assert.ok(total.applied > 400, `生效的移動太少：${total.applied}`);
-  assert.ok(total.held > 100, `被擱置的移動太少：${total.held}`);
-  assert.ok(total.createsHeld > 15, `沒建立成功的建立太少：${JSON.stringify(total)}`);
-  assert.ok(total.timeHeld > 30, `被擱置的時間更新太少：${JSON.stringify(total)}`);
-  assert.ok(total.refHeld > 100, `因為認不出單位而擱置的操作太少：${JSON.stringify(total)}`);
-  assert.ok(total.sawChecks > 1500, `建立身分的規格斷言跑得太少：${JSON.stringify(total)}`);
-  assert.ok(total.aliasChecks > 300, `別名的規格斷言跑得太少：${JSON.stringify(total)}`);
-  assert.ok(total.basedChecks > 30, `basedOn 的建立身分斷言跑得太少：${JSON.stringify(total)}`);
+  enough(total.applied > 400, `生效的移動太少：${total.applied}`);
+  enough(total.held > 100, `被擱置的移動太少：${total.held}`);
+  enough(total.createsHeld > 15, `沒建立成功的建立太少：${JSON.stringify(total)}`);
+  enough(total.timeHeld > 30, `被擱置的時間更新太少：${JSON.stringify(total)}`);
+  enough(total.refHeld > 100, `因為認不出單位而擱置的操作太少：${JSON.stringify(total)}`);
+  enough(total.sawChecks > 1500, `建立身分的規格斷言跑得太少：${JSON.stringify(total)}`);
+  enough(total.aliasChecks > 300, `別名的規格斷言跑得太少：${JSON.stringify(total)}`);
+  enough(total.basedChecks > 30, `basedOn 的建立身分斷言跑得太少：${JSON.stringify(total)}`);
   // 兩種容易漏報的型態，產生器要真的產出來
-  assert.ok(total.dupRefHeld >= 5, `「重複的建立，上層的建立身分對不上」太少：${JSON.stringify(total)}`);
-  assert.ok(total.clashSameNow >= 3, `「內容跟目前碰巧相同、但不是同一個身分的建立」太少：${JSON.stringify(total)}`);
-  assert.ok(total.ordNotes > 50 && total.ordSame > 50, `別名的位置差異（有、沒有）跑得太少：${JSON.stringify(total)}`);
-  assert.ok(total.outApplied > 300 && total.outHeld > 100 && total.outRejected > 10, `更新、移動的結局有的太少：${JSON.stringify(total)}`);
-  assert.ok(total.sameValue > 20, `「寫的值等於現值」的更新太少：${JSON.stringify(total)}`);
+  enough(total.dupRefHeld >= 5, `「重複的建立，上層的建立身分對不上」太少：${JSON.stringify(total)}`);
+  enough(total.clashSameNow >= 3, `「內容跟目前碰巧相同、但不是同一個身分的建立」太少：${JSON.stringify(total)}`);
+  enough(total.ordNotes > 50 && total.ordSame > 50, `別名的位置差異（有、沒有）跑得太少：${JSON.stringify(total)}`);
+  enough(total.outApplied > 300 && total.outHeld > 100 && total.outRejected > 10, `更新、移動的結局有的太少：${JSON.stringify(total)}`);
+  enough(total.sameValue > 20, `「寫的值等於現值」的更新太少：${JSON.stringify(total)}`);
   if (process.env.UNITS_PROP_STATS) console.log(JSON.stringify(total));
 });

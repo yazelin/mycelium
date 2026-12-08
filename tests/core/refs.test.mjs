@@ -694,6 +694,10 @@ test('保留先到者跨重播有效：不認得的種類被決定不採用，�
     assert.equal(count, 6);
     assert.deepEqual([d.facts.map((f) => [f.id, f.valid_to, f.superseded_by]), d.conflicts.map((c) => [c.id, c.kind, c.status, c.resolution, c.against])],
       [[['f0', null, null]], [[f1.id, 'declined', 'resolved', 'keep_first', null], [dep.id, 'fact_ref_held', 'pending', null, f1.id]]]);
+    // 沒帶身分的引用：那條事實不存在，但它的寫入被決定不採用，跟著擱置（不當成從來不存在而略過）
+    const bare = rf('f3', 32, { predicate: '知道', object: { kind: 'fact', id: 'f1' } }, 'C');
+    const d3 = assertThreeWay([...baseOps(), f0, f1, keep, bare], { late: [f1.id] });
+    assert.deepEqual(d3.conflicts.filter((c) => c.id === bare.id).map((c) => [c.kind, c.status, c.against]), [['fact_ref_held', 'pending', f1.id]]);
     assertThreeWay([...baseOps(), f0, f1, decision], { late: [decision.id] });
     assertThreeWay([...baseOps(), f0, f1, decision], { late: [f1.id] });
     // 對照：沒有決議時，登記後它照常生效
@@ -720,6 +724,10 @@ test('保留先到者跨重播有效（敘事單位、時間點各一種衝突�
   const r2 = assertEveryArrival(tree(), [ub, pick(ub.id, 'keep_first', 30)]);
   assert.deepEqual([r2.d.units.filter((u) => u.id === 'c9'), r2.d.conflicts.map((c) => [c.id, c.kind, c.status, c.resolution])],
     [[], [[ub.id, 'declined', 'resolved', 'keep_first']]]);
+  // 沒帶上層身分、掛在被決定不採用的 c9 底下的場：跟著擱置
+  const kid = cu('s9', 'c9', '場', 'a', 31, { parentGen: null }, 'C');
+  const d2 = assertThreeWay([...tree(), ub, pick(ub.id, 'keep_first', 30), kid], { late: [ub.id] });
+  assert.deepEqual(d2.conflicts.filter((c) => c.id === kid.id).map((c) => [c.kind, c.status, c.against]), [['unit_ref_held', 'pending', ub.id]]);
   // 時間點：移除帶的是舊節點（另一台移動過），被擱置。一台選改採後到者（會生效）、另一台選保留先到者：不採用
   const mv = mvp('t2', 't5', seedNode(2), 20, 'A');
   const del = rm('t2', seedNode(2), 21, 'B');

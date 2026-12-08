@@ -27,6 +27,8 @@ import { assertThreeWay } from './helpers/threeway.mjs';
 
 // 預設固定一組種子；要多跑幾組就設環境變數 PROP_SEED（整數）
 const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
+// 涵蓋量的門檻是照預設種子調的，只在預設種子檢查；另外指定種子時只驗正確性
+const enough = (ok, msg) => { if (process.env.PROP_SEED == null) assert.ok(ok, msg); };
 const FULL = 40; // 跑三向比對的組數
 const SPEC_ONLY = 260; // 另外只跑逐筆斷言的組數
 const DEVS = ['A', 'B', 'C'];
@@ -323,7 +325,9 @@ function stepCheck({ ops, seen, invalid }) {
       }
       if (held && ['move_time_point', 'remove_time_point', 'insert_time_point'].includes(held.type) && held.space === 's1'
         && one("SELECT 1 AS x FROM conflicts WHERE id = ? AND status = 'resolved' AND resolution != 'keep_first'", held.id)) {
-        event(held.data.id, { needs: [op.id, held.id] });
+        // 作者選了改採後到者：點照被擱置那筆寫的擺。看過被擱置的那筆（包括寫它的那台自己）就算看過這次擺放，
+        // 不必看過解決操作（跟時間點性質測試的規格一致；實作比的是節點，被擱置那筆重試生效時節點就是它自己的）
+        event(held.data.id, { needs: [held.id] });
       }
       if (isRem && op.v !== 2 && !existed && one('SELECT 1 AS x FROM facts WHERE id = ?', d.factId)) factMaker.set(d.factId, op);
       // 作者選了改採後到者，被擱置的 remember 生效
@@ -386,14 +390,14 @@ test(`引用種類性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   }
   if (process.env.REFS_PROP_STATS) console.log(J(total));
   // 產生器要真的走到這幾條路，不然上面的斷言是空的
-  assert.ok(total.applied > 800 && total.held > 250 && total.rejected > 150, `結局有的太少：${J(total)}`);
-  assert.ok(total.unitRefs > 300 && total.unitHeld > 40, `單位引用的斷言或擱置太少：${J(total)}`);
-  assert.ok(total.pointRefs > 100 && total.pointHeld > 30 && total.pointAfterEvent > 15, `時間點引用的斷言或擱置太少：${J(total)}`);
-  assert.ok(total.factRefs > 150 && total.factHeld > 15 && total.clash > 30, `事實引用的斷言、擱置或撞 id 太少：${J(total)}`);
-  assert.ok(total.timeChecks > 60 && total.timeHeld > 15, `時間範圍的斷言或擱置太少：${J(total)}`);
-  assert.ok(total.viaResolve > 20 && total.noGenHeld > 20, `改採後到者而生效、沒帶身分而擱置的太少：${J(total)}`);
-  assert.ok(total.supersedes > 150 && total.supersedeEffects > 80 && total.supersedeHeld > 60, `取代的斷言或擱置太少：${J(total)}`);
+  enough(total.applied > 800 && total.held > 250 && total.rejected > 150, `結局有的太少：${J(total)}`);
+  enough(total.unitRefs > 300 && total.unitHeld > 40, `單位引用的斷言或擱置太少：${J(total)}`);
+  enough(total.pointRefs > 100 && total.pointHeld > 30 && total.pointAfterEvent > 15, `時間點引用的斷言或擱置太少：${J(total)}`);
+  enough(total.factRefs > 150 && total.factHeld > 15 && total.clash > 30, `事實引用的斷言、擱置或撞 id 太少：${J(total)}`);
+  enough(total.timeChecks > 60 && total.timeHeld > 15, `時間範圍的斷言或擱置太少：${J(total)}`);
+  enough(total.viaResolve > 20 && total.noGenHeld > 20, `改採後到者而生效、沒帶身分而擱置的太少：${J(total)}`);
+  enough(total.supersedes > 150 && total.supersedeEffects > 80 && total.supersedeHeld > 60, `取代的斷言或擱置太少：${J(total)}`);
   for (const kind of ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash']) {
-    assert.ok((total.byKind[kind] ?? 0) > 0, `沒有產出 ${kind}：${J(total)}`);
+    enough((total.byKind[kind] ?? 0) > 0, `沒有產出 ${kind}：${J(total)}`);
   }
 });

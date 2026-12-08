@@ -301,8 +301,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。
     if (opVersion(type, data) === 2) op.v = 2;
-    // 寫入端的不變條件：建立身分欄位（名稱以 Gen 結尾）只有版本 2 的套用層會核對，帶了卻寫成版本 1 等於沒有保護。
-    const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$/.test(k) && data[k] !== undefined);
+    // 寫入端的不變條件：建立身分與擺放欄位（名稱以 Gen 結尾，以及 fromNode、fromPlaced）只有版本 2 的套用層會核對，
+    // 帶了卻寫成版本 1 等於沒有保護。
+    const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
     if (gens.length) throw new Error(`內部錯誤：${type} 帶了建立身分欄位（${gens.join('、')}）卻不是版本 2 的操作，沒有寫入`);
     db.exec('SAVEPOINT emit_op');
     try {
