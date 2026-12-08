@@ -91,8 +91,9 @@ test('社交空間：remember 給 canon、work、sourceRef 丟錯；寫出的 re
 test('work 要指向這個空間的作品：Store 拒絕章、不存在的單位；套用層：身分對不上擱置、指向章略過', (t) => {
   const { s, 甲, W1 } = story();
   const c1 = s.createUnit('s1', { parent: W1, kind: '章', title: '第一章' });
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', work: c1, audience: 'public', author: 't' }), /作品/);
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', work: '沒有', audience: 'public', author: 't' }), /作品/);
+  // Store 自己先擋（訊息是 Store 的，不是套用層丟回來的）
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', work: c1, audience: 'public', author: 't' }), /要指向這個空間的作品/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', work: '沒有', audience: 'public', author: 't' }), /要指向這個空間的作品/);
   s.close();
   quiet(t);
   const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
@@ -172,7 +173,7 @@ test('Store.correct 的拒絕：沒有 reason、decided、route、新事實帶 s
   assert.throws(() => s.correct('s1', p, { fact: { objectText: '刀' }, reason: 'x' }), (e) => JSON.stringify(e.existing) === JSON.stringify({ id: p }));
   s.correct('s1', f, { fact: { objectText: '橋邊', canon: 'source' }, reason: 'x' });
   const m = s.oplog.readAll().length;
-  assert.throws(() => s.correct('s1', f, { fact: { objectText: '河邊', canon: 'source' }, reason: 'y' }), /已經被更正/);
+  assert.throws(() => s.correct('s1', f, { fact: { objectText: '河邊', canon: 'source' }, reason: 'y' }), /已經被更正.*要再改請更正那筆更正的新事實/);
   assert.equal(s.oplog.readAll().length, m);
   s.close();
 });
@@ -237,6 +238,7 @@ test('重播：correct 的引用核對。舊事實身分對不上、作品身分
   const cases = [
     ['舊事實身分', cor(20, 'B', { factId: 'n1', oldFactGen: 'op-Z-9' }), 'fact_ref_held'],
     ['作品身分', cor(20, 'B', { factId: 'n1', work: 'w', workGen: 'op-Z-9' }), 'fact_ref_held'],
+    ['作品身分（只撤回）', cor(20, 'B', { work: 'w', workGen: 'op-Z-9' }), 'fact_ref_held'],
     ['新事實 id 相撞', cor(20, 'B', { factId: 'f0' }), 'fact_clash'],
   ];
   for (const [name, op, kind] of cases) {
@@ -486,4 +488,27 @@ test('cacheProblems 抓得到更正的快取錯：corrected_by 漏寫、指錯�
   x = clone();
   x.fact_events.push({ ...ev(x, bw.id), id: 'op-Z-2', op_id: 'op-Z-2' });
   assert.match(cacheProblems(x).join('\n'), /作品範圍 w 有兩筆以上生效的更正/);
+});
+
+test('重播：correct 的新事實用了不認得的引用種類，整筆擱置成 fact_kind_unknown（不略過）', (t) => {
+  quiet(t);
+  const op = cor(20, 'B', { factId: 'n1', fact: { object: { kind: 'demo_未知', id: 'x' } } });
+  const d = assertThreeWay([...baseOps(), base(), op]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind]), [[op.id, 'fact_kind_unknown']]);
+  assert.deepEqual([row(d, 'n1'), ev(d, op.id), row(d, 'f0').corrected_by], [undefined, undefined, null]);
+});
+
+test('衝突清單：被擱置的更正要建立的新事實（還沒寫進資料表）看不看得到，照新事實自己的 audience，不照這次根據的 audience', async (t) => {
+  quiet(t);
+  const fs = await import('node:fs');
+  const op = cor(20, 'B', { factId: 'n1', oldFactGen: 'op-Z-9', fact: { audience: 'person:乙' } });
+  const cfg = mkdirs();
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), [...baseOps(), base(), op].map((o) => JSON.stringify(o)).join('\n') + '\n');
+  const s = openStore(cfg);
+  const [c] = s.listConflicts('s1', { audiences: ['public'] });
+  assert.deepEqual([c.kind, c.facts, c.hiddenFacts], ['fact_ref_held', ['f0'], 1]);
+  const [c2] = s.listConflicts('s1', { audiences: ['public', 'person:乙'] });
+  assert.deepEqual(c2.facts.sort(), ['f0', 'n1']);
+  s.close();
 });
