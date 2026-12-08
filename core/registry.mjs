@@ -20,13 +20,19 @@ export const V2_WHEN = {};
 // 鍵是操作類型，值是欄位名陣列；任一個欄位有值就寫版本 3。
 export const V3_FIELDS = {};
 
+// 版本 4（Task 8）：出處等級（canon）、作品範圍（work、workGen）、出處位置（sourceRef）。7b 結束時的程式（OP_VERSION 3）會把
+// 版本 2、3 的 remember 照套、把這幾個欄位當沒看見（等於靜默丟掉等級與作品範圍），所以寫成版本 4 讓它停下。
+// V4_FIELDS：鍵是操作類型，值是欄位名陣列；V4_WHEN：鍵是操作類型，值是 (data) => boolean（巢狀的欄位，例如 supersede 的新事實）。
+export const V4_FIELDS = {};
+export const V4_WHEN = {};
+
+const has = (data, fields) => !!(fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined));
 export function opVersion(type, data) {
-  const v3 = V3_FIELDS[type];
-  if (v3 && data && typeof data === 'object' && v3.some((f) => data[f] !== undefined)) return 3;
+  if (has(data, V4_FIELDS[type]) || V4_WHEN[type]?.(data)) return 4;
+  if (has(data, V3_FIELDS[type])) return 3;
   if (V2_TYPES.has(type)) return 2;
   if (V2_WHEN[type]?.(data)) return 2;
-  const fields = V2_FIELDS[type];
-  if (fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined)) return 2;
+  if (has(data, V2_FIELDS[type])) return 2;
   return 1;
 }
 

@@ -209,10 +209,14 @@ test('盤點表核對鉤子掛在 Store 的 emit 上：寫出沒登記的欄位�
 });
 
 test('盤點核對抓得到 supersede 新事實的錯：少帶身分、多給欄位', () => {
-  const op = (fact) => ({ id: 'op-A-1', dev: 'A', hlc: '1', type: 'supersede', space: 's1', v: 2,
+  const op = (fact, v = 4) => ({ id: 'op-A-1', dev: 'A', hlc: '1', type: 'supersede', space: 's1', v,
     data: { oldFactId: 'f', oldFactGen: 'op-A-0', at: 't1', atGen: 'op-A-0:1', route: null, fact } });
-  const ok = { factId: 'n', subjectId: 'e', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public' };
+  const ok = { factId: 'n', subjectId: 'e', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'proposed' };
   checkOp(op(ok), 'story');
+  // Task 8：小說空間的取代要寫版本 4；作品範圍要帶身分
+  assert.throws(() => checkOp(op(ok, 2), 'story'), /要 4/);
+  assert.throws(() => checkOp(op({ ...ok, work: 'w' }), 'story'), /workGen/);
+  checkOp(op({ ...ok, work: 'w', workGen: 'op-A-0' }), 'story');
   assert.throws(() => checkOp(op({ ...ok, subjectId: 'u', subjectKind: 'unit' }), 'story'), /subjectGen/);
   assert.throws(() => checkOp(op({ ...ok, object: { kind: 'fact', id: 'g' } }), 'story'), /objectGen/);
   assert.throws(() => checkOp(op({ ...ok, validTo: 't3' }), 'story'), /validToGen/);

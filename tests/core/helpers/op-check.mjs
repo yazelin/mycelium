@@ -41,7 +41,9 @@ export function checkOp(op, kind, axis = 'chapter') {
       : declared === 'chapters' ? (d.chapters != null ? 2 : 1) : declared;
   // 版本 3（第五輪 I2）：盤點表 v3Fields 裡的欄位有值就要寫版本 3
   const want3 = (e.v3Fields ?? []).some((k) => d[k] !== undefined) ? 3 : want;
-  if ((op.v ?? 1) !== want3) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want3}）：${JSON.stringify(op)}`);
+  // 版本 4（Task 8）：盤點表 v4Fields 裡的欄位有值就要寫版本 4
+  const want4 = (e.v4Fields ?? []).some((k) => d[k] !== undefined) ? 4 : want3;
+  if ((op.v ?? 1) !== want4) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want4}）：${JSON.stringify(op)}`);
   if (op.type === 'supersede') checkSupersedeFact(op, axis);
   for (const [f, r] of Object.entries(e.refs)) {
     if (!r.gen || r.gap || r.socialOnly) continue;
@@ -56,7 +58,7 @@ export function checkOp(op, kind, axis = 'chapter') {
 // 7b：supersede 的新事實（data.fact）是 remember 形狀的巢狀物件，盤點表的欄位核對看不到裡面。這裡逐項核對：
 // 欄位只能是版本 2 remember 的欄位（不能另給 validFrom、supersedes）；指向單位、時間點、事實、紀錄的引用一定帶身分。
 const SUP_FACT_FIELDS = new Set(['factId', 'subjectId', 'subjectKind', 'subjectGen', 'predicate', 'object', 'objectGen', 'validTo', 'validToGen',
-  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author']);
+  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef']);
 function checkSupersedeFact(op, axis) {
   const f = op.data?.fact;
   if (f === null || typeof f !== 'object') throw new Error(`supersede 沒帶新事實：${JSON.stringify(op)}`);
@@ -67,6 +69,7 @@ function checkSupersedeFact(op, axis) {
   if (ok === 'unit' || ok === 'fact' || (ok === 'time_point' && axis === 'chapter')) need.push('objectGen');
   if (!blank(f.validTo) && axis === 'chapter') need.push('validToGen');
   if (!blank(f.sourceEpisode)) need.push('sourceEpisodeGen');
+  if (!blank(f.work)) need.push('workGen');
   for (const k of need) if (f[k] === undefined) throw new Error(`supersede 的新事實沒帶 ${k}：${JSON.stringify(f)}`);
 }
 

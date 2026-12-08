@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
-import { opVersion, TIME_REF_OPS, V2_FIELDS } from '../../core/registry.mjs';
+import { opVersion, TIME_REF_OPS, V2_FIELDS, V4_FIELDS } from '../../core/registry.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { REF_KINDS } from '../../core/query.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
@@ -79,12 +79,12 @@ test('主體是敘事單位、客體是事實（揭露）：能寫、getUnit 讀
   assert.deepEqual([u.facts[0].id, u.facts[0].subject_kind, u.facts[0].subject_id, u.facts[0].object_ref, u.facts[0].object_fact],
     [r.factId, 'unit', c1, f, f]);
   assert.deepEqual([u.unit.id, u.unit.title, u.unit.parent], [c1, '第一章', w]);
-  // 寫出的操作：版本 2，帶單位與事實的建立身分
+  // 寫出的操作：版本 4（Task 8 起小說空間帶 canon），帶單位與事實的建立身分
   const op = lastOp(s);
-  assert.equal(op.v, 2);
+  assert.equal(op.v, 4);
   assert.deepEqual(op.data, { factId: r.factId, subjectId: c1, predicate: '揭露', audience: 'public', author: 't',
     subjectKind: 'unit', subjectGen: s.db.prepare('SELECT created_op FROM units WHERE id = ?').get(c1).created_op,
-    object: { kind: 'fact', id: f }, objectGen: s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op });
+    object: { kind: 'fact', id: f }, objectGen: s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op, canon: 'proposed' });
   // 以這條揭露為客體的事實，文字裡主體用單位的標題
   s.remember('s1', { subjectId: 甲, predicate: '聽說', object: { kind: 'fact', id: r.factId }, audience: 'public', author: 't' });
   const text = s.recall('s1', { names: ['甲某'], audiences: ['public'] }).text;
@@ -111,7 +111,7 @@ test('客體是時間點：呈現用 label；被引用的時間點不能移除',
   // 操作帶著寫入當下這個點所在的節點
   const op = s.oplog.readAll().find((o) => o.type === 'remember');
   assert.deepEqual([op.v, op.data.object, op.data.objectGen],
-    [2, { kind: 'time_point', id: 't3' }, s.db.prepare("SELECT node FROM time_points WHERE space = 's1' AND id = 't3' AND vacated = 0").get().node]);
+    [4, { kind: 'time_point', id: 't3' }, s.db.prepare("SELECT node FROM time_points WHERE space = 's1' AND id = 't3' AND vacated = 0").get().node]);
   // 移動不受影響（單純的引用沒有先後條件）
   s.moveTimePoint('s1', 't3', { after: 't5' });
   assert.ok(s.recall('s1', { names: ['甲某'], audiences: ['public'] }).text.includes('預計收於：成年禮'));
@@ -217,38 +217,45 @@ test('版本 1 的 remember 重播後 object_kind 由舊欄位推出', () => {
   });
 });
 
-test('只用舊欄位寫入，操作不帶 v', () => {
+test('只用舊欄位寫入：社交空間的操作不帶 v；小說空間（Task 8 起）一律帶 canon、寫版本 4、客體換成 object', () => {
   const { s, 甲, c1 } = story();
   const 乙 = s.upsertEntity('s1', { type: 'person', name: '乙某' }).entityId;
   const f = s.remember('s1', { subjectId: 甲, predicate: '認識', objectEntity: 乙, audience: 'public', confidence: 0.5, author: 't' }).factId;
   let op = lastOp(s);
-  assert.equal('v' in op, false);
+  assert.equal(op.v, 4);
   assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: f, subjectId: 甲, predicate: '認識', audience: 'public', author: 't',
-    objectEntity: 乙, confidence: 0.5 }));
-  // 帶故事時間（章節軸）：版本 2，起訖各帶寫入當下所在的節點，客體換成 object
+    confidence: 0.5, object: { kind: 'entity', id: 乙 }, canon: 'proposed' }));
+  // 帶故事時間（章節軸）：起訖各帶寫入當下所在的節點，客體換成 object
   s.remember('s1', { subjectId: 甲, predicate: '認識', objectEntity: 乙, validFrom: 't1', validTo: 't4', audience: 'public', author: 't' });
   op = lastOp(s);
   const node = (id) => s.db.prepare("SELECT node FROM time_points WHERE space = 's1' AND id = ? AND vacated = 0").get(id).node;
   assert.deepEqual([op.v, op.data.object, op.data.validFromGen, op.data.validToGen, 'objectEntity' in op.data],
-    [2, { kind: 'entity', id: 乙 }, node('t1'), node('t4'), false]);
-  // 引用另一條事實：小說空間一律寫版本 2、帶那條事實的建立身分（舊欄位也是）
+    [4, { kind: 'entity', id: 乙 }, node('t1'), node('t4'), false]);
+  // 引用另一條事實：帶那條事實的建立身分（舊欄位也是）
   s.remember('s1', { subjectId: 甲, predicate: '知道', objectFact: f, audience: 'public', author: 't' });
   op = lastOp(s);
   assert.deepEqual([op.v, op.data.object, op.data.objectGen, 'objectFact' in op.data],
-    [2, { kind: 'fact', id: f }, s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op, false]);
-  s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', audience: 'public', author: 't', supersedes: [] });
-  assert.equal('v' in lastOp(s), false);
-  // 主體用新寫法但是實體、客體用舊欄位：寫出來的還是版本 1，欄位相同
-  const g = s.remember('s1', { subject: { kind: 'entity', id: 甲 }, predicate: '喜歡', objectText: '茶', audience: 'public', author: 't' }).factId;
+    [4, { kind: 'fact', id: f }, s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op, false]);
+  s.remember('s1', { subjectId: 甲, predicate: '出現在', object: { kind: 'unit', id: c1 }, audience: 'public', author: 't' });
+  assert.equal(lastOp(s).v, 4);
+  // 社交空間：只用舊欄位（主體用新寫法但是實體也算）寫出的是版本 1，欄位跟以前相同
+  s.createSpace({ id: 'so', name: '聊天', kind: 'social', timeAxis: 'date' });
+  const 丙 = s.upsertEntity('so', { type: 'person', name: '丙某' }).entityId;
+  const g0 = s.remember('so', { subjectId: 丙, predicate: '認識', objectText: '乙某', audience: 'public', confidence: 0.5, author: 't' }).factId;
   op = lastOp(s);
   assert.equal('v' in op, false);
-  assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: g, subjectId: 甲, predicate: '喜歡', audience: 'public', author: 't', objectText: '茶' }));
-  // 用到新的引用才是版本 2
-  s.remember('s1', { subjectId: 甲, predicate: '出現在', object: { kind: 'unit', id: c1 }, audience: 'public', author: 't' });
-  assert.equal(lastOp(s).v, 2);
+  assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: g0, subjectId: 丙, predicate: '認識', audience: 'public', author: 't',
+    objectText: '乙某', confidence: 0.5 }));
+  s.remember('so', { subjectId: 丙, predicate: '住在', objectText: '城裡', audience: 'public', author: 't', supersedes: [] });
+  assert.equal('v' in lastOp(s), false);
+  const g = s.remember('so', { subject: { kind: 'entity', id: 丙 }, predicate: '喜歡', objectText: '茶', audience: 'public', author: 't' }).factId;
+  op = lastOp(s);
+  assert.equal('v' in op, false);
+  assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: g, subjectId: 丙, predicate: '喜歡', audience: 'public', author: 't', objectText: '茶' }));
   assert.equal(opVersion('remember', { subjectId: 'e1', objectText: '城裡' }), 1);
   assert.equal(opVersion('remember', { subjectId: 'c1', subjectKind: 'unit' }), 2);
   assert.equal(opVersion('remember', { subjectId: 'e1', object: { kind: 'text', text: '城裡' } }), 2);
+  assert.equal(opVersion('remember', { subjectId: 'e1', object: { kind: 'text', text: '城裡' }, canon: 'proposed' }), 4);
   s.close();
 });
 
@@ -590,10 +597,10 @@ test('取代不得讓舊事實變成開始晚於結束：Store 寫入時直接�
   const f1 = s.remember('s1', { subjectId: 甲, predicate: '住在', object: { kind: 'unit', id: c1 }, validFrom: 't5', audience: 'public', author: 't', supersedes: [f0] }).factId;
   assert.deepEqual(lastOp(s).data.supersedesGen, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f0).created_op]);
   assert.deepEqual({ ...s.db.prepare('SELECT valid_to, superseded_by FROM facts WHERE id = ?').get(f0) }, { valid_to: 't5', superseded_by: f1 });
-  // 只用舊欄位寫、但帶了 supersedes：小說空間一樣寫成版本 2、帶建立身分（版本 1 帶不了，會取代到別台同 id 的事實）
+  // 只用舊欄位寫、但帶了 supersedes：小說空間一樣寫成新格式（Task 8 起版本 4）、帶建立身分（版本 1 帶不了，會取代到別台同 id 的事實）
   s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't6', audience: 'public', author: 't', supersedes: [f1] });
   assert.deepEqual([lastOp(s).v, lastOp(s).data.object, lastOp(s).data.supersedesGen],
-    [2, { kind: 'text', text: '山上' }, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f1).created_op]]);
+    [4, { kind: 'text', text: '山上' }, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f1).created_op]]);
   assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(f1).valid_to, 't6');
   s.close();
   // 重播：手寫的操作（或別台並行移動了時間點）
@@ -621,7 +628,7 @@ test('取代不得讓舊事實變成開始晚於結束：Store 寫入時直接�
 });
 
 // 真的 Store 寫出的取代操作（不是手寫的）同步到另一台：這台看到的 f0 是 B 寫的那條，合併後先到的是 A 寫的同 id 那條。
-test('Store 在小說空間寫的取代一律是版本 2、帶建立身分：同步出去後不會取代到別台同 id 的事實（各種客體寫法）', (t) => {
+test('Store 在小說空間寫的取代一律是新格式（Task 8 起版本 4）、帶建立身分：同步出去後不會取代到別台同 id 的事實（各種客體寫法）', (t) => {
   quiet(t);
   const a = rf('f0', 20, { predicate: '住在', object: { kind: 'text', text: '城裡' } }, 'A');
   const b = rf('f0', 21, { predicate: '住在', object: { kind: 'text', text: '山上' } }, 'B');
@@ -642,7 +649,7 @@ test('Store 在小說空間寫的取代一律是版本 2、帶建立身分：同
     const s = openStore(cfg);
     const made = s.remember('s1', { subjectId: 'e1', predicate: '健在', validFrom: 't3', audience: 'public', author: 't', supersedes: ['f0'], ...extra }).factId;
     const op = lastOp(s);
-    assert.deepEqual([op.type, op.v, op.data.supersedes, op.data.supersedesGen], ['remember', 2, ['f0'], [b.id]], name);
+    assert.deepEqual([op.type, op.v, op.data.supersedes, op.data.supersedesGen], ['remember', 4, ['f0'], [b.id]], name);
     assert.equal(s.db.prepare("SELECT superseded_by FROM facts WHERE id = 'f0'").get().superseded_by, made, name);
     s.close();
     // 同步：A 的 f0 排在前面。三筆的每一種到達順序結果相同，A 的 f0 沒被動到，這筆取代等作者決定
@@ -652,16 +659,18 @@ test('Store 在小說空間寫的取代一律是版本 2、帶建立身分：同
     assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]).sort((x, y) => (x[1] < y[1] ? -1 : 1)),
       [[b.id, 'fact_clash', 'pending', a.id], [op.id, 'fact_ref_held', 'pending', b.id]], name);
   }
-  // 寫入端的不變條件：操作帶了建立身分欄位卻不是版本 2，Store 不寫（這裡把版本登記暫時改回只看 subjectKind、object）
+  // 寫入端的不變條件：操作帶了建立身分欄位卻不是版本 2，Store 不寫（這裡把版本登記暫時改回只看 subjectKind、object，並拿掉版本 4 的 canon）
   const { s, 甲 } = story();
   const f0 = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't1', audience: 'public', author: 't' }).factId;
   const n = lines(s);
   const saved = V2_FIELDS.remember;
+  const saved4 = V4_FIELDS.remember;
   V2_FIELDS.remember = ['subjectKind', 'object'];
+  V4_FIELDS.remember = [];
   try {
     assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '健在', validFrom: 't3', audience: 'public', author: 't', supersedes: [f0] }),
       /內部錯誤.*supersedesGen.*不是版本 2/);
-  } finally { V2_FIELDS.remember = saved; }
+  } finally { V2_FIELDS.remember = saved; V4_FIELDS.remember = saved4; }
   assert.equal(lines(s), n);
   assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(f0).valid_to, null);
   for (const f of ['subjectGen', 'objectGen', 'supersedesGen']) assert.equal(opVersion('remember', { [f]: 'x' }), 2, f);
@@ -780,7 +789,7 @@ test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版�
     assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }).filter((h) => h.kind === 'fact').map((h) => h.id).sort(), ['f2old', f2].sort());
     written = b.oplog.readAll().sort((x, y) => (x.hlc < y.hlc ? -1 : 1)).slice(n);
     ids = { f2, f3, f3old };
-    assert.deepEqual(written.map((o) => o.v), [2, 2, 2]);
+    assert.deepEqual(written.map((o) => o.v), [4, 4, 4]);
     b.close();
   } finally { delete REF_KINDS.demo; }
   // A：不認得 demo。f1 被擱置，作者決定不採用（真的 Store 寫的決議，時間在 B 的寫入之後）

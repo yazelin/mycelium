@@ -226,9 +226,9 @@ test('Store.supersede：同一時間點丟「請用 correct」；已不成立丟
   assert.throws(() => s.supersede('s1', h, { ...W, at: 't5', objectText: '令牌' }), { message: /^這條事實在 t5 已經不成立$/ }); // 寫入前檢查的訊息；拿掉它會落到 emit 的擱置檢查（另一段訊息）
   s.supersede('s1', h, { ...W, at: 't2', objectText: '令牌' }); // 失效之前的時間點仍可以取代
   assert.equal(lines(), n + 4);
-  // 寫出的操作：版本 2，帶舊事實的建立身分與 at 的節點
+  // 寫出的操作：版本 4（Task 8 起小說空間的新事實帶 canon），帶舊事實的建立身分與 at 的節點
   const op = s.oplog.readAll().find((o) => o.type === 'supersede' && o.data.oldFactId === f);
-  assert.equal(op.v, 2);
+  assert.equal(op.v, 4);
   assert.equal(op.data.oldFactGen, s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op);
   assert.equal(op.data.atGen, s.db.prepare("SELECT node FROM time_points WHERE id = 't6' AND vacated = 0").get().node);
   s.close();
@@ -515,7 +515,11 @@ test('版本 1 沒有衝突紀錄時重播結果不變：同一組版本 1 操�
     mkOp('remember', { factId: 'v3', subjectId: 'e3', predicate: '住在', objectText: '橋邊', validFrom: 't4', audience: 'public', supersedes: ['f1', 'nope'] }, 25),
     mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't5', 't3', 't4', 't6', 't7', 't8', 't9', 't10'] }, 26)];
   const pick = (db) => ({
-    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, created_v, ...r }) => ({ ...r })),
+    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, created_v, canon, work, corrected_by, source_ref_json, ...r }) => {
+      // Task 8 的新欄位：版本 1 的事實一律空值（不是只被排除掉；舊程式的表沒有這些欄位）
+      assert.deepEqual([canon, work, corrected_by, source_ref_json].map((v) => v ?? null), [null, null, null, null]);
+      return { ...r };
+    }),
     conflicts: db.prepare('SELECT * FROM conflicts ORDER BY id').all().map((r) => ({ ...r })),
   });
   const a = openDb(':memory:'); rebuildAll(a, ops);

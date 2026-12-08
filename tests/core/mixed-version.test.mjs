@@ -26,10 +26,10 @@ function cfgWith(ops) {
   return cfg;
 }
 
-test('新版支援版本 3；舊程式（f045fce）只到版本 2', async (t) => {
+test('新版支援到版本 4（Task 8）；舊程式（f045fce）只到版本 2', async (t) => {
   const old = await oldCore();
   if (!old) return t.skip(`拿不到 ${OLD}`);
-  assert.equal(OP_VERSION, 3);
+  assert.equal(OP_VERSION, 4);
   assert.equal(old.OP_VERSION, 2);
 });
 
@@ -90,15 +90,17 @@ test('codex 重現：afterUnit 指向被擱置的單位建立。新版擱置；�
 });
 
 // ---- 7b：supersede 是新的操作種類（v: 2）。7a 結束時的程式（8065cb8）不認得，遇到要停下，不能略過照套 ----
+// Task 8 起小說空間的 remember 是版本 4（8065cb8 會先停在那筆），這裡用社交空間：remember 維持版本 1，supersede 是版本 2
 test('7b：新版 Store 寫出的 supersede；7a 的程式（8065cb8）開啟時停在那筆，不寫資料庫', async (t) => {
   const old = await loadOld('8065cb8');
   if (!old) return t.skip('拿不到 8065cb8');
   const cfg = mkdirs();
   const s = openStore(cfg);
-  s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['甲', '乙', '丙'] });
+  s.createSpace({ id: 's1', name: '示範', kind: 'social', timeAxis: 'date' });
   const e = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
-  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測' }).factId;
-  s.supersede('s1', f, { at: '乙', objectText: '山上', audience: 'public', author: '測' });
+  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '2026-01-01', audience: 'public', author: '測' }).factId;
+  s.supersede('s1', f, { at: '2026-02-01', objectText: '山上', audience: 'public', author: '測' });
+  assert.equal('v' in s.oplog.readAll().find((o) => o.type === 'remember'), false);
   const ops = s.oplog.readAll();
   s.close();
   const sup = ops.find((o) => o.type === 'supersede');

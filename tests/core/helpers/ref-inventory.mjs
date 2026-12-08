@@ -172,8 +172,10 @@ export const INVENTORY = {
   },
   remember: {
     writers: ['remember'], tools: ['remember'],
-    v: { story: 'refs', social: 'refs' },
+    // Task 8：小說空間一律帶 canon（缺省 proposed），一律寫版本 4；社交空間不能帶 v4Fields（Store 丟錯）
+    v: { story: 4, social: 'refs' },
     v2Fields: ['subjectKind', 'object'],
+    v4Fields: ['canon', 'work', 'workGen', 'sourceRef'],
     creates: { factId: '同 id 再寫：版本 2 一律擱置成 fact_clash；版本 1 內容相同視為同一筆、不同就擱置成 fact_clash。全文索引維持先到者' },
     refs: {
       subjectId: { to: 'entity｜unit', gen: 'subjectGen', check: '版本 2：實體要在這個空間，單位用 refUnit；版本 1 不核對', held: '單位：連鎖擱置成 fact_ref_held', gone: '同 id 另一次建立的單位：fact_ref_held',
@@ -191,8 +193,11 @@ export const INVENTORY = {
       validTo: { to: 'time_point', gen: 'validToGen', check: '同 validFrom', held: '不適用', gone: '同 validFrom', guard: '第四輪 I3：版本 1 碰到移除後重插過的點擱置成 time_point_reinserted；只移除不重插時，recall 排除相關紀錄與事實並 console.warn 一次' },
       sourceEpisode: { to: 'episode', gen: 'sourceEpisodeGen', check: 'Store 寫入前要在這個空間；版本 2：refEpisode 核對建立身分；版本 1：那筆紀錄有寫入被擱置、不採用就連鎖擱置',
         held: '連鎖擱置成 fact_ref_held', gone: '紀錄沒有刪除；同 id 相撞：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）並警告' },
+      // Task 8：作品範圍（版本 4）
+      work: { to: 'unit', gen: 'workGen', check: 'canon.mjs 的 workWhy：REF_KINDS.unit.check 核對建立身分；指到的不是作品、不存在、或在社交空間就丟錯', held: '連鎖擱置成 fact_ref_held',
+        gone: '單位沒有刪除；同 id 另一次建立：fact_ref_held' },
     },
-    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind'],
+    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'canon', 'sourceRef'],
   },
   invalidate: {
     writers: ['invalidate'], tools: ['invalidate'],
@@ -212,7 +217,8 @@ export const INVENTORY = {
   // 跟版本 2 的 remember 一樣帶身分、由 factV2Check 核對（Store 寫入時一律帶；ref-inventory.test 另外核對巢狀的身分欄位）。
   supersede: {
     writers: ['supersede'], tools: ['supersede'],
-    v: { story: 2, social: 2 },
+    // Task 8：小說空間的新事實一律帶 canon（缺省 proposed），寫版本 4
+    v: { story: 4, social: 2 },
     creates: { fact: '新事實：同 id 已存在擱置成 fact_clash；被擱置（任何種類）時衝突表登記它的 id（HELD_TARGET），之後只憑 id 的引用連鎖擱置；被 double_supersede 擱置時資料列在、status = held，帶身分的引用由 refFact 擋下' },
     refs: {
       oldFactId: { to: 'fact', gen: 'oldFactGen', genIn: ['story', 'social'], check: 'refFact：核對建立身分、status = held 也擋；at 要嚴格晚於它的開始；已被取代或在 at 已不成立就擱置成 double_supersede',

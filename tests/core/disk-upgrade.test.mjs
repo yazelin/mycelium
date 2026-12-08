@@ -59,10 +59,18 @@ async function buildOld(rev, withUnits) {
   const old = await oldCore(rev);
   if (!old) return null;
   const cfg = mkdirs();
-  const s = old.openStore(cfg);
-  fill(s, { withUnits });
-  const ops = s.oplog.readAll().length;
-  s.close();
+  // 盤點表核對是新程式的規則（例如 Task 8 起小說空間的 remember 一律版本 4），不套在舊程式寫的操作上
+  const hook = globalThis.__myceliumOpCheck;
+  globalThis.__myceliumOpCheck = undefined;
+  let s, ops;
+  try {
+    s = old.openStore(cfg);
+    fill(s, { withUnits });
+    ops = s.oplog.readAll().length;
+    s.close();
+  } finally {
+    globalThis.__myceliumOpCheck = hook;
+  }
   const db = new DatabaseSync(cfg.dbPath);
   db.prepare('INSERT INTO vectors(ref_id, kind, model, dim, vec) VALUES (?,?,?,?,?)').run('f-x', 'fact', '測試模型', 2, Buffer.from([1, 2, 3, 4]));
   db.close();

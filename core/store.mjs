@@ -12,6 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt } from './events.mjs';
+import { checkCanon, checkSourceRef } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED } from './units.mjs';
 
@@ -481,6 +482,23 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     }
   };
 
+  // Task 8：作品範圍要是這個空間的作品（kind = work）。回寫進操作的 { work, workGen }（沒給回空物件）。
+  const workArg = (space, work) => {
+    if (work == null) return {};
+    const u = typeof work === 'string' ? get('SELECT kind, created_op FROM units WHERE id = ? AND space IS ?', work, space ?? null) : null;
+    if (!u || u.kind !== 'work') throw new Error(`作品範圍（work）要指向這個空間的作品：${JSON.stringify(work)}`);
+    return { work, workGen: u.created_op };
+  };
+  // 小說空間：等級缺省 proposed；社交空間給等級、作品範圍、出處都丟錯（canon_rules 關閉）。回要寫進操作的欄位。
+  const canonArgs = (sp, { canon, work, sourceRef }) => {
+    const story = sp?.kind === 'story';
+    if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
+    checkCanon(sp, canon);
+    checkSourceRef(sp, sourceRef);
+    if (!story) return {};
+    return { canon: canon ?? 'proposed', ...workArg(sp.id, work), ...(sourceRef != null ? { sourceRef } : {}) };
+  };
+
   const store = {
     db,
     device,
@@ -767,8 +785,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // 只用舊欄位（或 subject 指實體、客體用舊欄位）時寫出的操作跟以前相同（版本 1）。
     // 用到敘事單位當主體、或 object 時寫版本 2：引用的對象要在同一個空間，操作會帶上寫入當下看到的身分（見 refs.mjs）。
     // 社交空間的操作維持版本 1：object 是實體、事實、文字時換成舊欄位寫出，其他種類不接受。
+    // Task 8：canon（小說空間缺省 proposed，社交空間不能給）、work（作品範圍：這個空間的作品）、sourceRef（出處位置）。
+    // 小說空間的 remember 一律帶 canon，所以一律寫版本 4（舊程式遇到停下，不會丟掉等級與作品範圍）。
     remember(space, { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo,
-      audience, sourceEpisode, confidence, author, supersedes }) {
+      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef }) {
       checkAudience(audience);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       if (object != null && [objectEntity, objectText, objectFact].some((v) => v != null)) {
@@ -780,23 +800,21 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       let subjId = sub ? sub.id : subjectId;
       const hasOld = Array.isArray(supersedes) && supersedes.length > 0;
       const filled = (v) => v != null && v !== '';
-      const refsFact = filled(objectFact);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if ((sub || obj) && !sp) throw new Error(`找不到空間：${space}`);
       const story = sp?.kind === 'story';
+      const extra = canonArgs(sp, { canon, work, sourceRef });
       // 來源紀錄要在這個空間（所有空間都查；以前不查，facts 會留下指向不存在紀錄的值）
       const srcEp = filled(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space ?? null) : null;
       if (filled(sourceEpisode) && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
-      // 帶故事時間（章節軸才有時間點可核對）
-      const timed = sp?.time_axis === 'chapter' && (filled(validFrom) || filled(validTo));
       // 這次用 id 引用的事實或紀錄，同一個 id 有寫入被擱置過（例如兩台用舊格式寫了同 id、內容不同的事實）：只憑 id 認不出是哪一筆，
       // 不帶建立身分的操作會被套用層擱置，所以不論哪種空間都改寫版本 2、帶上建立身分。Store 自己產生的 id 不會相撞，正常情況走不到。
       const ambiguous = [objectFact, obj?.kind === 'fact' ? obj.id : null, ...(hasOld ? supersedes : [])].some((id) => heldWrite(db, space, 'fact', id) !== null)
         || heldWrite(db, space, 'episode', sourceEpisode) !== null;
-      // 寫成版本 2 的條件：主體不是實體、客體用 object 給；或在小說空間取代舊事實、引用另一條事實（含舊欄位 objectFact）、
-      // 帶故事時間、帶來源紀錄（版本 2 才帶得了建立身分與時間點的擺放，套用層才會核對）；或上面那種認不出對象的情況。
+      // 寫成新格式（版本 2 以上）的條件：主體不是實體、客體用 object 給；小說空間（Task 8 起一律帶 canon，寫版本 4；以前只有取代舊事實、
+      // 引用另一條事實、帶故事時間、帶來源紀錄時才寫新格式）；或上面那種認不出對象的情況。新格式才帶得了建立身分與時間點的擺放，套用層才會核對。
       // 其餘的社交空間寫入維持版本 1，欄位跟以前相同。
-      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || (story && (hasOld || refsFact || timed || srcEp != null)) || ambiguous;
+      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || story || ambiguous;
       if (v2 && !story) {
         const plain = (!sub || sub.kind === 'entity') && ['entity', 'fact', 'text'].includes(obj?.kind ?? 'text');
         if (!plain) throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);
@@ -853,6 +871,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         }
         if (srcEp != null) data.sourceEpisodeGen = srcEp.created_op;
       }
+      Object.assign(data, extra);
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。
       // 主體範圍：合併後是同一人的所有 id，走主體索引，不必把同謂語的事實全部讀出來逐筆 resolve。
@@ -910,8 +929,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // （客體擇一：objectEntity、objectText、objectFact、object；validTo、sourceEpisode、confidence、author）。
     // 寫入前拒絕：可見範圍較私下（同 remember 的 supersedes）、at 跟舊事實的開始相同（請用 correct）、at 不晚於舊事實的開始、
     // 舊事實已被取代（請改取代取代它的那條）、舊事實在 at 已經不成立、route 非空。操作帶舊事實的建立身分與 at 的節點（套用層核對）。
+    // Task 8：小說空間的新事實帶 canon（缺省 proposed）與作品範圍（缺省沿用舊事實的作品），寫版本 4；社交空間給這些丟錯。
     supersede(space, oldFactId, { at, audience, predicate, subjectId, subject, objectEntity, objectText, objectFact, object,
-      validTo, sourceEpisode, confidence, author, route } = {}) {
+      validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef } = {}) {
       checkAudience(audience);
       if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
@@ -965,6 +985,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (srcEp) { fact.sourceEpisode = sourceEpisode; fact.sourceEpisodeGen = srcEp.created_op; }
       if (confidence != null) fact.confidence = confidence;
       if (author != null) fact.author = author;
+      Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef }));
       const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };
       const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;
       if (node != null) data.atGen = node;

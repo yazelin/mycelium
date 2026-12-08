@@ -290,7 +290,7 @@ test('remember 的 subject／object 與 get_unit：主詞是敘事單位、受�
   assert.equal(body(out[11]).unit.id, '章');
   const ops = store.oplog.readAll().filter((o) => o.type === 'remember');
   assert.equal(ops.length, 2);
-  assert.ok(ops.every((o) => o.v === 2 && o.data.subjectKind === 'unit' && typeof o.data.subjectGen === 'string'));
+  assert.ok(ops.every((o) => o.v === 4 && o.data.canon === 'proposed' && o.data.subjectKind === 'unit' && typeof o.data.subjectGen === 'string'));
 });
 
 test('list_merges 列出待決定的合併，resolve_merge 選定後生效', async () => {

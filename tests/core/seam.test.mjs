@@ -101,13 +101,14 @@ function effect(d, op) {
 }
 
 for (const [name, entry] of Object.entries(TIME_ENTRIES)) {
-  test(`時間寫入的入口（${name}）：小說空間寫版本 2、帶節點；點被另一台移除、移動、移除後同 id 重新插入，都擱置`, (t) => {
+  test(`時間寫入的入口（${name}）：小說空間寫新格式（remember 是版本 4，其餘版本 2）、帶節點；點被另一台移除、移動、移除後同 id 重新插入，都擱置`, (t) => {
     quiet(t);
     const base = [...baseOps(), F0];
     const s = storeWith(base);
     const [op] = emitted(s, entry.run);
     s.close();
-    assert.equal(op.v, 2, `${op.type} 帶故事時間，在小說空間要寫成版本 2：${JSON.stringify(op)}`);
+    const wantV = op.type === 'remember' ? 4 : 2;
+    assert.equal(op.v, wantV, `${op.type} 帶故事時間，在小說空間要寫成版本 ${wantV}：${JSON.stringify(op)}`);
     assert.equal(op.data[entry.gen], seedNode(3), `${op.type} 要帶寫入當下 t3 所在的節點（${entry.gen}）`);
     // 對照：沒有人動時間點，照常生效、沒有衝突
     const free = assertEveryArrival(base, [op]).d;
@@ -139,13 +140,13 @@ for (const [name, entry] of Object.entries(TIME_ENTRIES)) {
   });
 }
 
-test('日期軸的小說空間、社交空間：帶時間的寫入沒有時間點可核對，照舊寫版本 1（社交空間的操作逐欄位不變）', () => {
+test('日期軸的小說空間、社交空間：帶時間的寫入沒有時間點可核對（小說空間 Task 8 起帶 canon、寫版本 4，不帶節點）；社交空間照舊寫版本 1、逐欄位不變', () => {
   const s = storeWith([mkOp('create_space', { name: '日期軸的故事', kind: 'story', timeAxis: 'date' }, 1, { space: 'd1' }),
     mkOp('create_entity', { entityId: 'p1', type: 'person', name: '甲' }, 2, { space: 'd1' }),
     mkOp('create_space', { name: '聊天', kind: 'social', timeAxis: 'date' }, 3, { space: 'c' }),
     mkOp('create_entity', { entityId: 'q1', type: 'person', name: '乙' }, 4, { space: 'c' })]);
   let [op] = emitted(s, () => s.remember('d1', { subjectId: 'p1', predicate: '出發', validFrom: '2026-01-01', audience: 'public', author: 't' }));
-  assert.equal('v' in op, false);
+  assert.deepEqual([op.v, op.data.canon, 'validFromGen' in op.data], [4, 'proposed', false]);
   [op] = emitted(s, () => s.logEpisode('d1', { at: '2026-01-01', source: '對話', audience: 'public', body: '甲說了一段話' }));
   assert.equal('v' in op, false);
   const ops = emitted(s, () => {
@@ -338,7 +339,7 @@ test('Store 的 remember：sourceEpisode 指向不存在、或別的空間的紀
   assert.equal(lines(s), n);
   const [a] = emitted(s, () => s.remember('s1', { ...st, sourceEpisode: epS }));
   const epOp = s.oplog.readAll().find((o) => o.data?.episodeId === epS);
-  assert.deepEqual([a.v, a.data.sourceEpisode, a.data.sourceEpisodeGen], [2, epS, epOp.id]);
+  assert.deepEqual([a.v, a.data.sourceEpisode, a.data.sourceEpisodeGen], [4, epS, epOp.id]);
   const [b] = emitted(s, () => s.remember('c', { ...so, sourceEpisode: epC }));
   assert.deepEqual(['v' in b, b.data.sourceEpisode, 'sourceEpisodeGen' in b.data], [false, epC, false]);
   s.close();
@@ -467,19 +468,19 @@ test('版本 1 的 sourceEpisode 指向從來不存在的紀錄：照舊寫入�
   assert.equal(warn.mock.calls.filter((x) => String(x.arguments[0]).includes('來源紀錄')).length, 0);
 });
 
-test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、帶被取代事實的建立身分', () => {
+test('Store：小說空間的取代即使不帶故事時間，也寫新格式（Task 8 起版本 4）、帶被取代事實的建立身分', () => {
   const s = storeWith(baseOps());
   const f = s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
   const fOp = s.oplog.readAll().find((o) => o.data?.factId === f);
   const [op] = emitted(s, () => s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '山上', supersedes: [f], audience: 'public', author: 't' }));
-  assert.deepEqual([op.v, op.data.supersedesGen, 'validFrom' in op.data], [2, [fOp.id], false]);
+  assert.deepEqual([op.v, op.data.supersedesGen, 'validFrom' in op.data], [4, [fOp.id], false]);
   s.close();
 });
 
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
-test('重播語意版本：7b 第五輪之後是 12', async () => {
+test('重播語意版本：Task 8 之後是 13', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 12);
+  assert.equal(REPLAY_REV, 13);
 });
 
 // ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----
