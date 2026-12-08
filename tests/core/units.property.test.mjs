@@ -216,7 +216,7 @@ function identities(byId) {
 }
 
 const newStats = () => ({ moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0, refHeld: 0, sawChecks: 0,
-  aliasChecks: 0, dupRefHeld: 0, clashSameNow: 0, basedChecks: 0, ordNotes: 0, ordSame: 0, outApplied: 0, outLost: 0, outHeld: 0, outRejected: 0 });
+  aliasChecks: 0, dupRefHeld: 0, clashSameNow: 0, basedChecks: 0, ordNotes: 0, ordSame: 0, outApplied: 0, sameValue: 0, outLost: 0, outHeld: 0, outRejected: 0 });
 
 // 依排序逐筆套用，檢查性質與規格斷言。回傳統計。
 function stepCheck({ ops, seen }) {
@@ -334,6 +334,11 @@ function stepCheck({ ops, seen }) {
             `${op.id} 被當成無效輸入略過，但它不是產生器故意產的格式錯誤（${JSON.stringify(d)}）`);
         } else if (after && got === want && (!ow || ow.new_value === want)) {
           stats.outApplied++;
+          // 值相同不代表這筆真的套用了：寫的值等於現值時，實作若偷偷跳過，資料列看起來一模一樣。
+          // 這裡依排序逐筆套用，這筆的時間戳一定最新，所以生效之後這個欄位的時間戳要是這筆操作的 hlc。
+          const stamp = db.prepare('SELECT hlc FROM unit_fields WHERE unit_id = ? AND field = ?').get(d.unitId, d.field)?.hlc;
+          assert.equal(stamp, op.hlc, `${op.id} 改 ${d.unitId} 的 ${d.field}：值對得上，但欄位的時間戳不是這筆操作的（這筆沒有真的套用）`);
+          if (got === (target ? target[d.field === 'present' ? 'present_json' : d.field] : undefined)) stats.sameValue++;
           assertSaw(op, target, d.unitGen, '更新');
         } else if (ow && ow.old_value === want) {
           stats.outLost++;
@@ -404,5 +409,6 @@ test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   assert.ok(total.clashSameNow >= 3, `「內容跟目前碰巧相同、但不是同一個身分的建立」太少：${JSON.stringify(total)}`);
   assert.ok(total.ordNotes > 50 && total.ordSame > 50, `別名的位置差異（有、沒有）跑得太少：${JSON.stringify(total)}`);
   assert.ok(total.outApplied > 300 && total.outHeld > 100 && total.outRejected > 10, `更新、移動的結局有的太少：${JSON.stringify(total)}`);
+  assert.ok(total.sameValue > 20, `「寫的值等於現值」的更新太少：${JSON.stringify(total)}`);
   if (process.env.UNITS_PROP_STATS) console.log(JSON.stringify(total));
 });
