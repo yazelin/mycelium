@@ -5,6 +5,7 @@
 //   3. 生效的事實、事件不指向 held 的事實；held 的事實、事件都有對應的衝突紀錄（不靜默丟資料）。
 //   4. 小說空間裡生效的更正，等級不低於舊事實（作者用 canon_downgrade 的改採後到者明示接受的除外）。
 //   第二輪起另外統計 corrected_target（含改採後到者）與更正的新事實沿用終止的涵蓋量（快取一致由 cacheProblems 檢查）。
+//   6. 第四輪：用更正、取代連成一族，查 w、w2 的每個時間點一族最多一條成立（K1 更正的更正、I-a 續作自己的時間線）；統計更正的更正、範圍內新事實自己有取代的筆數。
 //   5. 第三輪：用查詢層的濾網，查 w、w2 時同一條被更正的事實最多一種說法（最具體範圍勝出）；統計範圍互相包含、同時生效的組數。
 //   2、3、4 在前 FULL 組的每一筆補套之後都檢查。
 // 種子：環境變數 PROP_SEED（整數），預設 20261208。內容全是虛構的甲乙丙丁。
@@ -58,8 +59,10 @@ function gen(r) {
   for (let i = 0; i < n; i++) {
     const k = 20 + i;
     const dev = r.pick(['A', 'B', 'C']);
-    const target = r.pick([...made.keys()]);
     const roll = r.int(100);
+    // 第四輪 K1：更正有三成機會挑已經是更正新事實的（更正的更正，範圍另外亂選，會跨範圍、多層）
+    const heirs = [...made.keys()].filter((id) => id.startsWith('c'));
+    const target = roll < 40 && heirs.length && r.int(10) < 3 ? r.pick(heirs) : r.pick([...made.keys()]);
     let op;
     if (roll < 40) {
       // 更正：有時只撤回、有時帶作品範圍、偶爾身分對不上
@@ -74,7 +77,7 @@ function gen(r) {
         const fw = r.int(10) === 0 ? r.pick([null, 'w', 'w2']) : (scope ?? workOf.get(target) ?? null);
         data.fact = { factId: `c${i}`, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `第${i}說` }, audience: 'public', canon: cn,
           ...(fw ? { work: fw, workGen: works[fw] } : {}) };
-        workOf.set(`c${i}`, fw);
+        workOf.set(`c${i}`, fw ?? scope ?? workOf.get(target) ?? null); // 沒給作品時套用層補成範圍或舊事實的作品
       }
       op = mkOp('correct', data, k, { dev, v: 4 });
       if (data.fact) made.set(data.fact.factId, op.id);
@@ -83,8 +86,10 @@ function gen(r) {
       const id = `n${i}`;
       const at = T[2 + r.int(8)];
       op = mkOp('supersede', { oldFactId: target, oldFactGen: made.get(target), at, atGen: seedNode(at), route: null,
-        fact: { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS) } }, k, { dev, v: 4 });
+        fact: { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS),
+          ...(workOf.get(target) ? { work: workOf.get(target), workGen: works[workOf.get(target)] } : {}) } }, k, { dev, v: 4 });
       made.set(id, op.id);
+      workOf.set(id, workOf.get(target) ?? null); // 第四輪：取代的新事實作品同舊事實（Store 的預設）
       held.push(op.id);
     } else if (roll < 63) {
       const at = T[2 + r.int(8)];
@@ -133,6 +138,34 @@ function oneVersion(db, where) {
   return nested;
 }
 
+// 第四輪 I-a、K1：每個時間點一種說法。用更正、取代（生效、沒有路線）把事實連成一族，查 w、w2 的每個時間點，
+// 一族裡呈現（查詢層同一套濾網）而且在那個時間點成立（valid_from ≤ t < valid_to）的事實最多一條。
+const TI = (t) => (t == null || t === '' ? null : T.indexOf(t));
+function oneAtATime(db, where) {
+  const facts = db.prepare('SELECT * FROM facts').all();
+  const parent = new Map(facts.map((f) => [f.id, f.id]));
+  const find = (x) => { while (parent.get(x) !== x) x = parent.get(x); return x; };
+  for (const e of db.prepare(`SELECT fact_id, by_fact FROM fact_events WHERE status = 'active' AND by_fact IS NOT NULL
+      AND kind IN ('correct', 'supersede') AND (route IS NULL OR route = '')`).all()) {
+    if (parent.has(e.fact_id) && parent.has(e.by_fact)) parent.set(find(e.fact_id), find(e.by_fact));
+  }
+  for (const [q, chain] of Object.entries(CHAINS)) {
+    const sc = { chain: new Set(chain) };
+    const shown = facts.filter((f) => f.status === 'active' && !outOfScope(f, sc) && !corrected(db, f, sc));
+    for (let t = 0; t < T.length; t++) {
+      const byRoot = new Map();
+      for (const f of shown) {
+        const from = TI(f.valid_from);
+        const to = TI(f.valid_to);
+        if ((from != null && from > t) || (to != null && t >= to)) continue;
+        const k = find(f.id);
+        byRoot.set(k, [...(byRoot.get(k) ?? []), f.id]);
+      }
+      for (const ids of byRoot.values()) assert.ok(ids.length <= 1, `${where}查 ${q} 在 ${T[t]} 同一族有兩種以上說法：${ids.join('、')}`);
+    }
+  }
+}
+
 // 作者用 canon_downgrade 的改採後到者明示接受的更正
 function accepted(d) {
   return new Set(d.conflicts.filter((c) => c.kind === 'canon_downgrade' && c.status === 'resolved' && c.resolution === 'take_second').map((c) => c.id));
@@ -166,7 +199,7 @@ function invariants(d, where) {
 
 test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏、等級不降`, () => {
   const r = rng(SEED);
-  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0, nested: 0 };
+  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0, nested: 0, chained: 0, ownTimeline: 0 };
   const quiet = console.warn;
   console.warn = () => {};
   try {
@@ -178,6 +211,11 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
       rebuildAll(mem, ops);
       const want = dumpDb(mem);
       seen.nested += oneVersion(mem, where);
+      oneAtATime(mem, where);
+      seen.chained += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active'
+        && want.fact_events.some((x) => x.kind === 'correct' && x.status === 'active' && x.by_fact === e.fact_id)).length;
+      seen.ownTimeline += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active' && e.work != null && e.by_fact != null
+        && want.fact_events.some((x) => x.kind === 'supersede' && x.status === 'active' && x.fact_id === e.by_fact)).length;
       mem.close();
       const tail = ops.slice(base);
       for (let i = tail.length - 1; i > 0; i--) { const j = r.int(i + 1); [tail[i], tail[j]] = [tail[j], tail[i]]; }
@@ -213,7 +251,7 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
   } finally { console.warn = quiet; }
   if (process.env.PROP_SHOW) console.error(J(seen));
   enough(seen.dc >= 20 && seen.cd >= 20 && seen.dcResolved >= 3 && seen.cdResolved >= 3 && seen.corrected >= 50 && seen.scoped >= 20
-    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10 && seen.nested >= 10, `涵蓋量不足：${J(seen)}`);
+    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10 && seen.nested >= 10 && seen.chained >= 10 && seen.ownTimeline >= 5, `涵蓋量不足：${J(seen)}`);
 });
 
 // 拿來竄改的更正：生效、有新事實、不分作品、不是作者明示接受的較低等級
