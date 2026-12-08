@@ -456,6 +456,12 @@ function insertTimePoint(db, op, opts = {}) {
   if (typeof label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(d.label)}`);
   const after = d.after ?? null;
   if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
+  // 錨點有一筆插入被擱置：這筆認不出接在哪個點後面。要在「同內容視為同一筆」與登記別名之前就擋，
+  // 不然 B 接在自己（被擱置的）x 後的 y，會被當成 A 接在 A 的 x 後的 y（第三輪 1）。
+  if (after != null) {
+    const held = anchorHeld(db, sp.id, after);
+    if (held) return holdOp(db, op, 'time_point_ref_held', held, `插入的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
+  }
   const cur = liveNode(db, sp.id, id);
   if (cur) {
     // 同一個 id 被兩台各自插入：label 與錨點都相同視為同一筆
@@ -479,8 +485,6 @@ function insertTimePoint(db, op, opts = {}) {
   if (after != null) {
     anchor = liveNode(db, sp.id, after);
     if (!anchor) return holdOp(db, op, 'time_point_violation', null, `插入的錨點不存在：${after}`);
-    const held = anchorHeld(db, sp.id, after);
-    if (held) return holdOp(db, op, 'time_point_ref_held', held, `插入的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   }
   const next = placeNode(db, op, sp.id, { id, label, labelHlc: op.hlc, anchor, afterId: after, idx: 0, via: 'insert' }, currentIds(db, sp));
   return finish(db, sp, next);

@@ -543,3 +543,20 @@ test('全文索引一致的斷言真的會查實體：刪掉實體的索引列�
   assert.throws(() => assertFtsConsistent(db), /不一致/);
   db.close();
 });
+
+// ---- 第三輪 1：同內容插入的「等同」判斷不能繞過錨點連鎖擱置 ----
+test('B 的上游 x 被擱置，B 插的同 id、同內容 y 不得被當成 A 的 y；依賴 y 的 z 也擱置（120 種排列）', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const yA = ins('y', 'x', 21, 'A');
+  const xB = ins('x', 't5', 22, 'B');
+  const yB = ins('y', 'x', 23, 'B');
+  const zB = ins('z', 'y', 24, 'B');
+  const r = assertEveryArrival(baseOps(), [xA, yA, xB, yB, zB]);
+  assert.equal(r.count, 120);
+  assert.deepEqual(conflicts(r.d), sortRows([[xB.id, 'time_point_clash', 'pending'], [yB.id, 'time_point_ref_held', 'pending'], [zB.id, 'time_point_ref_held', 'pending']]));
+  assert.equal(chaptersOf(r.d).includes('z'), false);
+  assert.equal(r.d.tp_alias.some((a) => a.alias === `${yB.id}:0`), false, 'B 的 y 不該被登記成 A 的 y 的別名');
+  // 對照：B 看過 A 的 x（沒有自己插 x），同內容的 y 視為同一筆，z 照常
+  const ok = assertEveryArrival(baseOps(), [xA, yA, yB, zB]).d;
+  assert.deepEqual([ok.conflicts, chaptersOf(ok).slice(0, 4)], [[], ['t0', 'x', 'y', 'z']]);
+});

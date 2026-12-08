@@ -251,6 +251,10 @@ function insert(st, op, retry) {
   if (typeof label !== 'string') skip('label 不合法');
   const after = d.after ?? null;
   if (after === id) skip('排在自己之後');
+  if (after != null) { // 錨點擱置要在「同內容視為同一筆」之前擋（第三輪 1）
+    const ah = anchorHeld(st, op.space ?? null, after);
+    if (ah) return hold(st, op, 'time_point_ref_held', ah);
+  }
   const cur = live(sp, id);
   if (cur) {
     if (cur.label === label && cur.afterId === after) { // 視為同一筆
@@ -266,8 +270,6 @@ function insert(st, op, retry) {
   if (after != null) {
     const a = live(sp, after);
     if (!a) return hold(st, op, 'time_point_violation');
-    const ah = anchorHeld(st, op.space ?? null, after);
-    if (ah) return hold(st, op, 'time_point_ref_held', ah);
     parent = a.node;
   }
   addNode(sp, op, 0, { id, label, labelHlc: op.hlc, parent, afterId: after }, 'insert');
