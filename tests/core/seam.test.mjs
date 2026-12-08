@@ -732,3 +732,23 @@ test('Store：before、after 換算之外也把引用寫進版本 2 操作（bef
   assert.deepEqual([mu.data.afterUnit, mu.data.afterUnitGen], ['b', cu.id]);
   s.close();
 });
+
+// ---- 第四輪 I5：add_alias 的實體 ----
+test('Store.addAlias：實體不存在或在別的空間就拒絕、不寫操作；歷史操作照舊寫入但留警告', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const s = storeWith(baseOps());
+  s.createSpace({ id: 's2', name: '乙', kind: 'social' });
+  const other = s.upsertEntity('s2', { type: 'person', name: '戊' }).entityId;
+  const n = lines(s);
+  assert.throws(() => s.addAlias('s1', 'ghost', '幽靈', { platform: 'p', isHandle: true }), /找不到人物/);
+  assert.throws(() => s.addAlias('s1', other, '戊仔'), /找不到人物/);
+  assert.equal(lines(s), n);
+  assert.equal(s.findByHandle('s1', 'p', '幽靈'), null);
+  s.addAlias('s1', 'e1', '阿甲');
+  s.close();
+  // 歷史操作（舊程式寫的）：照舊寫入，留警告
+  const old = mkOp('add_alias', { aliasId: 'a-ghost', entityId: 'ghost', alias: '幽靈' }, 20, { dev: 'B' });
+  const d = assertThreeWay([...baseOps(), old]);
+  assert.equal(d.aliases.find((a) => a.id === 'a-ghost')?.entity_id, 'ghost');
+  assert.ok(warn.mock.calls.some((x) => String(x.arguments[0]).includes('ghost')), '要留警告');
+});

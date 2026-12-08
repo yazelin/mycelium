@@ -150,6 +150,10 @@ function addAlias(db, op) {
     || cur.is_handle !== handle || cur.audience !== audience)) {
     return holdOp(db, op, 'alias_clash', d.aliasId, `別名 ${d.aliasId} 已經存在（另一筆操作寫入的，內容不同），這筆沒有寫入`);
   }
+  // 實體不存在或在別的空間（較早的程式寫入時不檢查）：結果照舊（寫入），留警告讓人知道有孤兒別名（第四輪 I5）
+  if (!cur && !db.prepare('SELECT 1 AS x FROM entities WHERE id = ? AND space IS ?').get(nul(d.entityId), nul(op.space))) {
+    console.warn(`別名指向的人物不在這個空間，照舊寫入：${d.entityId}（${op.id}）`);
+  }
   const fresh = db.prepare(`INSERT OR IGNORE INTO aliases(id, space, entity_id, alias, alias_key, platform, is_handle, conflict, audience)
     VALUES (?,?,?,?,?,?,?,0,?)`).run(nul(d.aliasId), nul(op.space), nul(d.entityId), nul(d.alias), key, platform, handle, audience).changes > 0;
   if (handle) {

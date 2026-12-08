@@ -657,6 +657,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
 
     addAlias(space, entityId, alias, { platform, isHandle, audience } = {}) {
       if ([...nameKey(alias)].length < 2) throw new Error('別名至少兩個字');
+      // 實體要在這個空間（第四輪 I5）：不然別名成了孤兒，findByHandle 還會回傳不存在的人物
+      if (!get('SELECT 1 AS x FROM entities WHERE id = ? AND space IS ?', entityId ?? null, space ?? null)) throw new Error(`找不到人物：${entityId}（要在空間 ${space} 裡）`);
       const aliasId = ulid();
       const data = { aliasId, entityId, alias };
       if (platform != null) data.platform = platform;
