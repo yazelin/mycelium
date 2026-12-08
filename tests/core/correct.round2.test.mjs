@@ -304,7 +304,7 @@ test('I2：衝突清單給非作者本人的樣板，double_correct、canon_down
   s.close();
 });
 
-// ---- I3：更正的範圍與新事實的作品；範圍互相包含的兩筆更正 ----
+// ---- I3：更正的範圍與新事實的作品；範圍互相包含的兩筆更正（第三輪起可以同時生效，見 correct.round3.test.mjs）----
 // 重播用：作品 w1、以 w1 為本的 w2、w3（兩部續作互不包含）
 const W = (id, k, basedOn) => mkOp('create_unit', { unitId: id, parent: null, kind: 'work', title: id, ord: `a${k}`, ...(basedOn ? { basedOn: basedOn.id, basedOnGen: basedOn.gen } : {}) }, k, { v: 2 });
 const w1 = W('w1', 6); w1.gen = w1.id;
@@ -331,57 +331,42 @@ test('I3（審查 e5 情況 A、B）：新事實的作品要等於更正的範�
   }
 });
 
-test('I3（審查 e5 情況 D）：已有不分作品的更正，作品範圍的更正入口拒絕並指引改更正新事實；照做之後原作、續作各一種說法', () => {
+test('I3（審查 e5 情況 D，第三輪改）：已有不分作品的更正，作品範圍的更正可以直接寫，也可以更正勘誤後的新事實；兩種做法原作、續作各一種說法', () => {
   const { s, 甲, W1 } = story();
   const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
   const x = s.remember('s1', { subjectId: 甲, predicate: '是乙的', objectText: '兄長', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
   const g = s.correct('s1', x, { fact: { objectText: '堂兄', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
-  assert.throws(() => s.correct('s1', x, { fact: { objectText: '表兄', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' }), new RegExp(`這條事實在不分作品的範圍已經被更正成 ${g.factId}.*要在這部作品另外改`));
   s.correct('s1', g.factId, { fact: { objectText: '表兄', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
   const q = (work) => s.recall('s1', { names: ['甲某'], audiences: ['public'], work }).text;
   assert.match(q(W1), /堂兄/);
   assert.doesNotMatch(q(W1), /表兄|兄長/);
   assert.match(q(W2), /表兄/);
   assert.doesNotMatch(q(W2), /堂兄|兄長/);
-  // 反過來：已有作品範圍的更正，不分作品的、範圍包含它的（原作）都拒絕
+  // 第三輪：直接更正原事實（範圍互相包含）也可以，查詢時最具體的範圍勝出
   const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
   s.correct('s1', y, { fact: { objectText: '村裡', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
-  assert.throws(() => s.correct('s1', y, { fact: { objectText: '鎮上', canon: 'source' }, reason: '原作勘誤', audience: 'public' }), /這條事實在作品.*跟這次的範圍互相包含/);
-  assert.throws(() => s.correct('s1', y, { fact: { objectText: '鎮上', canon: 'source' }, work: W1, reason: '原作勘誤', audience: 'public' }), /這條事實在作品.*跟這次的範圍互相包含/);
+  s.correct('s1', y, { fact: { objectText: '鎮上', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
+  assert.match(q(W1), /鎮上/);
+  assert.doesNotMatch(q(W1), /村裡|城裡/);
+  assert.match(q(W2), /村裡/);
+  assert.doesNotMatch(q(W2), /鎮上|城裡/);
   s.close();
 });
 
-test('I3：範圍互相包含的兩筆更正並行，後到者擱置成 corrected_target；互不包含的續作各自生效；每種到達順序相同', (t) => {
+test('I3（第三輪改）：範圍互相包含的兩筆更正並行都生效、沒有衝突；互不包含的續作各自生效；每種到達順序相同', (t) => {
   quiet(t);
   const g = cor(20, 'A', { factId: 'ng' });
   const sc = cor(21, 'B', { factId: 'n2', work: 'w2', workGen: w2.id });
   const r1 = assertEveryArrival(wBase(), [g, sc]);
-  assert.deepEqual(r1.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[sc.id, 'corrected_target', g.id]]);
-  assert.deepEqual([row(r1.d, 'n2'), row(r1.d, 'ng').status], [undefined, 'active']);
-  const sc0 = cor(19, 'B', { factId: 'n2', work: 'w2', workGen: w2.id });
-  const r2 = assertEveryArrival(wBase(), [g, sc0]);
-  assert.deepEqual(r2.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[g.id, 'corrected_target', sc0.id]]);
+  assert.deepEqual([r1.d.conflicts, row(r1.d, 'n2').status, row(r1.d, 'ng').status], [[], 'active', 'active']);
   // 原作範圍與續作範圍（續作的鏈包含原作）
   const s1 = cor(20, 'A', { factId: 'n1', work: 'w1', workGen: w1.id });
   const r3 = assertEveryArrival(wBase(), [s1, sc]);
-  assert.deepEqual(r3.d.conflicts.map((c) => [c.id, c.kind]), [[sc.id, 'corrected_target']]);
+  assert.deepEqual([r3.d.conflicts, row(r3.d, 'n1').status, row(r3.d, 'n2').status], [[], 'active', 'active']);
   // 兩部互不包含的續作
   const s3 = cor(20, 'A', { factId: 'n3', work: 'w3', workGen: w3.id });
   const r4 = assertEveryArrival(wBase(), [s3, sc]);
   assert.deepEqual([r4.d.conflicts, row(r4.d, 'n2').status, row(r4.d, 'n3').status], [[], 'active', 'active']);
-  // corrected_target 的決議：擋住它的還在就維持待決
-  const k = assertThreeWay([...wBase(), g, sc, pick(sc.id, 'take_second')]);
-  assert.deepEqual([k.conflicts[0].status, row(k, 'n2')], ['pending', undefined]);
-});
-
-test('I3：canon_downgrade、double_correct 的決議也重查範圍：已有範圍互相包含的生效更正就維持待決', (t) => {
-  quiet(t);
-  const low = cor(20, 'A', { factId: 'nl', canon: 'proposed', work: 'w2', workGen: w2.id });
-  const g = cor(21, 'B', { factId: 'ng' });
-  const d = assertThreeWay([...wBase(), low, g, pick(low.id, 'take_second')]);
-  const c = d.conflicts.find((x) => x.id === low.id);
-  assert.deepEqual([c.kind, c.status, row(d, 'nl').status], ['canon_downgrade', 'pending', 'held']);
-  assert.match(c.detail, /範圍/);
 });
 
 test('M1：correct 回傳的 affected 只列在這次範圍查詢時會標待審閱的事實（範圍外的續作不列）', () => {
@@ -396,23 +381,6 @@ test('M1：correct 回傳的 affected 只列在這次範圍查詢時會標待審
   assert.equal(r.hiddenAffected, 0);
   void r3;
   s.close();
-});
-
-test('I3：cacheProblems 抓得到同一條事實有兩筆範圍互相包含的生效更正', () => {
-  const g = cor(20, 'A', { factId: 'ng' });
-  const s3 = cor(21, 'B', { factId: 'n3', work: 'w3', workGen: w3.id, data: { oldFactId: 'f0' } });
-  const d = assertThreeWay([...wBase(), g, s3]);
-  assert.deepEqual(d.conflicts.map((c) => c.kind), ['corrected_target']);
-  assert.deepEqual(cacheProblems(d), []);
-  const bad = structuredClone(d);
-  const e = bad.fact_events.find((x) => x.id === g.id);
-  bad.fact_events.push({ ...e, id: 'op-Z-9', op_id: 'op-Z-9', work: 'w2', by_fact: null });
-  assert.match(cacheProblems(bad).join('\n'), /範圍互相包含/);
-  const ok = structuredClone(d);
-  ok.fact_events.push({ ...e, id: 'op-Z-9', op_id: 'op-Z-9', work: 'w2', by_fact: null }, { ...e, id: 'op-Z-8', op_id: 'op-Z-8', work: 'w3', by_fact: null });
-  ok.fact_events = ok.fact_events.filter((x) => x.id !== g.id);
-  ok.facts.find((f) => f.id === 'f0').corrected_by = null;
-  assert.doesNotMatch(cacheProblems(ok).join('\n'), /範圍互相包含/);
 });
 
 test('C1（性質測試種子 42 第 99 組）：新事實沿用了取代、之後自己被失效在更早的時間點，superseded_by 不留沿用來的那條', (t) => {

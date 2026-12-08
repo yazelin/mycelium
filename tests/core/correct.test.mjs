@@ -208,7 +208,7 @@ test('重播：兩台各自更正同一事實（同一範圍）後到者擱置�
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.against, c.status]), [[b.id, 'double_correct', a.id, 'pending']]);
   assert.deepEqual([row(d, 'na').status, row(d, 'nb').status, row(d, 'nb').held_by, row(d, 'f0').corrected_by], ['active', 'held', b.id, a.id]);
   assert.deepEqual([ev(d, a.id).status, ev(d, b.id).status], ['active', 'held']);
-  // 範圍不同而且互不包含：兩部各自的作品（第二輪 I3：一筆不分作品、一筆帶作品是互相包含，後到者擱置成 corrected_target）
+  // 範圍不同而且互不包含：兩部各自的作品
   const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
   const w9 = mkOp('create_unit', { unitId: 'w9', parent: null, kind: 'work', title: '另一部', ord: 'b' }, 9, { v: 2 });
   const a2 = cor(20, 'A', { factId: 'na', text: '橋邊', work: 'w9', workGen: w9.id });
@@ -216,8 +216,9 @@ test('重播：兩台各自更正同一事實（同一範圍）後到者擱置�
   const r = assertEveryArrival([...baseOps(), w, w9, base()], [a2, b2]);
   assert.deepEqual(r.d.conflicts, []);
   assert.deepEqual([ev(r.d, a2.id).status, ev(r.d, b2.id).status, ev(r.d, b2.id).work, row(r.d, 'nb').work, row(r.d, 'f0').corrected_by], ['active', 'active', 'w', 'w', null]);
+  // 一筆不分作品、一筆帶作品（範圍互相包含）：第三輪起兩筆都生效，查詢時最具體的範圍勝出
   const r2 = assertEveryArrival([...baseOps(), w, base()], [a, b2]);
-  assert.deepEqual(r2.d.conflicts.map((c) => [c.id, c.kind]), [[b2.id, 'corrected_target']]);
+  assert.deepEqual([r2.d.conflicts, ev(r2.d, a.id).status, ev(r2.d, b2.id).status], [[], 'active', 'active']);
 });
 
 test('重播：等級低於舊事實的更正擱置成 canon_downgrade（against 是舊事實），新事實與事件 held，corrected_by 不寫；等級相同或較高照常；只撤回也比等級', (t) => {

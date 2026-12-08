@@ -59,6 +59,7 @@ const live = (f) => f != null && (f.status == null || f.status === 'active');
 // Task 8：作品範圍與更正濾網（計畫 Task 8「7b 之後的更新」第 6 點）。查詢給了 work = W：chain 是 W 與它的 based_on 鏈。
 //   範圍外：事實的 work 非空而且不在 chain 裡，不回傳（客體是範圍外的事實時跟看不到一樣，整條不呈現）。
 //   已被更正：corrected_by 非空（不分作品的生效更正），或給了 W 而有 work 在 chain 裡的生效更正，不回傳。
+//   第三輪：給了 W 時，更正的新事實若被鏈上範圍較具體的另一筆更正蓋過（最具體範圍勝出），也不回傳。
 // 沒給 work 不做作品過濾。範圍掛在 isVisible 函式上（isVisible.scope），跟可見範圍一起傳到每一道濾網。
 function scopeOf(store, space, work) {
   if (work == null) return { chain: null };
@@ -76,8 +77,24 @@ export function outOfScope(f, sc) {
 export function corrected(db, f, sc) {
   if (f.corrected_by != null && f.corrected_by !== '') return true;
   if (sc?.chain == null) return false;
-  return db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
-    .all(f.id).some((e) => sc.chain.has(e.work));
+  if (db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+    .all(f.id).some((e) => sc.chain.has(e.work))) return true;
+  return overridden(db, f, sc);
+}
+// 第三輪（主控 12-09 裁定「最具體範圍勝出」，待亞澤確認）：f 是某筆生效更正的新事實，而被更正的那條事實在作品鏈上
+// 另有範圍較具體的生效更正（鏈上越前面越具體，不分作品最寬）：在這個範圍裡 f 被蓋過，跟已被更正一樣不呈現。
+// 舊事實本身已經被那筆較具體的更正濾掉。不帶 work 的查詢不做這一步（照舊規則）。
+function overridden(db, f, sc) {
+  const order = [...sc.chain];
+  const rank = (w) => (w == null ? order.length : order.indexOf(w));
+  for (const e of db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active'").all(f.id)) {
+    const mine = rank(e.work ?? null);
+    if (mine < 0) continue; // 那筆更正的範圍不在這條鏈上
+    const narrower = db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+      .all(e.fact_id).some((o) => { const r = order.indexOf(o.work); return r >= 0 && r < mine; });
+    if (narrower) return true;
+  }
+  return false;
 }
 // 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
 function shown(store, f, isVisible) {

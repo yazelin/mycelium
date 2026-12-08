@@ -33,7 +33,7 @@ import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, nestedCorrect, nestedDetail } from './canon.mjs';
+import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -576,9 +576,7 @@ function correct(db, op, opts = {}) {
     event('held');
     return hold(db, op, kind, against, detail);
   };
-  // 審查 I3：範圍互相包含的生效更正已經存在：整筆擱置成 corrected_target（不寫事實與事件；決議時整筆重套）
-  const nest = nestedCorrect(db, old.f.id, d.work ?? null, op.id);
-  if (nest) return hold(db, op, 'corrected_target', nest.id, nestedDetail(old.f.id, nest, d.work ?? null));
+  // 第三輪：範圍互相包含（不分作品與作品、原作與續作）的更正可以同時生效，查詢時最具體的範圍勝出（query.mjs 的 overridden）
   const first = activeCorrect(db, old.f.id, d.work ?? null, op.id);
   if (first) {
     return heldAs('double_correct', first.id, `事實 ${old.f.id} 在${d.work == null ? '不分作品的範圍' : `作品 ${d.work} 的範圍`}已經被更正（事件 ${first.id}）；`

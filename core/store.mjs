@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede, nestedCorrect } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -533,11 +533,16 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   // Task 8：更正一條事實會影響的事實：客體鏈（最多三層）指到它、目前生效的事實。只列 public 與 audience 看得到的，
   // 看不到的只回數量（hiddenAffected）。
   // 審查 M1：帶作品範圍的更正，只列在那個範圍查詢時會出現的事實（不分作品的、作品鏈跟範圍互相包含的）。
+  // 第三輪：帶作品的更正，會蓋過作品鏈上範圍較寬的生效更正的新事實（最具體範圍勝出），引用那些新事實的也列。
   const affectedOf = (space, factId, audience, work = null) => {
     const scope = work == null ? null : new Set(workChain(db, work));
     const inScope = (w) => scope == null || w == null || w === '' || scope.has(w) || workChain(db, w).includes(work);
-    const seen = new Set([factId]);
-    let layer = [factId];
+    const order = work == null ? [] : workChain(db, work);
+    const wider = work == null ? [] : all_(`SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active'
+        AND by_fact IS NOT NULL AND work IS NOT ?`, factId, work)
+      .filter((e) => e.work == null || order.indexOf(e.work) > 0).map((e) => e.by_fact);
+    const seen = new Set([factId, ...wider]);
+    let layer = [factId, ...wider];
     const found = [];
     for (let depth = 0; depth < 3 && layer.length; depth++) {
       const next = [];
@@ -1109,15 +1114,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         throw new Error(seenOld ? `這條事實在這個範圍已經被更正（事件 ${prev.id}）；要再改請更正那筆更正的新事實`
           : '這條事實在這個範圍已經被更正；要再改請更正那筆更正的新事實');
       }
-      // 審查 I3：範圍互相包含的生效更正（不分作品的、或作品鏈互相包含的）
-      const nest = nestedCorrect(db, old.id, work ?? null);
-      if (nest) {
-        const where = nest.work == null ? '不分作品的範圍' : `作品 ${nest.work} 的範圍`;
-        if (!seenOld) throw new Error('這條事實在跟這次互相包含的範圍已經被更正，兩筆都生效會有兩種說法；要改請更正那筆更正的新事實');
-        throw new Error(nest.work == null && nest.by_fact
-          ? `這條事實在${where}已經被更正成 ${nest.by_fact}（事件 ${nest.id}）；要在這部作品另外改，請更正那筆更正的新事實 ${nest.by_fact}`
-          : `這條事實在${where}已經被更正（事件 ${nest.id}），跟這次的範圍互相包含，兩筆都生效會讓較窄那部作品同時有兩種說法`);
-      }
+      // 第三輪：範圍互相包含（不分作品與作品、原作與續作）的更正可以同時生效，查詢時最具體的範圍勝出
       const data = { oldFactId, oldFactGen: old.created_op, reason, audience, ...scope };
       let factId = null;
       if (f) {
