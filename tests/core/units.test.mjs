@@ -19,10 +19,21 @@ const mkdirs = () => {
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 const opId = (k, dev = 'A') => `op-${dev}-${String(k).padStart(4, '0')}`;
-const cu = (unitId, parent, kind, ord, k, extra = {}, dev = 'A') => mkOp('create_unit', { unitId, parent, kind, title: unitId, ord, ...extra }, k, { dev, v: 2 });
-const uu = (unitId, field, value, k, dev = 'A') => mkOp('update_unit', { unitId, field, value }, k, { dev, v: 2 });
-// fromPlaced：寫入當下這個單位是誰擺的：還沒移動過是 'create'，否則是上一筆生效的移動操作的 id。
-const mu = (unitId, parent, fromParent, fromPlaced, ord, k, dev = 'A') => mkOp('move_unit', { unitId, parent, fromParent, fromPlaced, ord }, k, { dev, v: 2 });
+// 建立身分（gen）：讓單位生效的那筆 create_unit 的操作 id。之後指向這個單位的操作都要帶它（Store 會自動帶）。
+// 測試的輔助函式記下每個 id 最近一次 cu() 產生的操作 id，後面的 cu／uu／mu 自動填；要指定別的就用 extra 或參數蓋掉。
+const GEN = {};
+const cu = (unitId, parent, kind, ord, k, extra = {}, dev = 'A', space = 's1') => {
+  const data = { unitId, parent, kind, title: unitId, ord, ...extra };
+  if (parent != null && data.parentGen === undefined) data.parentGen = GEN[parent];
+  if (data.basedOn != null && data.basedOnGen === undefined) data.basedOnGen = GEN[data.basedOn];
+  const op = mkOp('create_unit', data, k, { dev, v: 2, space });
+  GEN[unitId] = op.id;
+  return op;
+};
+const uu = (unitId, field, value, k, dev = 'A', gen = GEN[unitId], space = 's1') => mkOp('update_unit', { unitId, unitGen: gen, field, value }, k, { dev, v: 2, space });
+// fromPlaced：寫入當下這個單位是誰擺的：還沒移動過是建立它的操作 id（這裡寫 'create' 代表），否則是上一筆生效的移動操作的 id。
+const mu = (unitId, parent, fromParent, fromPlaced, ord, k, dev = 'A', gen = GEN[unitId]) => mkOp('move_unit',
+  { unitId, unitGen: gen, parent, ...(parent != null ? { parentGen: GEN[parent] } : {}), fromParent, fromPlaced: fromPlaced === 'create' ? gen : fromPlaced, ord }, k, { dev, v: 2 });
 const pick = (id, choice, k) => mkOp('resolve_conflict', { conflictId: id, choice }, k, { v: 2 });
 const rm = (id, fromNode, k, dev = 'A') => mkOp('remove_time_point', { id, fromNode }, k, { dev, v: 2 });
 const mvp = (id, after, fromNode, k, dev = 'A') => mkOp('move_time_point', { id, after, fromNode }, k, { dev, v: 2 });
@@ -73,7 +84,7 @@ test('三個單位各自合法的移動合成較長的環（x→y、y→z、z→
 });
 
 test('title 較晚者勝並記 overwrites；present 整份較晚者勝；時間戳相同比 JSON 字串', () => {
-  const tie = uu('c1', 'status', '乙稿', 31);
+  const tie = uu('c1', 'status', '乙稿', 31, 'A', opId(11));
   tie.hlc = uu('c1', 'status', '甲稿', 30).hlc; // 同一個 hlc、id 較大而值較小（乙的字碼小於甲）：不能因為後套用就贏
   const ops = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('c1', 'w', '章', 'g', 11, { present: ['e1'] }),
     uu('c1', 'title', '甲版', 20, 'A'), uu('c1', 'title', '乙版', 21, 'B'),
@@ -207,7 +218,7 @@ test('一台把單位移走又移回原來的上層，另一台從原處移走�
 
 test('同一個上層裡調順序也是移動：兩台各自調同一個單位，後到者擱置；沒帶 fromPlaced 的移動擱置', () => {
   const ops = [...tree(), mu('x', 'w', 'w', 'create', 't', 20, 'A'), mu('x', 'w', 'w', 'create', 'c', 21, 'B'),
-    mkOp('move_unit', { unitId: 'y', parent: 'x', fromParent: 'w', ord: 'g' }, 22, { v: 2 })];
+    mkOp('move_unit', { unitId: 'y', unitGen: opId(12), parent: 'x', parentGen: opId(11), fromParent: 'w', ord: 'g' }, 22, { v: 2 })];
   const d = assertThreeWay(ops, { late: [opId(20)] });
   assert.deepEqual(kinds(d), [[opId(22), 'unit_moved', 'pending'], [opId(21, 'B'), 'unit_moved', 'pending']]);
   assert.equal(unit(d, 'x').ord, 't');
@@ -241,13 +252,17 @@ test('同一個 id 被兩台各自建立：內容相同視為同一筆；不同�
   const same = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('c', 'w', '章', 'g', 11, { timeFrom: 't1' }, 'A'), cu('c', 'w', '章', 'g', 12, { timeFrom: 't1' }, 'B')];
   const d = assertThreeWay(same, { late: [opId(11)] });
   assert.deepEqual(d.conflicts, []);
-  assert.equal(unit(d, 'c').placed_op, 'create');
-  // 兩台之後各自移動它（都帶 'create'）：先到的生效，不會因為「不是我那筆建立」被誤擱置
-  const moved = assertThreeWay([...same, mu('c', 'w', 'w', 'create', 't', 20, 'B')], { late: [opId(11)] });
-  assert.deepEqual(moved.conflicts, []);
-  assert.equal(unit(moved, 'c').ord, 't');
+  assert.deepEqual([unit(d, 'c').placed_op, unit(d, 'c').created_op], [opId(11), opId(11)]);
+  assert.deepEqual(d.unit_alias, [{ alias: opId(12, 'B'), unit_id: 'c' }]);
+  // B 之後移動、更新它、在它底下建單位（帶的都是 B 自己那筆建立的 id）：內容相同的建立是同一個單位，都生效
+  const after = [...same, mu('c', 'w', 'w', 'create', 't', 20, 'B'), uu('c', 'title', '第一章', 21, 'B'), cu('s', 'c', '場', 'g', 22, {}, 'B')];
+  for (const late of [[opId(11)], [opId(12, 'B')], [opId(20, 'B'), opId(21, 'B')]]) {
+    const moved = assertThreeWay(after, { late });
+    assert.deepEqual(moved.conflicts, []);
+    assert.deepEqual([unit(moved, 'c').ord, unit(moved, 'c').title, unit(moved, 's').parent], ['t', '第一章', 'c']);
+  }
   const diff = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('c', 'w', '章', 'g', 11, {}, 'A'),
-    mkOp('create_unit', { unitId: 'c', parent: 'w', kind: '章', title: '另一個標題', ord: 'g' }, 12, { dev: 'B', v: 2 })];
+    mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: opId(10), kind: '章', title: '另一個標題', ord: 'g' }, 12, { dev: 'B', v: 2 })];
   const d2 = assertThreeWay(diff, { late: [opId(11)] });
   assert.deepEqual(kinds(d2), [[opId(12, 'B'), 'unit_clash', 'pending']]);
   assert.equal(unit(d2, 'c').title, 'c');
@@ -263,9 +278,10 @@ test('建立的資料有誤：上層不存在、上層在別的空間、basedOn 
   const other = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0'] }, 6, { space: 's2' });
   const social = mkOp('create_space', { name: '聊天', kind: 'social', timeAxis: 'date' }, 7, { space: 's3' });
   const ops = [...baseOps(), other, social, cu('w', null, 'work', 'a', 10),
-    mkOp('create_unit', { unitId: 'w別', parent: null, kind: 'work', title: '別的空間的作品', ord: 'a' }, 11, { space: 's2', v: 2 }),
+    cu('w別', null, 'work', 'a', 11, { title: '別的空間的作品' }, 'A', 's2'),
+    cu('n1', 'w', '卷', 'c', 12),
     cu('c1', '沒有', '章', 'g', 20), cu('c2', 'w別', '章', 'g', 21), cu('c3', 'w', '章', 'g', 22, { basedOn: 'w' }),
-    cu('w3', null, 'work', 'g', 23, { basedOn: 'x' }), cu('w4', null, 'work', 'g', 24, { basedOn: 'w4' }), cu('w5', null, 'work', 'g', 25, { basedOn: '沒有' }),
+    cu('w3', null, 'work', 'g', 23, { basedOn: 'n1' }), cu('w4', null, 'work', 'g', 24, { basedOn: 'w4' }), cu('w5', null, 'work', 'g', 25, { basedOn: '沒有' }),
     cu('c4', 'w', '章', 'g', 26, { present: 'e1' }), cu('c5', 'w', '章', 'g', 27, { present: ['e1', '沒有這個人'] }), cu('c6', 'w', '章', 'g', 28, { present: ['e1', 'e1'] }),
     cu('c7', 'w', '章', 'a0', 29), cu('c8', 'w', '章', '', 30), cu('c9', 'c9', '章', 'g', 31), cu('', 'w', '章', 'g', 32),
     cu('w6', null, 'work', 'g', 33, { basedOn: 'w別' }), cu('c10', 'w', '', 'g', 34), cu('c11', 'w', '章', 'g', 35, { timeFrom: 7 }),
@@ -273,8 +289,84 @@ test('建立的資料有誤：上層不存在、上層在別的空間、basedOn 
     mkOp('create_unit', { unitId: 'w無', parent: null, kind: 'work', title: '不存在的空間', ord: 'a' }, 37, { space: '沒有這個空間', v: 2 }),
     cu('x', 'w', '卷', 'g', 40)];
   const d = assertThreeWay(ops);
-  assert.deepEqual(ids(d), ['w', 'w別', 'x']);
+  assert.deepEqual(ids(d), ['n1', 'w', 'w別', 'x']);
   assert.deepEqual(d.conflicts, []);
+});
+
+// ---- 建立身分：同一個 id 被不同內容建立之後，後續操作不得認錯單位 ----
+test('同 id 不同內容：後到那台接著對「自己那個」做的移動、更新、建子單位，都擱置，不套到先到的單位上', () => {
+  const mk = (follow) => {
+    const ops = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('x', 'w', '章', 'g', 11)];
+    const a = mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: opId(10), kind: '章', title: '甲章', ord: 'i' }, 20, { dev: 'A', v: 2 });
+    const b = mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: opId(10), kind: '章', title: '乙章', ord: 'i' }, 21, { dev: 'B', v: 2 });
+    GEN.c = b.id; // B 看到的是自己那筆
+    return [...ops, a, b, ...follow()];
+  };
+  const cases = {
+    移動: () => [mu('c', 'x', 'w', 'create', 'n', 22, 'B')],
+    更新: () => [uu('c', 'source', '乙章的出處', 22, 'B')],
+    建子單位: () => [cu('s', 'c', '場', 'g', 22, {}, 'B')],
+  };
+  for (const [name, follow] of Object.entries(cases)) {
+    const ops = mk(follow);
+    for (const late of [[], [opId(20)], [opId(21, 'B')], [opId(22, 'B')], [opId(20), opId(21, 'B')]]) {
+      const d = assertThreeWay(ops, { late });
+      const c = unit(d, 'c');
+      assert.deepEqual([c.title, c.parent, c.ord, c.source, c.created_op], ['甲章', 'w', 'i', null, opId(20)], name);
+      assert.equal(unit(d, 's'), undefined, name);
+      assert.deepEqual(kinds(d), [[opId(21, 'B'), 'unit_clash', 'pending'], [opId(22, 'B'), 'unit_ref_held', 'pending']], name);
+      assert.equal(d.conflicts[1].against, opId(21, 'B'), name);
+    }
+  }
+  // A 自己對甲章的操作照常生效；B 的那筆改採後到者也不會套上去；決定不建立乙章之後才到的子單位照樣留紀錄
+  const ops = mk(() => [uu('c', 'source', '乙章的出處', 22, 'B')]);
+  const d = assertThreeWay([...ops, uu('c', 'source', '甲章的出處', 23, 'A', opId(20)), pick(opId(22, 'B'), 'take_second', 30),
+    pick(opId(21, 'B'), 'keep_first', 31), cu('s9', 'c', '場', 'g', 40, { parentGen: opId(21, 'B') }, 'B')]);
+  assert.equal(unit(d, 'c').source, '甲章的出處');
+  assert.equal(unit(d, 's9'), undefined);
+  assert.deepEqual(kinds(d), [[opId(21, 'B'), 'unit_clash', 'resolved'], [opId(22, 'B'), 'unit_ref_held', 'pending'], [opId(40, 'B'), 'unit_ref_held', 'pending']]);
+});
+
+test('跨空間撞 id：後到那筆建立擱置，它底下的建立、對它的更新、決定不建立之後才到的子單位，都留下待決定紀錄', () => {
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0'] }, 6, { space: 's2' });
+  const a = cu('w', null, 'work', 'a', 10, { title: '甲的作品' }, 'A', 's1');
+  const b = cu('w', null, 'work', 'a', 11, { title: '乙的作品' }, 'B', 's2');
+  const ops = [...baseOps(), s2, a, b, cu('章', 'w', '章', 'g', 12, {}, 'B', 's2'), uu('w', 'title', '乙的作品（改）', 13, 'B', b.id, 's2'),
+    mkOp('resolve_conflict', { conflictId: b.id, choice: 'keep_first' }, 20, { v: 2, space: 's2' }),
+    cu('晚到的章', 'w', '章', 'n', 30, { parentGen: b.id }, 'B', 's2')];
+  for (const late of [[], [a.id], [opId(30, 'B')], [opId(12, 'B'), opId(13, 'B')], [b.id]]) {
+    const d = assertThreeWay(ops, { late });
+    assert.deepEqual(d.units.map((u) => [u.id, u.space, u.title]), [['w', 's1', '甲的作品']]);
+    assert.deepEqual(kinds(d), [[b.id, 'unit_clash', 'resolved'], [opId(12, 'B'), 'unit_ref_held', 'pending'],
+      [opId(13, 'B'), 'unit_ref_held', 'pending'], [opId(30, 'B'), 'unit_ref_held', 'pending']]);
+    assert.ok(d.conflicts.every((c) => c.space === 's2'));
+  }
+});
+
+test('沒帶建立身分、或帶錯的操作：不套用，擱置成 unit_ref_held（改採後到者也不套）', () => {
+  const ops = [...tree(), mkOp('update_unit', { unitId: 'x', field: 'title', value: '沒帶身分' }, 20, { v: 2 }),
+    uu('x', 'title', '帶錯身分', 21, 'A', '不是這筆'), mkOp('create_unit', { unitId: 'c', parent: 'x', kind: '章', title: 'c', ord: 'g' }, 22, { v: 2 }),
+    mkOp('move_unit', { unitId: 'y', parent: 'x', parentGen: opId(11), fromParent: 'w', fromPlaced: opId(12), ord: 'g' }, 23, { v: 2 }),
+    mkOp('move_unit', { unitId: 'y', unitGen: opId(12), parent: 'x', fromParent: 'w', fromPlaced: opId(12), ord: 'g' }, 24, { v: 2 }),
+    mkOp('create_unit', { unitId: 'w2', parent: null, kind: 'work', title: 'w2', ord: 'n', basedOn: 'w' }, 25, { v: 2 }),
+    // 指向「建立被擱置、所以不存在」的單位，又沒帶建立身分：一樣留紀錄
+    cu('倒', 'w', '章', 'n', 26, { timeFrom: 't5', timeTo: 't1' }), mkOp('update_unit', { unitId: '倒', field: 'title', value: '沒帶身分' }, 27, { v: 2 }),
+    pick(opId(20), 'take_second', 30)];
+  const d = assertThreeWay(ops);
+  assert.deepEqual(ids(d), ['w', 'x', 'y']);
+  assert.deepEqual([unit(d, 'x').title, unit(d, 'y').parent], ['x', 'w']);
+  assert.deepEqual(kinds(d), [...[20, 21, 22, 23, 24, 25].map((k) => [opId(k), 'unit_ref_held', 'pending']),
+    [opId(26), 'unit_time_inverted', 'pending'], [opId(27), 'unit_ref_held', 'pending']]);
+});
+
+test('作品可以在最上層調順序（move_unit 的 parent 維持空值），不能換到別人底下', () => {
+  const ops = [...baseOps(), cu('w1', null, 'work', 'g', 10), cu('w2', null, 'work', 'n', 11),
+    mkOp('move_unit', { unitId: 'w2', unitGen: opId(11), parent: null, fromParent: null, fromPlaced: opId(11), ord: 'c' }, 20, { dev: 'A', v: 2 }),
+    mkOp('move_unit', { unitId: 'w2', unitGen: opId(11), parent: null, fromParent: null, fromPlaced: opId(11), ord: 't' }, 21, { dev: 'B', v: 2 })];
+  const d = assertThreeWay(ops, { late: [opId(20)] });
+  assert.deepEqual(order(ops), ['w2', 'w1']);
+  assert.deepEqual(kinds(d), [[opId(21, 'B'), 'unit_moved', 'pending']]);
+  assert.equal(unit(d, 'w2').parent, null);
 });
 
 // ---- 更新 ----
@@ -514,6 +606,16 @@ test('Store：moveUnit 換上層、調順序；成環、移動作品、不存在
   assert.throws(() => s.moveUnit('s1', '甲卷', { after: '章' }), /同層/);
   assert.throws(() => s.moveUnit('s1', '甲卷', { after: '甲卷' }), /自己/);
   assert.equal(s.oplog.readAll().length, n);
+  const w2 = s.createUnit('s1', { id: 'w2', kind: 'work', title: '第二部' });
+  s.moveUnit('s1', w2, { after: null }); // 作品在最上層調順序
+  assert.deepEqual(s.listUnits('s1', { parent: null }).map((u) => u.id), ['w2', 'w']);
+  s.moveUnit('s1', w2, { parent: null, after: 'w' });
+  assert.deepEqual(s.listUnits('s1', { parent: null }).map((u) => u.id), ['w', 'w2']);
+  const n2 = s.oplog.readAll().length;
+  s.moveUnit('s1', w2, {}); // 已經在最後
+  assert.equal(s.oplog.readAll().length, n2);
+  assert.throws(() => s.moveUnit('s1', w2, { parent: w }), /作品/);
+  assert.deepEqual(s.listConflicts('s1'), []);
   s.close();
 });
 
@@ -565,10 +667,10 @@ test('直接套用：被擱置的操作回 held，Store 寫入時遇到 held 不
 });
 
 // ---- 衍生表 ----
-test('units、unit_fields 是衍生表：在清空與重建清單裡；庫檔少了其中一張，重開會整份重播補回來', (t) => {
-  for (const name of ['units', 'unit_fields']) assert.ok(DERIVED.includes(name) && TABLES.includes(name), name);
+test('units、unit_fields、unit_alias 是衍生表：在清空與重建清單裡；庫檔少了其中一張，重開會整份重播補回來', (t) => {
+  for (const name of ['units', 'unit_fields', 'unit_alias']) assert.ok(DERIVED.includes(name) && TABLES.includes(name), name);
   quiet(t);
-  for (const name of ['units', 'unit_fields']) {
+  for (const name of ['units', 'unit_fields', 'unit_alias']) {
     const cfg = mkdirs();
     const s = openStore(cfg);
     s.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0'] });

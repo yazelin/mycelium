@@ -53,10 +53,13 @@ CREATE TABLE IF NOT EXISTS overwrites(
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
--- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；placed_op 是目前這個位置是誰擺的（'create' 或移動操作的 id）。見 units.mjs。
+-- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；created_op 是建立身分（讓它生效的那筆建立操作的 id）；
+-- placed_op 是目前這個位置是哪一筆操作擺的（建立操作或移動操作的 id）。見 units.mjs。
 CREATE TABLE IF NOT EXISTS units(
   id TEXT PRIMARY KEY, space TEXT, parent TEXT, kind TEXT, title TEXT, ord TEXT, time_from TEXT, time_to TEXT,
-  route TEXT, status TEXT, source TEXT, present_json TEXT, based_on TEXT, created_hlc TEXT, placed_op TEXT);
+  route TEXT, status TEXT, source TEXT, present_json TEXT, based_on TEXT, created_hlc TEXT, created_op TEXT, placed_op TEXT);
+-- 建立身分的別名：兩台各自建立內容完全相同的同一個單位，後到那筆的操作 id 指向既有的單位。
+CREATE TABLE IF NOT EXISTS unit_alias(alias TEXT PRIMARY KEY, unit_id TEXT);
 -- 單位各欄位最後一次被 update_unit 寫入的時間戳（逐欄位較晚者勝）；沒有列的欄位用 units.created_hlc。
 CREATE TABLE IF NOT EXISTS unit_fields(unit_id TEXT, field TEXT, hlc TEXT, PRIMARY KEY(unit_id, field));
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
@@ -88,7 +91,7 @@ CREATE TABLE IF NOT EXISTS vectors(
 `;
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental、units 與 unit_fields（敘事單位）。
+// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental、units、unit_fields、unit_alias（敘事單位）。
 export const SCHEMA_VERSION = 4;
 // 結構指紋：建表文字原文的雜湊（不做任何正規化，改一個字就不同）。同一個格式版本的開發期間還會陸續加表加欄
 // （版本號在發布前只升一次），庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的。
@@ -118,7 +121,7 @@ function expectedVectorColumns() {
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'tp_alias', 'units', 'unit_fields', 'applied', 'vectors', 'meta'];
+  'conflicts', 'time_points', 'tp_alias', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 

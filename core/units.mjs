@@ -2,25 +2,33 @@
 // 書裡的先後：對樹做前序走訪，同層依 ord（可插入的排序鍵，見 ordkey.mjs）、再依 id。跟故事時間無關。
 //
 // 三種操作（都是版本 2）：
-//   create_unit { unitId, parent, kind, title, ord, timeFrom, timeTo, route, status, source, present, basedOn }
-//   update_unit { unitId, field, value }：field 是 title、kind、status、source、present、time_from、time_to。
+//   create_unit { unitId, parent, parentGen, kind, title, ord, timeFrom, timeTo, route, status, source, present, basedOn, basedOnGen }
+//   update_unit { unitId, unitGen, field, value }：field 是 title、kind、status、source、present、time_from、time_to。
 //     不接受 ord（主控 2026-12-08 裁定，偏離設計 5.2、5.9 的「order 逐欄位較晚者勝」，待作者確認）：排序鍵只在某個上層裡有意義，
 //     不帶上層的 ord 更新遇到另一台並行換上層，會在新的上層裡靜默生效。調順序一律用 move_unit（它帶寫入時看到的擺放）。
 //     逐欄位較晚者勝（unit_fields.hlc；還沒被改過的欄位用建立時的 hlc），平手比 JSON.stringify(value)。
 //     被蓋掉的值寫進 overwrites（entity_id 欄放單位 id，field 欄是 'unit.<欄位>'）。
-//   move_unit { unitId, parent, fromParent, fromPlaced, ord }：換上層，或在同一個上層裡調順序。
+//   move_unit { unitId, unitGen, parent, parentGen, fromParent, fromPlaced, ord }：換上層，或在同一個上層裡調順序。
+//     作品只能在最上層調順序（parent 維持空值）。
+//
+// 建立身分（gen）：單位的 created_op 欄，是讓它生效的那筆 create_unit 的操作 id。
+//   同一個 id 可能被兩台各自建立成不同內容（後到者擱置成 unit_clash），所以只憑 id 認不出寫的人指的是哪一個。
+//   凡是用 id 指向既有單位的操作都要帶它寫入當下看到的建立身分：unitGen（要改、要移的單位）、
+//   parentGen（上層）、basedOnGen（為本的作品）。Store 自動帶，呼叫端不用填。
+//   套用時對不上、或沒帶：擱置成 unit_ref_held，不套到別人的單位上，也不略過。改採後到者也不套（只能保留先到者）。
+//   兩台各自建立內容完全相同的同一個單位視為同一筆：後到那筆的操作 id 記進 unit_alias，當成同一個建立身分
+//   （只有這一種別名）。
 //
 // 不變的性質（靠套用層的檢查維持，所以跟操作到達的順序無關）：
 //   - 最上層的單位一定是 work，非最上層的一定不是 work。「是不是最上層」建立後不會變：
-//     move_unit 不能把作品移到別人底下，也不能把別的單位移到最上層；update_unit 改 kind 不能跨過這條線。
+//     move_unit 不能把作品移到別人底下（只能在最上層調順序），也不能把別的單位移到最上層；update_unit 改 kind 不能跨過這條線。
 //   - 上層一定存在、在同一個空間；樹沒有環。沒有刪除操作（不要的單位把 status 標成棄用）。
 //   - based_on 只出現在作品上，指向建立當時已經存在的另一部作品；沒有操作能改它，所以不會成環。
 //
 // 並行時誰贏（原則：寧可多一筆待決定衝突，不可讓沒看過別人改動的操作靜默生效）：
 //   unit_moved：move_unit 帶 fromParent（寫入當下的上層）與 fromPlaced（寫入當下這個單位是誰擺的：
-//     還沒被移動過是字串 'create'，否則是上一筆生效的移動操作的 id；就是 units.placed_op）。
-//     套用時任一個對不上，表示另一台已經移動過它，擱置。
-//     建立用固定的 'create' 而不用操作 id：兩台各自建立內容相同的同一個單位視為同一筆，兩台之後的移動都對得上。
+//     還沒被移動過是建立它的操作 id，否則是上一筆生效的移動操作的 id；就是 units.placed_op）。
+//     套用時任一個對不上，表示另一台已經移動過它，擱置。還沒被移動過的單位，fromPlaced 是建立身分的別名也算對上。
 //     只比上層不夠：另一台把它移走又移回原來的上層，上層相同但寫的人沒看過那兩次移動。沒帶 fromPlaced 的也擱置。
 //     作者選改採後到者時跳過這項比對。
 //   unit_cycle：移動後沿 parent 會走回自己，擱置（改採後到者時照查，環還在就維持待決定）。
@@ -32,8 +40,9 @@
 //     作者的選擇：保留先到者＝這個單位不建立（這次更新不套用）。
 //     改採後到者：create_unit 照樣建立，還是不在清單裡的那一端留空；update_unit 要等那個點回到清單才生效，否則維持待決定
 //     （把現有的值清掉不是作者要的）。
-//   unit_ref_held：引用的單位（上層、based_on、要改或要移的對象）不存在，但建立它的那筆操作被擱置過
-//     （還在待決定，或作者已經決定不建立）：跟著擱置，不讓它無紀錄消失。
+//   unit_ref_held：引用的單位（上層、based_on、要改或要移的對象）不是寫的人看到的那一個：
+//     建立它的那筆操作被擱置過（還在待決定，或作者已經決定不建立），或同一個 id 現在是另一筆建立的單位
+//     （含別的空間的），或操作沒帶建立身分。跟著擱置，不讓它無紀錄消失、也不套到別人的單位上。
 //     作者解決上面那筆之後，這些要一筆一筆選（不會自動重試）。
 //   被擱置的操作重試時若換了一個理由被擋，衝突紀錄的種類與說明跟著換成新的理由。
 //   其餘「引用的對象不存在」（從沒被建立過的單位、在場的實體）照設計 5.9 整筆略過（丟一般的 Error，重播時略過並警告）。
@@ -55,8 +64,6 @@ const run = (db, sql, ...p) => db.prepare(sql).run(...p);
 const blank = (v) => v == null || v === '';
 
 export const ROUTE_CLOSED = '路線在第 2 步才開放';
-// units.placed_op 的值：還沒被移動過的單位是這個字串，移動過的是那筆 move_unit 的操作 id。
-export const PLACED_BY_CREATE = 'create';
 // update_unit 的欄位 → units 的欄
 export const UNIT_FIELDS = { title: 'title', kind: 'kind', status: 'status', source: 'source', present: 'present_json',
   time_from: 'time_from', time_to: 'time_to' };
@@ -237,25 +244,53 @@ function hold(db, op, kind, against = null, detail = null) {
   return 'held';
 }
 
-// 單位不存在時：建立它的那筆操作被擱置過（還在待決定，或作者已經決定不建立），回那筆衝突的 id（呼叫端跟著擱置）；
+function isCreateOf(conflict, unitId) {
+  const held = JSON.parse(conflict.held_json);
+  return held.type === 'create_unit' && held.data?.unitId === unitId;
+}
+
+// 沒帶建立身分的操作、單位又不存在時：建立它的那筆操作被擱置過（還在待決定，或作者已經決定不建立），回那筆衝突的 id（呼叫端跟著擱置）；
 // 否則回 null（呼叫端丟錯）。只在「引用的單位不存在」這條少見的路上才掃衝突紀錄。
 function pendingCreate(db, space, unitId) {
   const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ?
-    AND kind IN ('unit_time_inverted', 'unit_time_missing', 'unit_ref_held') ORDER BY id`, nul(space));
-  for (const c of rows) {
-    const held = JSON.parse(c.held_json);
-    if (held.type === 'create_unit' && held.data?.unitId === unitId) return c.id;
-  }
+    AND kind IN ('unit_clash', 'unit_time_inverted', 'unit_time_missing', 'unit_ref_held') ORDER BY id`, nul(space));
+  for (const c of rows) if (isCreateOf(c, unitId)) return c.id;
   return null;
 }
 
 const conflictKind = (db, op) => get(db, "SELECT kind FROM conflicts WHERE id = ? AND status = 'pending'", op.id)?.kind ?? null;
 
-// 引用的單位不存在：回 [種類, 對象, 說明]（要擱置），或丟錯（整筆略過）。
-function missingUnit(db, space, unitId, what) {
-  const against = pendingCreate(db, space, unitId);
+// gen 是不是這個單位的建立身分（或它的別名：內容相同的重複建立）。
+export function sameUnitGen(db, u, gen) {
+  return typeof gen === 'string' && (gen === u.created_op
+    || !!get(db, 'SELECT 1 AS x FROM unit_alias WHERE alias = ? AND unit_id = ?', gen, u.id));
+}
+
+// 用 id 與建立身分找操作指的那個單位。回 { u }（就是它），或 { why: [種類, 對象, 說明] }（要擱置）；
+// 從來沒有這個單位、或它確實在別的空間，丟錯（引用的對象不存在，整筆略過）。
+// 給之後會引用敘事單位的操作共用（事實的主體、客體是單位時也要帶建立身分）。
+export function refUnit(db, sp, unitId, gen, what) {
+  const u = unitRow(db, unitId);
+  if (u && sameUnitGen(db, u, gen)) {
+    if (u.space !== sp.id) throw new Error(`${what}不在這個空間：${unitId}`);
+    return { u };
+  }
+  // 寫的人看到的是一筆被擱置的建立（還在待決定，或已經決定不建立）
+  if (typeof gen === 'string') {
+    const c = get(db, 'SELECT id, held_json FROM conflicts WHERE id = ?', gen);
+    if (c && isCreateOf(c, unitId)) {
+      return { why: ['unit_ref_held', c.id, `${what} ${unitId} 指的是被擱置的那筆建立（還在待決定，或已經決定不建立），這筆跟著擱置`] };
+    }
+  }
+  // 這個 id 現在是另一筆建立的單位（可能在別的空間），或這筆操作沒帶建立身分
+  if (u) {
+    return { why: ['unit_ref_held', u.created_op, typeof gen === 'string'
+      ? `${what} ${unitId}：這筆操作寫入時看到的不是目前生效的那個單位（同一個 id 被建立過不只一次）`
+      : `${what} ${unitId}：這筆操作沒帶建立身分，認不出指的是哪一次建立的單位`] };
+  }
+  const against = pendingCreate(db, sp.id, unitId);
   if (against == null) throw new Error(`找不到敘事單位：${unitId}（${what}）`);
-  return ['unit_ref_held', against, `${what} ${unitId} 的建立被擱置（還在待決定，或已經決定不建立），這筆跟著擱置`];
+  return { why: ['unit_ref_held', against, `${what} ${unitId} 的建立被擱置（還在待決定，或已經決定不建立），這筆跟著擱置`] };
 }
 
 function createUnit(db, op, opts = {}) {
@@ -285,22 +320,22 @@ function createUnit(db, op, opts = {}) {
     const same = cur.space === sp.id && cur.parent === n.parent && cur.kind === n.kind && cur.title === n.title && cur.ord === n.ord
       && cur.time_from === n.time_from && cur.time_to === n.time_to && cur.status === n.status && cur.source === n.source
       && cur.present_json === presentJson && cur.based_on === n.based_on;
-    if (same) return undefined;
-    return hold(db, op, 'unit_clash', id,
+    if (same) {
+      // 內容相同的重複建立：這筆操作的 id 也是這個單位的建立身分（寫它的那台之後帶的是這個 id）
+      if (op.id !== cur.created_op) run(db, 'INSERT OR REPLACE INTO unit_alias(alias, unit_id) VALUES (?,?)', String(op.id), id);
+      return undefined;
+    }
+    return hold(db, op, 'unit_clash', cur.created_op,
       `敘事單位 ${id} 已經存在，內容不同；只能保留先到者，要改內容請用 update_unit、move_unit`);
   }
 
   // 先做完所有會丟錯的檢查，最後才擱置：被擱置的操作之後重試時不該才發現資料有誤。
   let why = null;
-  if (parent !== null) {
-    const p = unitRow(db, parent);
-    if (!p) why ??= missingUnit(db, sp.id, parent, '上層單位');
-    else if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${parent}`);
-  }
+  if (parent !== null) why ??= refUnit(db, sp, parent, d.parentGen, '上層單位').why ?? null;
   if (n.based_on !== null) {
-    const b = unitRow(db, n.based_on);
-    if (!b) why ??= missingUnit(db, sp.id, n.based_on, 'basedOn 指的作品');
-    else if (b.space !== sp.id || b.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${n.based_on}`);
+    const b = refUnit(db, sp, n.based_on, d.basedOnGen, 'basedOn 指的作品');
+    if (b.u && b.u.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${n.based_on}`);
+    why ??= b.why ?? null;
   }
   checkPresent(db, sp.id, n.present);
   let tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
@@ -318,9 +353,9 @@ function createUnit(db, op, opts = {}) {
   if (why) return hold(db, op, ...why);
 
   run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
-    created_hlc, placed_op) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`,
+    created_hlc, created_op, placed_op) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)`,
   id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, n.status, n.source, presentJson, n.based_on,
-  nul(op.hlc), PLACED_BY_CREATE);
+  nul(op.hlc), String(op.id), String(op.id));
   return undefined;
 }
 
@@ -335,9 +370,9 @@ function updateUnit(db, op) {
   const field = d.field;
   const col = UNIT_FIELDS[field];
   const value = unitFieldValue(field, d.value);
-  const u = unitRow(db, d.unitId);
-  if (!u) return hold(db, op, ...missingUnit(db, sp.id, d.unitId, '要改的單位'));
-  if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
+  const ref = refUnit(db, sp, d.unitId, d.unitGen, '要改的單位');
+  if (ref.why) return hold(db, op, ...ref.why);
+  const { u } = ref;
   if (field === 'kind') checkKindLevel(value, u.parent == null);
   if (field === 'present') checkPresent(db, sp.id, value);
   const isTime = field === 'time_from' || field === 'time_to';
@@ -377,27 +412,35 @@ function moveUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
   if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
-  if (d.parent == null) throw new Error('最上層只能是作品，不能把單位移到最上層');
-  if (typeof d.parent !== 'string' || d.parent === '') throw new Error(`上層單位的 id 要是非空字串：${JSON.stringify(d.parent)}`);
-  if (d.parent === d.unitId) throw new Error(`敘事單位不能移到自己底下：${d.unitId}`);
+  const parent = d.parent ?? null;
+  if (parent !== null && (typeof parent !== 'string' || parent === '')) throw new Error(`上層單位的 id 要是非空字串：${JSON.stringify(parent)}`);
+  if (parent === d.unitId) throw new Error(`敘事單位不能移到自己底下：${d.unitId}`);
   const ord = unitFieldValue('ord', d.ord);
-  const u = unitRow(db, d.unitId);
-  if (!u) return hold(db, op, ...missingUnit(db, sp.id, d.unitId, '要移動的單位'));
-  if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
-  if (u.parent == null) throw new Error(`作品不能移到別的單位底下：${d.unitId}`);
-  const p = unitRow(db, d.parent);
-  if (!p) return hold(db, op, ...missingUnit(db, sp.id, d.parent, '新的上層單位'));
-  if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${d.parent}`);
+  const ref = refUnit(db, sp, d.unitId, d.unitGen, '要移動的單位');
+  if (ref.why) return hold(db, op, ...ref.why);
+  const { u } = ref;
+  // 「是不是最上層」不會變：作品只能在最上層調順序（parent 維持空值），其他單位不能移到最上層
+  if (u.parent == null && parent !== null) throw new Error(`作品不能移到別的單位底下：${d.unitId}`);
+  if (u.parent != null && parent === null) throw new Error('最上層只能是作品，不能把單位移到最上層');
+  let p = null;
+  if (parent !== null) {
+    const pref = refUnit(db, sp, parent, d.parentGen, '新的上層單位');
+    if (pref.why) return hold(db, op, ...pref.why);
+    p = pref.u;
+  }
   // 寫入當下看到的擺放（上層，以及是哪一筆操作擺的）跟現在不同：另一台已經移動過它。
   // 移走又移回原來的上層也算（上層相同、擺它的操作不同）；沒帶 fromPlaced 的一律算對不上。
-  if (!opts.retry && !(d.fromParent === u.parent && typeof d.fromPlaced === 'string' && d.fromPlaced === u.placed_op)) {
-    return hold(db, op, 'unit_moved', u.placed_op === PLACED_BY_CREATE ? null : u.placed_op,
-      `敘事單位 ${u.id} 已經被另一筆操作移動過（現在在 ${u.parent} 底下），跟這次移動寫入時看到的不同`);
+  // 還沒被移動過的單位（擺它的就是建立它的那筆），fromPlaced 是建立身分或它的別名都算對上。
+  const samePlaced = typeof d.fromPlaced === 'string'
+    && (d.fromPlaced === u.placed_op || (u.placed_op === u.created_op && sameUnitGen(db, u, d.fromPlaced)));
+  if (!opts.retry && !((d.fromParent ?? null) === u.parent && samePlaced)) {
+    return hold(db, op, 'unit_moved', u.placed_op,
+      `敘事單位 ${u.id} 已經被另一筆操作移動過（現在在 ${u.parent ?? '最上層'} 底下），跟這次移動寫入時看到的不同`);
   }
-  if (wouldCycle(db, u.id, d.parent)) {
-    return hold(db, op, 'unit_cycle', p.placed_op === PLACED_BY_CREATE ? null : p.placed_op, `把 ${u.id} 移到 ${d.parent} 底下會成環（${d.parent} 已經在 ${u.id} 底下）`);
+  if (parent !== null && wouldCycle(db, u.id, parent)) {
+    return hold(db, op, 'unit_cycle', p.placed_op, `把 ${u.id} 移到 ${parent} 底下會成環（${parent} 已經在 ${u.id} 底下）`);
   }
-  run(db, 'UPDATE units SET parent = ?, ord = ?, placed_op = ? WHERE id = ?', d.parent, ord, String(op.id), u.id);
+  run(db, 'UPDATE units SET parent = ?, ord = ?, placed_op = ? WHERE id = ?', parent, ord, String(op.id), u.id);
   return undefined;
 }
 

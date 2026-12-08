@@ -128,7 +128,7 @@ const TOOLS = [
   },
   {
     name: 'create_unit',
-    description: "建立敘事單位（作品、卷、章、幕、場）。最上層只能是作品：不給 parent 時 kind 要是 'work'；其他種類一定要給 parent。書裡的先後由 after 決定：同層某個單位的 id（緊接在它之後）、null（同層最前）、省略（同層最後）。timeFrom、timeTo 是這一段涵蓋的故事時間點；present 是在場者的實體 id（只表示在場，不表示知道發生的事）；basedOn 只給作品用，指向它以哪一部作品為本。",
+    description: "建立敘事單位（作品、卷、章、幕、場）。最上層只能是作品：不給 parent 時 kind 要是 'work'；其他種類一定要給 parent。書裡的先後由 after 決定：同層某個單位的 id（排在它之後）、null（同層最前）、省略（同層最後）。兩台裝置同時在同一個位置各加一個單位時，這幾個單位的排序鍵相同、依 id 排；這時指定 after 為其中一個，新單位會排到這一組的最後一個之後，要插進這一組中間，再用 move_unit 把後面那個移開。timeFrom、timeTo 是這一段涵蓋的故事時間點；present 是在場者的實體 id（只表示在場，不表示知道發生的事）；basedOn 只給作品用，指向它以哪一部作品為本。",
     inputSchema: obj({ space, id: { ...S, description: '單位的 id，省略時自動產生' }, parent: { ...S, description: '上層單位的 id；作品不給' },
       kind: { ...S, description: "種類：最上層固定是 'work'，其餘自由文字（卷、章、幕、場）" }, title: S,
       after: { type: ['string', 'null'], description: '同層的單位 id：排在它之後；null：排在最前；省略：排在最後' },
@@ -150,7 +150,7 @@ const TOOLS = [
   },
   {
     name: 'move_unit',
-    description: '把敘事單位移到另一個上層（parent），或在同層調順序（after：同層的單位 id、null 表示最前、省略表示最後；parent 省略表示留在原來的上層）。作品不能移動；不能移到自己底下。',
+    description: '把敘事單位移到另一個上層（parent），或在同層調順序（after：同層的單位 id、null 表示最前、省略表示最後；parent 省略表示留在原來的上層）。作品只能在最上層調順序（不給 parent），不能移到別的單位底下；其他單位不能移到最上層、不能移到自己底下。after 指到排序鍵相同的一組單位時，會排到這一組之後（見 create_unit）。',
     inputSchema: obj({ space, unitId: S, parent: { ...S, description: '新的上層單位 id（省略：不換上層）' },
       after: { type: ['string', 'null'], description: '排在同層哪個單位之後' } }, ['space', 'unitId']),
     run: (st, a) => {
@@ -162,9 +162,13 @@ const TOOLS = [
   },
   {
     name: 'list_units',
-    description: '依書裡的先後列出敘事單位（跟故事時間無關）。parent 省略：整個空間（作品、卷、章依序展開）；給單位 id：只列它的直接下層。',
-    inputSchema: obj({ space, parent: { ...S, description: '只列這個單位的直接下層（可省）' } }, ['space']),
-    run: (st, a) => st.listUnits(a.space, a.parent == null ? {} : { parent: a.parent }),
+    description: '依書裡的先後列出敘事單位（跟故事時間無關）。什麼都不給：整個空間（作品、卷、章依序展開）；top: true：只列最上層的作品；給 parent：只列它的直接下層。top 與 parent 不能同時給。',
+    inputSchema: obj({ space, parent: { ...S, description: '只列這個單位的直接下層（可省）' },
+      top: { type: 'boolean', description: 'true：只列最上層的作品' } }, ['space']),
+    run: (st, a) => {
+      if (a.top === true && a.parent != null) throw new Error('top 與 parent 不能同時給');
+      return st.listUnits(a.space, a.top === true ? { parent: null } : a.parent == null ? {} : { parent: a.parent });
+    },
   },
   {
     name: 'recall',

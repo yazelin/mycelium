@@ -16,7 +16,7 @@ import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLe
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
 export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'time_points',
-  'tp_alias', 'units', 'unit_fields', 'applied', 'fts', 'fts_rows'];
+  'tp_alias', 'units', 'unit_fields', 'unit_alias', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -475,15 +475,18 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const up = parent ?? null;
       const data = { unitId, parent: up, kind: unitFieldValue('kind', kind), title: unitFieldValue('title', title) };
       checkKindLevel(data.kind, up === null);
-      if (up !== null) unitIn(space, up);
+      // 指向既有單位的引用都帶上它的建立身分（created_op），套用層用來確認指的是同一次建立的單位
+      if (up !== null) data.parentGen = unitIn(space, up).created_op;
+      let basedOnGen;
       if (basedOn != null) {
         if (data.kind !== 'work') throw new Error('basedOn 只能用在作品（work）上');
-        const base = get('SELECT kind FROM units WHERE id = ? AND space = ?', basedOn, space);
+        const base = get('SELECT kind, created_op FROM units WHERE id = ? AND space = ?', basedOn, space);
         if (!base || base.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${basedOn}`);
+        basedOnGen = base.created_op;
       }
       const opt = { timeFrom: unitFieldValue('time_from', timeFrom), timeTo: unitFieldValue('time_to', timeTo),
         status: unitFieldValue('status', status), source: unitFieldValue('source', source),
-        present: unitFieldValue('present', present), basedOn: basedOn ?? null };
+        present: unitFieldValue('present', present), basedOn: basedOn ?? null, basedOnGen };
       checkPresent(db, space, opt.present);
       checkUnitTime(sp, opt.timeFrom, opt.timeTo);
       data.ord = ordAfter(siblings(db, space, up), after);
@@ -520,20 +523,20 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         changed.splice(changed.indexOf('time_to'), 1);
         changed.splice(changed.indexOf('time_from'), 0, 'time_to');
       }
-      for (const f of changed) emit('update_unit', space, { unitId, field: f, value: next[f] }, { strict: true });
+      for (const f of changed) emit('update_unit', space, { unitId, unitGen: u.created_op, field: f, value: next[f] }, { strict: true });
     },
 
     // 換上層（parent）或在同層調順序（after 的意思同 createUnit；parent 省略表示留在原來的上層）。
-    // 作品不能移動，其他單位不能移到最上層。位置沒變就不寫操作。
+    // 作品只能在最上層調順序（不能換到別的單位底下），其他單位不能移到最上層。位置沒變就不寫操作。
     moveUnit(space, unitId, { parent, after } = {}) {
       unitSpace(space);
       const u = unitIn(space, unitId);
-      if (u.parent == null) throw new Error(`作品不能移到別的單位底下：${unitId}`);
-      if (parent === null) throw new Error('最上層只能是作品，不能把單位移到最上層');
+      if (u.parent == null && parent != null) throw new Error(`作品不能移到別的單位底下：${unitId}`);
+      if (u.parent != null && parent === null) throw new Error('最上層只能是作品，不能把單位移到最上層');
       const up = parent ?? u.parent;
-      unitIn(space, up);
+      const upGen = up === null ? undefined : unitIn(space, up).created_op;
       if (after === unitId) throw new Error(`敘事單位不能以自己為基準移動：${unitId}`);
-      if (wouldCycle(db, unitId, up)) throw new Error(`不能把 ${unitId} 移到自己或自己底下的單位（${up}）底下`);
+      if (up !== null && wouldCycle(db, unitId, up)) throw new Error(`不能把 ${unitId} 移到自己或自己底下的單位（${up}）底下`);
       const all = siblings(db, space, up);
       const sibs = all.filter((x) => x.id !== unitId);
       const ord = ordAfter(sibs, after);
@@ -543,7 +546,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         const prev = at > 0 ? all[at - 1].id : null;
         if (after === undefined ? at === all.length - 1 : prev === after) return;
       }
-      emit('move_unit', space, { unitId, parent: up, fromParent: u.parent, fromPlaced: u.placed_op, ord }, { strict: true });
+      const data = { unitId, unitGen: u.created_op, parent: up, fromParent: u.parent, fromPlaced: u.placed_op, ord };
+      if (up !== null) data.parentGen = upGen;
+      emit('move_unit', space, data, { strict: true });
     },
 
     // 依書裡的先後列出單位。parent 省略：整個空間（前序走訪）；null：最上層的作品；單位 id：它的直接下層。

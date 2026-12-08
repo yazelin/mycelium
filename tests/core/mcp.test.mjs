@@ -207,6 +207,11 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
     call(13, 'move_unit', { space: 'demo', unitId: '卷一', parent: '章' }),
     call(14, 'remove_time_point', { space: 'demo', id: '一' }),
     call(15, 'create_unit', { space: 'demo', title: '沒給種類' }),
+    call(16, 'list_units', { space: 'demo', top: true }),
+    call(17, 'list_units', { space: 'demo', top: true, parent: '作品' }),
+    call(18, 'create_unit', { space: 'demo', id: '續作', kind: 'work', title: '續作', basedOn: '作品' }),
+    call(19, 'move_unit', { space: 'demo', unitId: '續作', after: null }),
+    call(20, 'list_units', { space: 'demo', top: true }),
   ]);
   for (const i of [0, 1, 2, 3, 4, 5, 6]) assert.equal(out[i].result.isError, undefined, out[i].result.content[0].text);
   assert.deepEqual(body(out[0]), { unitId: '作品' });
@@ -218,8 +223,11 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
     assert.equal(out[i].result.isError, true);
     assert.match(out[i].result.content[0].text, re);
   }
+  assert.deepEqual(body(out[15]).map((u) => u.id), ['作品']);
+  assert.equal(out[16].result.isError, true);
+  assert.deepEqual(body(out[19]).map((u) => u.id), ['續作', '作品']); // 作品也能調順序
   const ops = store.oplog.readAll();
-  assert.equal(ops.length, 1 + 4 + 3 + 2); // 建立空間、四筆建立、三筆欄位更新、兩筆移動
+  assert.equal(ops.length, 1 + 5 + 3 + 3); // 建立空間、五筆建立、三筆欄位更新、三筆移動
   assert.ok(ops.slice(1).every((o) => o.v === 2));
   assert.deepEqual(store.listConflicts('demo'), []);
 });
