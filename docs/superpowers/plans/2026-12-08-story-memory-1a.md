@@ -199,7 +199,7 @@ test('負控制：少一筆 invalidate，快照就不同', () => {
   - `keep_first`：標 `resolved`。
   - 其他：有 `RESOLVERS[kind]` 就交給它；沒有的話 `take_second` 的預設做法是用 `{ retry: true }` 重新呼叫被擱置操作的處理函式，回傳不是 `'held'` 才標 `resolved`，否則維持 `pending`。`keep_both` 沒有專屬處理就維持 `pending`。
 - Produces（`core/store.mjs`）：`emit` 產生的操作在 `opVersion(type, data) === 2` 時帶 `v: 2`，否則不帶 `v`。新方法：
-  - `listConflicts(space, { status, audiences }): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc, facts, hiddenFacts }>`（7b 第三輪 5：audiences 必填；衝突記結構化的相關事實 `conflicts.facts_json`，看不到的不列在 facts、說明裡換成「（看不到的事實）」，相關事實全看不到的衝突不列）
+  - `listConflicts(space, { status, audiences }): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc, facts, hiddenFacts }>`（7b 第三輪 5：audiences 必填；衝突記結構化的相關事實 `conflicts.facts_json`，看不到的不列在 facts、說明裡換成「（看不到的事實）」，相關事實全看不到的衝突不列。第四輪 1：預設拒絕，相關事實沒有資料列時看被擱置的建立操作寫的 audience，判定不了（含從來不存在的 id）算看不到；連鎖擱置時上游那筆要建立的事實、決議時發現的依賴都寫進 facts_json）
   - `resolveConflict(space, conflictId, choice): void`，找不到或不是 `pending` 丟錯。
 - Produces（`core/mcp.mjs`）：工具 `list_conflicts`、`resolve_conflict`。
 - Produces（`tests/core/helpers/threeway.mjs`）：

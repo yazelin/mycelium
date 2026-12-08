@@ -10,7 +10,7 @@
 // 事件的身分不寫在事件裡，由寫它的操作帶、套用時核對（refFact、pointWhy；版本 1 走 7a 的只憑 id 規則）。
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
-import { nul, V2_TYPES, HELD_TARGET, TIME_REF_OPS, RESOLVERS } from './registry.mjs';
+import { nul, V2_TYPES, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, LIST_CHECKS } from './timepoints.mjs';
 
 // 版本 2 的 supersede：新操作類型（Store 寫 v: 2；舊程式遇到不認得的類型會停下）。at、新事實的 validTo 引用時間點。
@@ -174,9 +174,10 @@ RESOLVERS.double_supersede = (db, row, choice) => {
   const nfId = seconds[0].by_fact;
   const nf = get(db, 'SELECT * FROM facts WHERE id = ?', nul(nfId));
   db.exec('SAVEPOINT ds_resolve');
-  const fail = (msg) => {
+  const fail = (msg, related = []) => {
     db.exec('ROLLBACK TO ds_resolve');
     db.exec('RELEASE ds_resolve');
+    if (related.length) addRelatedFacts(db, row.id, related);
     return note(msg);
   };
   const touched = new Set();
@@ -203,8 +204,13 @@ RESOLVERS.double_supersede = (db, row, choice) => {
       // 撤下先到者之前重查依賴：先到的新事實已被引用（含這筆自己的其他事件）就不撤，維持待決並留說明
       const deps = factDependents(db, first.by_fact, first.id);
       if (deps.length) {
+        // 依賴寫回衝突的相關事實（事件換成它兩端的事實），列清單時照可見範圍判斷（第四輪 1）
+        const depFacts = deps.flatMap((x) => {
+          const e = get(db, 'SELECT fact_id, by_fact FROM fact_events WHERE id = ?', x);
+          return e ? [e.fact_id, e.by_fact] : [x];
+        });
         return fail(`改採後到者要撤下先到的新事實 ${first.by_fact}，但它已經被 ${deps.join('、')} 引用；撤下會讓這些引用失去依據，這次選擇不生效（維持待決）。`
-          + '可以改選 keep_both（後到者改成取代先到者的新事實），或保留先到者');
+          + '可以改選 keep_both（後到者改成取代先到者的新事實），或保留先到者', [first.by_fact, ...depFacts]);
       }
       run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", first.id);
       run(db, "UPDATE facts SET status = 'held', held_by = ? WHERE id = ?", row.id, nul(first.by_fact));

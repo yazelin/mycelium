@@ -414,6 +414,20 @@ export function listEvents(store, space, factId, { audiences } = {}) {
 //   相關事實都看不到的衝突不列；部分看不到的，facts 只列看得到的、hiddenFacts 記數量，說明裡看不到的事實 id
 //   （含說明裡提到、但不在相關事實裡的這個空間的事實）換成「（看不到的事實）」，against 指向看不到的事實（或對象看不到的事件）時清成 null。
 const HIDDEN_FACT = '（看不到的事實）';
+// 一個相關事實看不看得到（第四輪 1：預設拒絕）：有資料列看它的 audience；沒有資料列、但有被擱置的操作要建立它
+// （任何空間、任何狀態的衝突），每一筆那種操作寫的 audience 都要看得到；判定不了（從來不存在的 id、操作沒寫 audience）算看不到。
+function factSeen(store, isVisible, id) {
+  const f = get(store, 'SELECT audience FROM facts WHERE id = ?', id);
+  if (f) return isVisible(f);
+  const creators = all(store, "SELECT held_json FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ?", id);
+  if (!creators.length) return false;
+  return creators.every((c) => {
+    let o = {};
+    try { o = JSON.parse(c.held_json ?? '{}'); } catch { return false; }
+    const d = o.type === 'supersede' ? o.data?.fact : o.data;
+    return typeof d?.audience === 'string' && isVisible({ audience: d.audience });
+  });
+}
 export function listConflicts(store, space, { status, audiences } = {}) {
   if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
   const isVisible = visibility(store, audiences, 'listConflicts');
@@ -421,15 +435,7 @@ export function listConflicts(store, space, { status, audiences } = {}) {
     ...(status ? [space ?? null, status] : [space ?? null]));
   const out = [];
   for (const r of rows) {
-    let held = {};
-    try { held = JSON.parse(r.held_json ?? '{}'); } catch { held = {}; }
-    const own = held.type === 'supersede' ? held.data?.fact : held.type === 'remember' ? held.data : null;
-    const seen = (id) => {
-      const f = get(store, 'SELECT audience FROM facts WHERE id = ?', id);
-      if (f) return isVisible(f);
-      if (own && own.factId === id) return isVisible({ audience: own.audience });
-      return true;
-    };
+    const seen = (id) => factSeen(store, isVisible, id);
     let related = [];
     try { related = JSON.parse(r.facts_json ?? '[]'); } catch { related = []; }
     const visible = related.filter(seen);

@@ -42,6 +42,16 @@ export function holdOp(db, op, kind, against = null, detail = null) {
   return 'held';
 }
 
+// 決議時才知道的相關事實（例如撤下前發現的依賴）寫回衝突的 facts_json（第四輪 1）。
+export function addRelatedFacts(db, conflictId, ids) {
+  const r = db.prepare('SELECT facts_json FROM conflicts WHERE id = ?').get(conflictId);
+  if (!r) return;
+  let cur = [];
+  try { cur = JSON.parse(r.facts_json ?? '[]'); } catch { cur = []; }
+  for (const id of ids) if (typeof id === 'string' && id !== '' && !cur.includes(id)) cur.push(id);
+  db.prepare('UPDATE conflicts SET facts_json = ? WHERE id = ?').run(JSON.stringify(cur), conflictId);
+}
+
 // 衝突的相關事實（7b 第三輪 5：結構化，列衝突時照可見範圍過濾）：擋住它的那一筆（事實，或事件的對象與新事實），
 // 再來是這筆操作引用的事實（要取代、要失效、客體、by），最後是這筆操作要建立的新事實。依序去重。
 export function relatedFacts(db, op, against) {
@@ -52,6 +62,9 @@ export function relatedFacts(db, op, against) {
     if (db.prepare('SELECT 1 AS x FROM facts WHERE id = ?').get(against)) add(against);
     const e = db.prepare('SELECT fact_id, by_fact FROM fact_events WHERE id = ?').get(against);
     if (e) { add(e.fact_id); add(e.by_fact); }
+    // 擋住它的是另一筆被擱置的操作（連鎖擱置）：那筆要建立的事實也是相關對象（第四輪 1）
+    const c = db.prepare("SELECT ref_id FROM conflicts WHERE id = ? AND ref_kind = 'fact'").get(against);
+    if (c) add(c.ref_id);
   }
   const objFact = (x) => (x?.object?.kind === 'fact' ? x.object.id : x?.objectFact);
   if (op.type === 'remember') {

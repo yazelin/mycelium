@@ -842,3 +842,47 @@ test('第三輪 5：listConflicts 要帶 audiences；相關事實全看不到的
   assert.match(pubView[1].detail, /（看不到的事實）/);
   s.close();
 });
+
+// ---- 第四輪 1：衝突的相關對象預設拒絕（判定不了就算看不到）、遞迴追到被擱置操作要建立的事實、決議時加入的依賴寫回 ----
+const PV = 'person:e1';
+const vis = (s, aud) => s.listConflicts('s1', { audiences: aud });
+test('第四輪 1：沒寫進 facts 的私下事實（建立被擱置），公開事實引用它跟著擱置：公開範圍只看得到公開那條、私下那條算看不到', () => {
+  const rm = mkOp('remove_time_point', { id: 't2', fromNode: seedNode('t2') }, 15, { dev: 'B', v: 2 });
+  const secret = mkOp('remember', { factId: 'secret-unwritten', subjectId: 'e1', predicate: '藏著', object: { kind: 'text', text: '信' }, audience: PV,
+    validFrom: 't2', validFromGen: seedNode('t2') }, 16, { v: 2 });
+  const pubRef = mkOp('remember', { factId: 'public-ref', subjectId: 'e2', predicate: '知道', objectFact: 'secret-unwritten', audience: 'public' }, 17);
+  const s = storeWithOps([...baseOps(), rm, secret, pubRef]);
+  const author = vis(s, ['public', PV]);
+  assert.deepEqual(author.map((c) => c.conflictId), ['op-A-0016', 'op-A-0017']);
+  const pub = vis(s, ['public']);
+  assert.equal(pub.length, 1);
+  assert.deepEqual([pub[0].facts, pub[0].hiddenFacts], [['public-ref'], 1]);
+  assert.ok(!JSON.stringify(pub).includes('secret-unwritten'), JSON.stringify(pub));
+  s.close();
+});
+
+test('第四輪 1：從來不存在的 id 算看不到：全私下的取代競爭夾一個不存在的 id，公開範圍不列', () => {
+  const old = mkOp('remember', { factId: 'private-old', subjectId: 'e1', predicate: '住在', objectText: '密室', validFrom: 't0', audience: PV }, 10);
+  const first = mkOp('remember', { factId: 'private-first', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '甲處' }, audience: PV,
+    validFrom: 't2', validFromGen: seedNode('t2'), supersedes: ['private-old'], supersedesGen: ['op-A-0010'] }, 20, { v: 2 });
+  const second = mkOp('remember', { factId: 'private-second', subjectId: 'e1', predicate: '住在', objectText: '乙處', validFrom: 't3', audience: PV,
+    supersedes: ['private-old', 'never-existed'] }, 21, { dev: 'B' });
+  const s = storeWithOps([...baseOps(), old, first, second]);
+  assert.equal(vis(s, ['public', PV]).length, 1);
+  assert.deepEqual(vis(s, ['public']), []);
+  s.close();
+});
+
+test('第四輪 1：決議時才發現的依賴（別的空間的私下事實引用先到者）寫回相關事實，公開範圍算進 hiddenFacts', () => {
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1'] }, 30, { space: 's2' });
+  const dep = mkOp('remember', { factId: 'private-dependency', subjectId: 'e1', predicate: '記得', objectFact: 'fa', audience: PV }, 31, { space: 's2' });
+  const s = storeWithOps([...baseOps(), f0, sup('fa', '山上', 't2', 20), sup('fb', '船上', 't3', 21, 'B'), s2, dep, pick('op-B-0021', 'take_second', 40)]);
+  const author = vis(s, ['public', PV]);
+  assert.equal(author.length, 1);
+  assert.ok(author[0].facts.includes('private-dependency'), JSON.stringify(author));
+  const pub = vis(s, ['public']);
+  assert.equal(pub.length, 1);
+  assert.equal(pub[0].hiddenFacts, 1);
+  assert.ok(!JSON.stringify(pub).includes('private-dependency'), JSON.stringify(pub));
+  s.close();
+});
