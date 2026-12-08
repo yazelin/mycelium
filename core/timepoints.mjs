@@ -98,6 +98,8 @@ export function currentIds(db, sp) {
 export const REF_COUNTERS = [
   (db, space, id) => get(db, 'SELECT COUNT(*) AS n FROM facts WHERE space = ? AND (valid_from = ? OR valid_to = ?)', space, id, id).n,
   (db, space, id) => get(db, 'SELECT COUNT(*) AS n FROM episodes WHERE space = ? AND at = ?', space, id).n,
+  // 客體是這個時間點的事實（設計 5.10；例：預計收於）
+  (db, space, id) => get(db, "SELECT COUNT(*) AS n FROM facts WHERE space = ? AND object_kind = 'time_point' AND object_ref = ?", space, id).n,
 ];
 
 export function pointRefs(db, space, pointId) {
@@ -161,6 +163,28 @@ export function orderViolation(db, space, ids, pointId = null) {
 // ---- 節點 ----
 function liveNode(db, space, id) {
   return get(db, 'SELECT * FROM time_points WHERE space = ? AND id = ? AND vacated = 0', nul(space), nul(id));
+}
+
+// 這個時間點目前所在的節點識別（不在清單裡回 null）。引用單一時間點的操作寫入時帶上它，當作「我看到的是哪一次擺放」。
+export function pointNode(db, space, id) {
+  return liveNode(db, space, id)?.node ?? null;
+}
+
+// 給「用 id 引用單一時間點」的版本 2 操作在套用層用（客體是時間點的事實）。sp 是空間的資料列。
+// 回 null（就是寫的人看到的那個點），或 { problem, against, detail }（呼叫端擱置）：
+//   'missing'：這個點不在清單裡（另一台並行移除了它；分不出「從來沒有過」，一律當成可能被移除，不略過）。
+//   'moved'：node（寫入當下它所在的節點）指的不是它目前的位置：另一台移動過它，或移除後又插入了同名的另一個點。
+//     跟 move_time_point、remove_time_point 的 fromNode 同一套比對；沒帶 node 一樣算對不上。retry（作者選了改採後到者）時跳過。
+// 空間不是章節軸：丟錯（資料有誤，整筆略過）。
+export function refPoint(db, sp, id, node, { retry = false } = {}) {
+  if (sp.time_axis !== 'chapter') throw new Error(`空間 ${sp.id} 不是章節軸，不能引用時間點`);
+  const live = liveNode(db, sp.id, id);
+  if (!live) return { problem: 'missing', against: null, detail: `引用的時間點不在清單裡：${id}` };
+  if (!retry && !samePlacement(db, live, node)) {
+    return { problem: 'moved', against: live.c_op,
+      detail: `時間點 ${id} 已經被另一筆操作重新擺放過（現在在 ${live.after_id ?? '最前'} 之後），跟這筆操作寫入時看到的不同` };
+  }
+  return null;
 }
 
 // via：這個節點是哪種操作擺的。'list' 整份清單、'insert' 插入、'move' 移動（含改採後到者而重跑的插入）。

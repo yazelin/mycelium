@@ -571,26 +571,28 @@ test('timeRefProblem：引用的點不在清單、或區間倒置，回傳說明
   db.close();
 });
 
-// 缺口（時間引用缺口未修，延後到 Task 6、7）：一台移除（或移動）時間點，另一台並行寫了引用它的事實，而且排在後面。
-// 舊格式的 remember、log_episode、invalidate 在套用層不檢查時間，改它們會動到舊操作的重播結果，所以這一輪不修。
-// 等 Task 6（引用種類，版本 2 的 remember）與 Task 7（版本 2 的 supersede、事件表）：
-// 版本 2 的引用操作在套用層呼叫 timeRefProblem。那時把 skip 拿掉。
+// 時間引用：一台移除（或移動）時間點，另一台並行寫了引用它的事實，而且排在後面。
+// 舊格式的 remember、log_episode、invalidate 在套用層不檢查時間（改它們會動到舊操作的重播結果）。
+// 版本 2 的 remember 在套用層檢查（Task 6）；事件表與版本 2 的 supersede 留給 Task 7。
 const v2fact = (factId, validFrom, validTo, k, dev) => mkOp('remember',
   { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom, validTo, audience: 'public' }, k, { dev, v: 2 });
-// 設計 5.9「引用的對象不存在：套用層整筆略過」：不寫入事實，也不產生衝突。
-test('版本 2 的引用操作：引用的點已被另一台移除，整筆略過（設計 5.9）', { skip: '等 Task 6、7：版本 2 的引用操作在套用層檢查時間引用' }, (t) => {
-  t.mock.method(console, 'warn', () => {});
-  const gone = [...ab(['a', 'x', 'b', 'c']), rm('x', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+const withE1 = (ids) => [...ab(ids), mkOp('create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 5)];
+// 主控 2026-12-08 裁定（偏離設計 5.9 的「整筆略過」，待作者確認）：這個點可能是被另一台並行移除的，
+// 略過就是合法的事實無紀錄消失，所以擱置成待決定衝突。
+test('版本 2 的引用操作：引用的點已被另一台移除，擱置成 fact_time_missing（不略過）', () => {
+  const gone = [...withE1(['a', 'x', 'b', 'c']), rm('x', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
   const d1 = assertThreeWay(gone, { late: [gone.at(-2).id] });
   assert.deepEqual(d1.facts, []);
-  assert.deepEqual(d1.conflicts, []);
+  assert.deepEqual(d1.conflicts.map((c) => [c.id, c.kind, c.status]), [[gone.at(-1).id, 'fact_time_missing', 'pending']]);
   assert.deepEqual(list(d1), ['a', 'b', 'c']);
 });
 // 5.9 沒有規定：引用的點都在，但另一台的移動排在前面，讓這筆事實的區間變成開始晚於結束。
-// 略過、擱置成衝突、還是照寫，等作者決定；決定之後在這裡補上預期。
-test('版本 2 的引用操作：另一台移動之後區間倒置（設計 5.9 沒寫，等作者決定）', { skip: '設計 5.9 沒有規定，等作者決定' }, () => {
-  const moved = [...ab(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
-  assertThreeWay(moved, { late: [moved.at(-2).id] });
+// 先比照敘事單位擱置成待決定衝突（待作者確認）。
+test('版本 2 的引用操作：另一台移動之後區間倒置，擱置成 fact_time_inverted（設計 5.9 沒寫，待作者確認）', () => {
+  const moved = [...withE1(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+  const d = assertThreeWay(moved, { late: [moved.at(-2).id] });
+  assert.deepEqual(d.facts, []);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [[moved.at(-1).id, 'fact_time_inverted', 'pending']]);
 });
 
 // ---- 登記表與排名 ----

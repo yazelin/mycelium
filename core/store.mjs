@@ -7,6 +7,7 @@ import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpEr
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
+import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
@@ -642,31 +643,97 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       return episodeId;
     },
 
-    remember(space, { subjectId, predicate, objectEntity, objectText, objectFact, validFrom, validTo,
+    // 主體：subjectId（實體）或 subject: { kind, id }（kind 是 entity 或 unit）擇一。
+    // 客體：objectEntity、objectText、objectFact（舊欄位）或 object 擇一；
+    //   object 是 { kind, id }（kind：entity、unit、time_point、fact，或登記表 REF_KINDS 裡的其他種類），或 { kind: 'text', text }。
+    // 只用舊欄位（或 subject 指實體、客體用舊欄位）時寫出的操作跟以前相同（版本 1）。
+    // 用到敘事單位當主體、或 object 時寫版本 2：引用的對象要在同一個空間，操作會帶上寫入當下看到的身分（見 refs.mjs）。
+    // 社交空間的操作維持版本 1：object 是實體、事實、文字時換成舊欄位寫出，其他種類不接受。
+    remember(space, { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo,
       audience, sourceEpisode, confidence, author, supersedes }) {
       checkAudience(audience);
+      if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
+      if (object != null && [objectEntity, objectText, objectFact].some((v) => v != null)) {
+        throw new Error('object 與 objectEntity、objectText、objectFact 擇一，不能同時給');
+      }
+      // 整理引用並在寫入前檢查：種類要登記過、對象要在這個空間
+      const refArg = (r, what) => {
+        if (r === null || typeof r !== 'object' || Array.isArray(r) || typeof r.kind !== 'string') {
+          throw new Error(`${what} 要是 { kind, id }：${JSON.stringify(r)}`);
+        }
+        if (what === 'object' && r.kind === 'text') {
+          if (typeof r.text !== 'string') throw new Error(`object 的 text 要是字串：${JSON.stringify(r)}`);
+          return { kind: 'text', text: r.text };
+        }
+        if (!knownKind(r.kind)) throw new Error(`未知的引用種類：${r.kind}`);
+        if (typeof r.id !== 'string' || r.id === '') throw new Error(`${what} 的 id 要是非空字串：${JSON.stringify(r)}`);
+        if (what === 'subject' && !REF_KINDS[r.kind].asSubject) throw new Error(`這種引用不能當主體：${r.kind}`);
+        if (!REF_KINDS[r.kind].exists(db, space, r.id)) throw new Error(`找不到引用的對象，或它不在這個空間：${r.kind} ${r.id}`);
+        return { kind: r.kind, id: r.id };
+      };
+      const sub = subject != null ? refArg(subject, 'subject') : null;
+      let obj = object != null ? refArg(object, 'object') : null;
+      let subjId = sub ? sub.id : subjectId;
+      const sp = sub || obj ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
+      if ((sub || obj) && !sp) throw new Error(`找不到空間：${space}`);
+      // 寫成版本 2 的條件：主體不是實體，或客體用 object 給。社交空間一律不寫版本 2。
+      let v2 = (sub != null && sub.kind !== 'entity') || obj != null;
+      if (v2 && sp.kind !== 'story') {
+        const plain = (!sub || sub.kind === 'entity') && ['entity', 'fact', 'text'].includes(obj?.kind ?? 'text');
+        if (!plain) throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);
+        if (obj?.kind === 'entity') objectEntity = obj.id;
+        else if (obj?.kind === 'fact') objectFact = obj.id;
+        else if (obj) objectText = obj.text;
+        obj = null;
+        v2 = false;
+      }
       checkTime(db, space, validFrom, validTo);
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
       const factId = ulid();
-      const data = { factId, subjectId, predicate, validFrom, audience, author };
+      const data = { factId, subjectId: subjId, predicate, validFrom, audience, author };
       const opt = { objectEntity, objectText, objectFact, validTo, sourceEpisode, confidence, supersedes };
       for (const [k, v] of Object.entries(opt)) if (v != null) data[k] = v;
+      const subjKind = sub?.kind ?? 'entity';
+      if (v2) {
+        // 舊的客體欄位在版本 2 的操作裡一律換成 object（主體是單位、客體用舊欄位給的情況）
+        if (!obj) {
+          const given = [['entity', objectEntity], ['fact', objectFact], ['text', objectText]].filter(([, v]) => v != null);
+          if (given.length > 1) throw new Error('主體用 subject 給敘事單位時，客體只能給一個');
+          if (given.length) obj = refArg(given[0][0] === 'text' ? { kind: 'text', text: given[0][1] } : { kind: given[0][0], id: given[0][1] }, 'object');
+          for (const k of ['objectEntity', 'objectFact', 'objectText']) delete data[k];
+        }
+        const bad = unitTimeProblem(db, sp, validFrom == null || validFrom === '' ? null : validFrom, validTo == null || validTo === '' ? null : validTo);
+        if (bad) throw new Error(`事實的時間範圍不對：${bad.detail}`);
+        // 帶上寫入當下看到的身分（單位、事實是建立它的操作；時間點是它所在的節點），套用層用來確認指的是同一個對象
+        if (subjKind !== 'entity') data.subjectKind = subjKind;
+        const sg = REF_KINDS[subjKind].gen?.(db, space, subjId);
+        if (sg != null) data.subjectGen = sg;
+        if (obj) {
+          data.object = obj;
+          const og = obj.kind === 'text' ? null : REF_KINDS[obj.kind].gen?.(db, space, obj.id);
+          if (og != null) data.objectGen = og;
+        }
+      }
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。
       // 主體範圍：合併後是同一人的所有 id，走主體索引，不必把同謂語的事實全部讀出來逐筆 resolve。
-      const subj = resolve(subjectId);
-      const subjIds = [subj, ...all_('SELECT id FROM entities WHERE space = ? AND merged_into IS NOT NULL', space)
-        .map((r) => r.id).filter((id) => id !== subj && resolve(id) === subj)];
+      // 主體是敘事單位時只比同一個單位（不經 resolve；單位與實體的 id 相同也不會混在一起）。
+      let subjIds = [subjId];
+      if (subjKind === 'entity') {
+        const subj = resolve(subjId);
+        subjIds = [subj, ...all_('SELECT id FROM entities WHERE space = ? AND merged_into IS NOT NULL', space)
+          .map((r) => r.id).filter((id) => id !== subj && resolve(id) === subj)];
+      }
       const sameKindActive = all_(
-        `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, audience FROM facts
-         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '')
+        `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, object_ref, audience FROM facts
+         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ?
            AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
-        space, predicate ?? null, ...subjIds)
+        space, predicate ?? null, subjKind, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)
         .filter((f) => !(supersedes ?? []).includes(f.id))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
-          object: f.object_entity ?? f.object_text ?? f.object_fact ?? null }));
-      emit('remember', space, data);
+          object: f.object_entity ?? f.object_text ?? f.object_fact ?? f.object_ref ?? null }));
+      emit('remember', space, data, { strict: v2 });
       return { factId, sameKindActive };
     },
 

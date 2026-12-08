@@ -33,3 +33,8 @@ export function holdOp(db, op, kind, against = null, detail = null) {
 // 各種衝突自己的解決方式：kind → (db, conflictRow, choice, resolveOp) => boolean（是否已解決）。
 // 沒有登記的種類，take_second 預設用 { retry: true } 重新套用被擱置的操作。
 export const RESOLVERS = {};
+
+// 會寫「時間引用」的版本 2 操作類型（引用時間點清單裡的點）。每一種都要在套用層檢查引用的點還在不在清單裡
+// （另一台可能並行移除了它），不在就擱置。新增這類操作時往裡加；tests/core/refs.test.mjs 核對清單裡每一種都有
+// 「引用的點已被另一台移除」的案例。
+export const TIME_REF_OPS = new Set();

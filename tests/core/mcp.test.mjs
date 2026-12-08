@@ -41,7 +41,7 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
+  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
     'list_time_points', 'list_units', 'log_episode', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
     'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
@@ -75,7 +75,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 27);
+  assert.equal(out[1].result.tools.length, 28);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {

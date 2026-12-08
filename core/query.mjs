@@ -4,6 +4,11 @@
 // 這一層不呼叫任何模型；以名字比對、事實圖走訪、全文搜尋組出給模型看的中文段落。
 import { nameKey } from './names.mjs';
 import { cmpTime, activeAt, rankOf } from './time.mjs';
+import { REF_KINDS } from './refs.mjs';
+import { toUnit, workOf } from './units.mjs';
+
+// 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
+export { REF_KINDS };
 
 const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const all = (store, sql, ...p) => store.db.prepare(sql).all(...p);
@@ -47,7 +52,17 @@ function timeKnown(store, sp, row, keys) {
 const quoteFts = (q) => `"${String(q).normalize('NFKC').replace(/"/g, '""')}"`;
 const chars = (s) => [...s];
 
-// 事實的賓語：實體名、文字，或另一條事實（被引用的事實不可見就整條不呈現）。
+// 主體是不是實體（舊資料沒有 subject_kind，一律是實體）。主體是敘事單位的事實不進「以人物為主體」的查詢。
+const entitySubject = (f) => f.subject_kind == null || f.subject_kind === 'entity';
+
+// 主體的顯示名稱：實體用（合併後的）名稱，其他種類到登記表取（敘事單位是標題）。
+function subjectLabel(store, f) {
+  if (entitySubject(f)) return get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.subject_id))?.name ?? f.subject_id;
+  return REF_KINDS[f.subject_kind]?.label(store.db, f.subject_id, f.space) ?? f.subject_id;
+}
+
+// 事實的賓語：實體名、文字、另一條事實（被引用的事實不可見就整條不呈現），或登記表裡其他種類的顯示名稱
+// （敘事單位是標題、時間點是 label）。前兩個分支看舊欄位（實體、事實仍會回填），其餘依 object_kind 查登記表。
 function renderObject(store, f, isVisible) {
   if (f.object_entity) {
     const e = get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.object_entity));
@@ -56,10 +71,12 @@ function renderObject(store, f, isVisible) {
   if (f.object_fact) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', f.object_fact);
     if (!g || !isVisible(g)) return { ok: false };
-    const sub = get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(g.subject_id));
     const inner = renderObject(store, g, isVisible);
     if (!inner.ok) return { ok: false };
-    return { ok: true, text: `「${sub?.name ?? g.subject_id}${g.predicate}${inner.text ?? ''}」` };
+    return { ok: true, text: `「${subjectLabel(store, g)}${g.predicate}${inner.text ?? ''}」` };
+  }
+  if (f.object_ref != null && Object.hasOwn(REF_KINDS, f.object_kind ?? '')) {
+    return { ok: true, text: REF_KINDS[f.object_kind].label(store.db, f.object_ref, f.space) ?? f.object_ref };
   }
   return { ok: true, text: f.object_text ?? '' };
 }
@@ -77,17 +94,21 @@ function cleanFact(store, f, isVisible) {
   }
   if (out.object_fact) {
     const g = get(store, 'SELECT audience FROM facts WHERE id = ?', out.object_fact);
-    if (!g || !isVisible(g)) out.object_fact = null;
+    if (!g || !isVisible(g)) {
+      out.object_fact = null;
+      if (out.object_ref === f.object_fact) out.object_ref = null;
+    }
   }
   return out;
 }
 
 // 取出某空間所有可見的事實（並丟掉內容引用了不可見事實的那些）。
-// subjects：只要這些主體 id 的事實（走主體索引，不掃整個空間）。
+// subjects：只要這些實體當主體的事實（走主體索引，不掃整個空間）。
 function visibleFacts(store, space, isVisible, subjects) {
   const sp = spaceRow(store, space);
   const rows = subjects
-    ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
+    ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_kind = 'entity'
+        AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
     : all(store, 'SELECT * FROM facts WHERE space = ?', space);
   return rows.filter((f) => {
     if (!isVisible(f)) return false;
@@ -157,7 +178,7 @@ export function timeline(store, space, { entityId, audiences } = {}) {
   if (entityId) {
     const rid = store.resolve(entityId);
     if (entityRow(store, rid)?.space !== space) return [];
-    facts = facts.filter((f) => store.resolve(f.subject_id) === rid
+    facts = facts.filter((f) => (entitySubject(f) && store.resolve(f.subject_id) === rid)
       || (f.object_entity && store.resolve(f.object_entity) === rid));
   }
   return sortByTime(sp, facts);
@@ -175,9 +196,9 @@ function walk(store, sp, space, seeds, { hops, at, isVisible }) {
   for (let layer = 1; layer <= Math.max(layers, 1); layer++) {
     const next = [];
     for (const f of facts) {
-      const sub = store.resolve(f.subject_id);
+      const sub = entitySubject(f) ? store.resolve(f.subject_id) : null; // 主體是敘事單位的事實不當成人物之間的關係
       const obj = f.object_entity ? store.resolve(f.object_entity) : null;
-      const subIn = frontier.includes(sub);
+      const subIn = sub != null && frontier.includes(sub);
       const objIn = obj != null && frontier.includes(obj);
       if (layers === 0 ? !subIn : !(subIn || objIn)) continue;
       used.set(f.id, f);
@@ -237,7 +258,7 @@ export function search(store, space, query, { audiences, limit = 20 } = {}) {
     } else if (r.kind === 'fact') {
       const f = get(store, 'SELECT * FROM facts WHERE id = ?', r.ref_id);
       if (f && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
-        push({ kind: 'fact', id: f.id, entityId: store.resolve(f.subject_id), text: r.text, fact: cleanFact(store, f, isVisible) });
+        push({ kind: 'fact', id: f.id, entityId: entitySubject(f) ? store.resolve(f.subject_id) : null, text: r.text, fact: cleanFact(store, f, isVisible) });
       }
     } else if (r.kind === 'episode') {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
@@ -270,6 +291,7 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
   const byId = new Map(entities.map((e) => [e.id, e]));
   const bySubject = new Map();
   for (const f of facts) {
+    if (!entitySubject(f)) continue;
     const sid = store.resolve(f.subject_id);
     if (!bySubject.has(sid)) bySubject.set(sid, []);
     bySubject.get(sid).push(f);
@@ -343,6 +365,26 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
   return { entities, facts, episodes, text: recallText(store, entities, facts, episodes, isVisible, maxChars) };
 }
 
+// 單一敘事單位：它的欄位、在場者（附名稱）、掛在它上面的事實（主體或客體是這個單位；例：揭露、埋於、收於）。
+// facts 只含可見、在 at 成立的（at 省略表示「現在」：還沒失效的），依寫入先後。客體是看不到的事實的那幾條整條不回傳。
+// work：給了就只在這個單位屬於那部作品時回傳（不屬於回 null）。找不到單位、或它在別的空間，回 null。
+export function getUnit(store, space, unitId, { at, audiences, work } = {}) {
+  const sp = spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'getUnit');
+  const row = typeof unitId === 'string' ? get(store, 'SELECT * FROM units WHERE id = ? AND space = ?', unitId, space) : null;
+  if (!row) return null;
+  if (work != null && workOf(store.db, row.id) !== work) return null;
+  const unit = toUnit(row);
+  const present = unit.present.map((id) => ({ id, name: entityRow(store, store.resolve(id))?.name ?? null }));
+  const facts = all(store, `SELECT * FROM facts WHERE space = ?
+      AND ((subject_kind = 'unit' AND subject_id = ?) OR (object_kind = 'unit' AND object_ref = ?)) ORDER BY hlc, id`,
+  space, row.id, row.id)
+    .filter((f) => isVisible(f) && timeKnown(store, sp, f, ['valid_from', 'valid_to'])
+      && renderObject(store, f, isVisible).ok && activeAt(sp, f, at ?? null))
+    .map((f) => cleanFact(store, f, isVisible));
+  return { unit, present, facts };
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -350,5 +392,6 @@ export function attachQueries(store) {
   store.search = (space, q, opts) => search(memoized(store), space, q, opts);
   store.timeline = (space, opts) => timeline(memoized(store), space, opts);
   store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
+  store.getUnit = (space, id, opts) => getUnit(memoized(store), space, id, opts);
   return store;
 }

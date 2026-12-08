@@ -72,6 +72,7 @@ const READ_CALLS = (i) => ({
   listConflicts: (s) => s.listConflicts('demo'),
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
+  getUnit: (s) => s.getUnit('demo', '作品', {}),
   recall: (s) => s.recall('demo', {}),
   getEntity: (s) => s.getEntity('demo', i.a, {}),
   search: (s) => s.search('demo', '林小雨', {}),

@@ -39,11 +39,21 @@ const TOOLS = [
   },
   {
     name: 'remember',
-    description: `記下一筆事實（主詞、謂詞、受詞）。受詞三選一：objectEntity、objectText、objectFact。回傳的候選或同類事實要自己判斷，系統不會自動合併；舊的要取代就用 supersedes 或 invalidate。${NARROW}${AUD_WRITE}`,
-    inputSchema: obj({ space, subjectId: S, predicate: S, objectEntity: S, objectText: S, objectFact: S, validFrom: S, validTo: S,
+    description: `記下一筆事實（主詞、謂詞、受詞）。主詞用 subjectId（人物），或 subject 指定種類（例如敘事單位：{"kind":"unit","id":"..."}），兩者擇一。受詞擇一：objectEntity、objectText、objectFact，或用 object 指定種類（{"kind":"unit"｜"time_point"｜"entity"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}）。例：某一章向讀者揭露一件事，subject 給那一章、predicate「揭露」、object 給那條事實；伏筆預計在哪裡收，object 給敘事單位或時間點。引用的對象要在同一個空間；敘事單位、時間點只能用在小說空間。回傳的候選或同類事實要自己判斷，系統不會自動合併；舊的要取代就用 supersedes 或 invalidate。${NARROW}${AUD_WRITE}`,
+    inputSchema: obj({ space, subjectId: S, subject: { type: 'object', description: '主詞的引用：{"kind":"entity"｜"unit","id":"..."}（跟 subjectId 擇一）' },
+      predicate: S, objectEntity: S, objectText: S, objectFact: S,
+      object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
+      validFrom: { ...S, description: '從什麼時候起成立（必填；主詞是敘事單位時可省）' }, validTo: S,
       audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S } },
-    ['space', 'subjectId', 'predicate', 'validFrom', 'audience', 'author']),
-    run: (st, a) => st.remember(a.space, a),
+    ['space', 'predicate', 'audience', 'author']),
+    run: (st, a) => {
+      // 主詞與 validFrom 的必填規則跟以前相同；只有主詞是敘事單位時 validFrom 可省（「某一章揭露某事」沒有故事時間）
+      const miss = [];
+      if (a.subjectId == null && a.subject == null) miss.push('subjectId');
+      if (a.validFrom == null && a.subject?.kind !== 'unit') miss.push('validFrom');
+      if (miss.length) throw new Error(`缺少必填參數：${miss.join('、')}`);
+      return st.remember(a.space, a);
+    },
   },
   {
     name: 'invalidate',
@@ -169,6 +179,12 @@ const TOOLS = [
       if (a.top === true && a.parent != null) throw new Error('top 與 parent 不能同時給');
       return st.listUnits(a.space, a.top === true ? { parent: null } : a.parent == null ? {} : { parent: a.parent });
     },
+  },
+  {
+    name: 'get_unit',
+    description: `取得單一敘事單位（作品、卷、章、場）：它的欄位、在場者（附名稱）、掛在它上面的事實（主詞或受詞是這個單位，例如這一章揭露了什麼、哪些伏筆埋在這裡或要在這裡收）。at 省略時只列還沒失效的事實。work：給了就只在這個單位屬於那部作品時回傳。找不到回 null。${AUD_READ}`,
+    inputSchema: obj({ space, unitId: S, at: S, audiences, work: { ...S, description: '作品的單位 id（可省）' } }, ['space', 'unitId', 'audiences']),
+    run: (st, a) => st.getUnit(a.space, a.unitId, a),
   },
   {
     name: 'recall',

@@ -60,11 +60,12 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { createHash } from 'node:crypto';
-import { nul, holdOp, V2_TYPES } from './registry.mjs';
+import { nul, holdOp, V2_TYPES, TIME_REF_OPS } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
 
 for (const t of ['create_unit', 'update_unit', 'move_unit']) V2_TYPES.add(t);
+for (const t of ['create_unit', 'update_unit']) TIME_REF_OPS.add(t); // timeFrom、timeTo
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
@@ -245,7 +246,7 @@ const unitRow = (db, id) => get(db, 'SELECT * FROM units WHERE id = ?', id);
 
 // 擱置，並讓衝突紀錄反映目前擋住它的理由：被擱置的操作重試時換了一個理由被擋（例如上層建好了、但時間點不在清單），
 // 種類、對象、說明都換成新的；不然作者看到的是已經不成立的舊理由。
-function hold(db, op, kind, against = null, detail = null) {
+export function hold(db, op, kind, against = null, detail = null) {
   holdOp(db, op, kind, against, detail);
   run(db, `UPDATE conflicts SET kind = ?, against = ?, detail = ? WHERE id = ? AND status = 'pending' AND kind != ?`,
     kind, nul(against), nul(detail), op.id, kind);

@@ -29,7 +29,8 @@ export function assertDbNotNewer(db) {
 import { nameKey } from './names.mjs';
 import { nul, RESOLVERS } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
-import { unitHandlers } from './units.mjs';
+import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
+import { REF_KINDS, knownKind, checkRef, refFact, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -167,15 +168,21 @@ function logEpisode(db, op) {
   ftsSet(db, 'episode', d.episodeId, op.space, d.body);
 }
 
-function remember(db, op) {
+// 版本 1（不帶 v）的 remember：語意照舊，不檢查引用與時間（加了會改變舊操作的重播結果）。
+// 新欄位由舊欄位推出：主體一律是實體；客體的種類依 objectEntity、objectFact、objectText 的順序取第一個非空的。
+// 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
+function remember(db, op, opts = {}) {
+  if (op.v === 2) return rememberV2(db, op, opts);
   const d = op.data;
   checkAudience(d.audience);
+  const obj = legacyObject(d);
   db.prepare(`INSERT OR IGNORE INTO facts(id, space, subject_id, predicate, object_entity, object_text,
-    object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
+    object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
+    subject_kind, object_kind, object_ref, created_op)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?)`)
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc));
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id));
   // 被取代的舊事實依約定已存在；若不存在，UPDATE 不影響任何列，略過是安全的。
   for (const oldId of d.supersedes ?? []) {
     db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND (valid_to IS NULL OR valid_to = '')`)
@@ -183,6 +190,64 @@ function remember(db, op) {
   }
   ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
+}
+
+// 版本 2 的 remember（設計 5.10，欄位與衝突種類見 refs.mjs）。
+// 先做會丟錯的檢查（格式、從來不存在的引用），再判斷要不要擱置；被擱置的操作之後重試時不該才發現資料有誤。
+// opts.retry：作者對被擱置的這筆選了改採後到者，只跳過「時間點被重新擺放過」那項比對，其餘照查。
+function rememberV2(db, op, opts = {}) {
+  const d = op.data ?? {};
+  checkAudience(d.audience);
+  const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  if (typeof d.factId !== 'string' || d.factId === '') throw new Error(`事實的 id 要是非空字串：${JSON.stringify(d.factId)}`);
+  const subjectKind = d.subjectKind ?? 'entity';
+  if (!knownKind(subjectKind)) throw new Error(`未知的引用種類：${subjectKind}`);
+  if (!REF_KINDS[subjectKind].asSubject) throw new Error(`這種引用不能當主體：${subjectKind}`);
+  const obj = objectOf(d);
+  const blank = (v) => v == null || v === '';
+  for (const v of [d.validFrom, d.validTo]) {
+    if (!blank(v) && typeof v !== 'string') throw new Error(`事實的時間要是字串：${JSON.stringify(v)}`);
+  }
+  if (d.supersedes != null && (!Array.isArray(d.supersedes) || d.supersedes.some((x) => typeof x !== 'string' || x === ''))) {
+    throw new Error(`supersedes 要是事實 id 的陣列：${JSON.stringify(d.supersedes)}`);
+  }
+
+  let why = checkRef(db, sp, subjectKind, d.subjectId, d.subjectGen, '主體', opts);
+  if (obj && obj.kind !== 'text') {
+    const w = checkRef(db, sp, obj.kind, obj.ref, d.objectGen, '客體', opts);
+    why ??= w;
+  }
+  // 要取代的舊事實：要在這個空間。它的寫入被擱置的話跟著擱置（照舊語意它「不存在就不影響任何列」，取代的效果會無聲消失）。
+  // 這一欄沿用舊語意、只認 id；帶建立身分的取代是 Task 7 的 supersede 操作。
+  for (const oldId of d.supersedes ?? []) {
+    const old = db.prepare('SELECT space, created_op FROM facts WHERE id = ?').get(oldId);
+    if (old && old.space !== sp.id) throw new Error(`要取代的事實不在這個空間：${oldId}`);
+    const w = old ? null : refFact(db, sp, oldId, undefined, '要取代的事實').why;
+    why ??= w;
+  }
+  // 時間：引用的點要在清單裡、開始不晚於結束（另一台可能並行移除或移動了時間點）
+  const tp = unitTimeProblem(db, sp, blank(d.validFrom) ? null : d.validFrom, blank(d.validTo) ? null : d.validTo);
+  if (tp) why ??= [tp.problem === 'missing' ? 'fact_time_missing' : 'fact_time_inverted', null, `事實 ${d.factId}：${tp.detail}`];
+  // 同一個 id 已經有事實：只能保留先到者（不比內容、不合併）
+  const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
+  if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
+  if (why) return hold(db, op, ...why);
+
+  const kind = obj?.kind ?? null;
+  db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
+    object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
+    subject_kind, object_kind, object_ref, created_op)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`)
+    .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
+      kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id));
+  for (const oldId of d.supersedes ?? []) {
+    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND (valid_to IS NULL OR valid_to = '')`)
+      .run(nul(d.validFrom), d.factId, oldId);
+  }
+  ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
+  return undefined;
 }
 
 function invalidate(db, op) {
@@ -321,6 +386,9 @@ export function assertSupported(op, where) {
     throw new UnsupportedOpError(op, `操作格式版本 ${JSON.stringify(v)} 不在支援的範圍（1 到 ${OP_VERSION} 的整數）`, where);
   }
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
+  // 引用種類是可以往上加的登記表：操作用了這個程式沒登記的種類，一樣是看不懂（可能是較新版寫的）
+  const kind = unknownRefKind(op);
+  if (kind !== null) throw new UnsupportedOpError(op, `未知的引用種類：${kind}`, where);
 }
 
 export function applyOp(db, op, opts = {}) {
