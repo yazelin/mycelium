@@ -178,3 +178,18 @@ test('I-b：明寫的主詞、謂詞、受詞即使跟舊事實相同也不算�
   s.close();
 });
 
+// ---- M-c：recall 文字標作品 ----
+
+test('M-c：不帶 work 的 recall 文字，帶作品的事實標上作品名；不分作品的不標', () => {
+  const { s, 甲, W1, W2 } = story();
+  const X = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', X, { fact: { objectText: '村裡', canon: 'source' }, reason: '勘誤', audience: 'public' });
+  s.correct('s1', X, { work: W2, fact: { objectText: '山上', canon: 'source' }, reason: '續作', audience: 'public' });
+  s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '喝茶', canon: 'source', audience: 'public', author: 't' });
+  const text = s.recall('s1', { names: ['甲某'], audiences: ['public'] }).text;
+  assert.match(text, /村裡[^\n]*（原作）/);
+  assert.match(text, /山上[^\n]*（續作）/);
+  assert.match(text, /喝茶/);
+  assert.doesNotMatch(text, /喝茶[^\n]*（/);
+  s.close();
+});

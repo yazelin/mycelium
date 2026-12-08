@@ -375,7 +375,9 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
     for (const f of fs) {
       const o = renderObject(store, f, isVisible);
       const since = f.valid_from ? `（自 ${f.valid_from}）` : '';
-      lines.push(`- ${f.predicate}：${o.text}${since}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
+      // 第四輪 M-c：帶作品的事實標作品名（不帶 work 查詢時會列出各作品的說法，讀的人要分得出來）
+      const wt = f.work == null || f.work === '' ? null : (get(store, 'SELECT title FROM units WHERE id = ?', f.work)?.title ?? f.work);
+      lines.push(`- ${f.predicate}：${o.text}${since}${wt != null ? `（${wt}）` : ''}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
     }
   }
   if (episodes.length) {
