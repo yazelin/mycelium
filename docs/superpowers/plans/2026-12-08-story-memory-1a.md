@@ -673,6 +673,33 @@ test('supersede 帶非空 route：Store 丟「路線在第 2 步才開放」', (
 
 ### Task 8：等級、`correct`、作品範圍
 
+**7b 之後的更新（2026-12-09，Task 8 開工前寫；跟下文衝突時以這裡為準）**
+
+原則照 7a／7b：寧可誤報不可漏報、不可靜默丟資料或丟效果；版本 1 在沒有衝突紀錄時重播結果與 8065cb8 逐欄相同；7a、7b 的判斷、擱置與 UPDATE 全部保留。
+
+1. **操作格式版本 4**。`canon`、`work`、`workGen`、`sourceRef` 是新欄位：7b 結束時的程式（a69eff0，`OP_VERSION = 3`）會把版本 2、3 的 `remember` 照套、把這些欄位當沒看見，等於靜默丟掉等級與作品範圍。所以：
+   - `registry.mjs` 加 `V4_FIELDS`（`remember`：`canon`、`work`、`workGen`、`sourceRef`）與 `V4_WHEN`（`supersede`：新事實帶這幾個欄位；`correct`：一律）；`opVersion` 取各條件的最大值。
+   - `OP_VERSION` 升為 4。舊程式（a69eff0、8065cb8）遇到版本 4 的操作或不認得的 `correct` 一律停下（`old-core` 實測），對照組：同一筆寫成版本 3 時 a69eff0 會照套並丟掉 `canon`。
+   - 小說空間的 `remember` 一律帶 `canon`（缺省 `'proposed'`），所以一律寫版本 4；`supersede` 在小說空間也一律帶新事實的 `canon`（缺省 `'proposed'`，設計 5.5：小說空間的新事實預設 `proposed`）與 `work`（缺省沿用舊事實的作品），一律寫版本 4。社交空間的 `remember`、`supersede` 維持原本的版本，給 `canon`、`work`、`sourceRef` 丟錯。
+2. **資料表**。`facts` 加 `canon`、`work`、`corrected_by`、`source_ref_json`（`sourceRef` 原樣存 JSON；Task 9 加驗證與 `doc_state`，不再加這一欄）。`REPLAY_REV` 升為 13。
+3. **`work` 是引用**（指向作品單位），跟其他引用一樣帶建立身分 `workGen`，套用層用 `REF_KINDS.unit.check` 核對（對不上、被擱置：`fact_ref_held`）；指到的單位不是作品、或不存在：丟錯。`remember`、`supersede` 的新事實、`correct`（`data.work` 與 `fact.work`）共用 `factV2Check` 的這段。
+4. **`correct` 操作**：`data = { oldFactId, oldFactGen, fact?, work?, workGen?, reason, canon? }`，版本 4。
+   - 舊事實用 `refFact` 核對身分（沒帶、對不上、被擱置、`status = held`：`fact_ref_held`）。
+   - 新事實沒給 `validFrom` 時沿用舊事實的 `valid_from`（套用層讀已核對身分的舊事實那一列；時間點核對用它現在的節點，等於不另外比對擺放）；`work` 依序取 `fact.work`、`data.work`、舊事實的 `work`（下文只寫沿用舊事實，但續作的更正要讓新事實屬於續作，否則查原作會同時看到新舊兩種說法）；`canon` 缺省在小說空間是 `'proposed'`。`route` 一律丟錯（第 2 步才開放）。新事實不能帶 `supersedes`。
+   - **Store 另加**：舊事實已經結束（`valid_to` 非空，被取代或失效）而新事實沒給 `validTo` 時，Store 把舊事實的 `valid_to` 寫成新事實的 `validTo`（帶節點）。不然更正一條已被取代的事實，新事實會跟取代它的那條同時成立。套用層不推這個值（寫在操作裡、看得到）。
+   - 套用順序：格式丟錯 → 不認得的引用種類（`fact_kind_unknown`）→ 引用核對（舊事實、作品、新事實的主客體與時間）→ `fact_clash` → 其他擱置 → 建立新事實 → 同一事實、同一個 `work` 值已有生效的更正：新事實與事件 `held`，擱置成 **`double_correct`**（`against` 是先到的更正事件）→ 空間是 `story` 而這次的等級低於舊事實目前的等級：新事實與事件 `held`，擱置成 `canon_downgrade`（`against` 是舊事實 id）→ 否則事件 `active`，`work` 為空時 `facts.corrected_by = 事件 id`。被擱置在建立新事實之前的，不寫事實也不寫事件。
+   - 下文寫「同一 work 已有生效更正擱置成 `double_supersede`」，改成新種類 `double_correct`：`double_supersede` 的決議處理只認取代事件（`activeSupersedes`、`supersedeBlocker`），混進更正事件會讓那段的每一條重查都要分辨種類；分開登記比較不會漏。
+   - `HELD_TARGET.correct = ['fact', fact.factId]`；`TIME_REF_OPS` 加 `correct`；`relatedFacts` 認得 `correct`（舊事實、新事實的客體、新事實）；`unknownRefKind` 也看 `correct.fact`。
+5. **決議**（登記進 Task 7 的決議限制表、`tests/core/resolution-limits.test.mjs` 釘住）：
+   - `canon_downgrade`：`take_second` 在 SAVEPOINT 裡整筆重查：舊事實還生效、同一個 `work` 值沒有別的生效更正、新事實還在；通過才把事件與新事實改 `active`、`work` 為空時填 `corrected_by`。不過就維持待決並更新 `detail`。`keep_both` 不適用（維持待決）。
+   - `double_correct`：`take_second` 先查先到更正的新事實有沒有被引用（`factDependents`，不排除這筆自己的事件），有就維持待決並把依賴寫回相關事實；沒有才撤下先到者（事件 `ignored`、它的新事實 `held`、`held_by` 填這筆衝突），再整筆重查：舊事實還生效、等級不低於舊事實（低就維持待決，說明要先保留先到者再另寫一筆更正）；通過才啟用後到者並把 `corrected_by` 換成它。`keep_both` 不適用（同一範圍兩種更正沒有先後可言）。
+   - `keep_first` 照舊是永久決議。
+6. **查詢**：`recall`、`getEntity`、`search`、`timeline`、`neighbors`、`getUnit` 加 `work`；給了就要是這個空間的作品單位，否則丟錯。共用的濾網（`visibleFacts`、`search` 的事實分支、`renderObject`、`cleanFact`、`getUnit`、`Store.remember` 的 `sameKindActive`）加「作品範圍外不回傳」與「已被更正不回傳」。客體是被更正的事實時照下文標 `needs_review`；客體在作品範圍外，跟看不到一樣整條不呈現。待審閱的標記與 `affected` 都只追三層客體鏈。
+   - `affectedFacts(space, { work, audiences })`：**`audiences` 必填**（新的列表入口預設拒絕），只回看得到的事實 id。
+   - `Store.correct` 多一個 `audience`（這次根據的資訊範圍，預設 `'public'`）：比照 `supersede` 做 `checkWidth`；回傳的 `affected` 只列 `public` 與這個 `audience` 看得到的事實，另回 `hiddenAffected`（看不到的數量）。等級較低時錯誤物件的 `existing` 在舊事實看得到時是那一列，看不到時只有 `{ id }`。
+7. **主線快取檢查**：`cacheProblems` 加兩條：`corrected_by` 等於那條事實唯一一筆 `work` 為空、生效的更正事件的 id（沒有就是空）；同一條事實、同一個 `work` 值最多一筆生效的更正。
+8. **負控制**（`negctl8.py`，沿用 7b 的清單，目標被改到的在 `MOVED8` 明列）：拿掉 `V4_FIELDS`、`V4_WHEN`；`canon: decided` 不丟錯；`double_correct`、`canon_downgrade` 不擱置；決議不查依賴、不重查；`corrected_by` 不寫；查詢不濾更正、不濾作品範圍；`needs_review` 不標；`affectedFacts` 不要求 `audiences`；`HELD_TARGET.correct`；`cacheProblems` 的兩條新檢查。
+
 **Files:**
 - Create: `core/canon.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`HANDLERS`）、`core/events.mjs`、`core/store.mjs`、`core/query.mjs`（所有查詢加 `work` 參數與更正濾網）、`core/mcp.mjs`
