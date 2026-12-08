@@ -124,6 +124,11 @@ const CASES = [];
   // 擋住它的是失效：維持待決
   const iv = mkOp('invalidate', { factId: 'g0', at: 't1' }, 15, { dev: 'B' });
   CASES.push(['double_supersede（擋住的是失效）', [...baseOps(), g0, iv, sa], sa.id, 'pending']);
+  // 第二輪 I4：版本 2 remember 的 supersedes 被另一筆取代擋住：改採後到者照套
+  const rm = (factId, at, k, dev) => mkOp('remember', { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public',
+    validFrom: at, validFromGen: seedNode(Number(at.slice(1))), supersedes: ['g0'], supersedesGen: [g0.id] }, k, { dev, v: 2 });
+  CASES.push(['double_supersede（remember 版本 2）', [...baseOps(), g0, rm('ra', 't2', 20, 'A'), rm('rb', 't4', 21, 'B')], 'op-B-0021', 'applied',
+    (db) => assert.deepEqual([fact(db, 'ra').status, fact(db, 'rb').status, fact(db, 'g0').superseded_by], ['held', 'active', 'rb'])]);
 }
 
 test('只有 double_supersede 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {

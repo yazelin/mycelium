@@ -285,6 +285,9 @@ const newStats = () => ({ episodes: 0, episodeApplied: 0, episodeHeld: 0, invali
 
 function stepCheck({ ops, seen, invalid }) {
   const db = openDb(':memory:');
+  // 7b 第二輪 I4：被擱置成 double_supersede 的 remember 會留下 status = held 的事實列（資料不丟、查詢看不到）。
+  // 這個模型把 held 的列當成沒寫出（跟查詢同一套規則）；held 的列有沒有對應的衝突，由 events.property.test.mjs 檢查。
+  db.exec("CREATE TEMP VIEW live_facts AS SELECT * FROM facts WHERE status = 'active'");
   const stats = newStats();
   const byId = new Map(ops.map((o) => [o.id, o]));
   const one = (sql, ...p) => db.prepare(sql).get(...p);
@@ -301,7 +304,7 @@ function stepCheck({ ops, seen, invalid }) {
   const legacyInverted = new Set();
   const invertedS1 = () => {
     const list = listOf('s1');
-    return new Set(db.prepare("SELECT id, valid_from AS a, valid_to AS b FROM facts WHERE space = 's1' AND valid_from IS NOT NULL AND valid_to IS NOT NULL").all()
+    return new Set(db.prepare("SELECT id, valid_from AS a, valid_to AS b FROM live_facts WHERE space = 's1' AND valid_from IS NOT NULL AND valid_to IS NOT NULL").all()
       .filter((f) => list.indexOf(f.a) > list.indexOf(f.b)).map((f) => f.id));
   };
   let usedIncremental = false; // s1 有沒有生效過時間點的增量操作（之後的整份清單不再重建節點）
@@ -344,7 +347,7 @@ function stepCheck({ ops, seen, invalid }) {
   // 這筆 remember 寫出了事實：內容與每個引用的身分。saw 為 null 表示是作者選了改採後到者才生效的。
   const checkApplied = (op, saw, before, olds) => {
     const d = op.data;
-    const row = one('SELECT * FROM facts WHERE id = ?', d.factId);
+    const row = one('SELECT * FROM live_facts WHERE id = ?', d.factId);
     assert.deepEqual([row.predicate, row.audience, row.author, row.confidence, row.source_episode, row.superseded_by],
       [d.predicate, d.audience, d.author ?? null, d.confidence ?? 1, d.sourceEpisode ?? null, null], `${op.id} 生效了，謂語、可見範圍、作者、信心或來源紀錄卻不是它寫的`);
     // 取代：被取代的那條要是寫的人看過的那一條（建立身分對得上），效果照舊語意（還沒失效的才改）
@@ -355,7 +358,7 @@ function stepCheck({ ops, seen, invalid }) {
       assert.equal(d.supersedesGen?.[i], eff.id, `${op.id} 生效了，但它要取代的 ${oldId} 帶的身分不是寫出那條事實的操作（${eff.id}）：取代到別人的事實上`);
       if (saw) assert.ok(saw.has(eff.id) || !seen.has(eff.id), `${op.id} 生效了，但寫它的裝置沒看過寫出事實 ${oldId} 的那筆操作`);
       const was = olds.get(oldId);
-      const now = one('SELECT valid_to, superseded_by FROM facts WHERE id = ?', oldId);
+      const now = one('SELECT valid_to, superseded_by FROM live_facts WHERE id = ?', oldId);
       if (was.valid_to == null || was.valid_to === '') {
         stats.supersedeEffects++;
         assert.deepEqual([now.valid_to, now.superseded_by], [d.validFrom ?? null, d.factId], `${op.id} 生效了，被取代的 ${oldId} 卻沒有照它寫的結束`);
@@ -402,7 +405,7 @@ function stepCheck({ ops, seen, invalid }) {
     assertFtsConsistent(db, `${where}：`);
     // 豁免的事實恢復成不倒置就解除（第四輪 Minor）：之後再倒置是新的倒置，照樣要紅
     if (legacyInverted.size) { const now = invertedS1(); for (const id of [...legacyInverted]) if (!now.has(id)) legacyInverted.delete(id); }
-    for (const f of db.prepare('SELECT * FROM facts').all()) {
+    for (const f of db.prepare('SELECT * FROM live_facts').all()) {
       const list = listOf(f.space);
       const chapter = axisOf(f.space) === 'chapter';
       if (f.source_episode != null) assert.ok(inSpaceOf(f.space, 'episodes', f.source_episode), `${where}：事實 ${f.id} 的 source_episode ${f.source_episode} 不存在或不在同一個空間（懸空）`);
@@ -440,18 +443,18 @@ function stepCheck({ ops, seen, invalid }) {
       const d = op.data;
       const before = listOf('s1');
       const isRem = op.type === 'remember';
-      const existed = isRem ? !!one('SELECT 1 AS x FROM facts WHERE id = ?', d.factId) : false;
+      const existed = isRem ? !!one('SELECT 1 AS x FROM live_facts WHERE id = ?', d.factId) : false;
       const unitExisted = op.type === 'create_unit' ? !!one('SELECT 1 AS x FROM units WHERE id = ?', d.unitId) : false;
       const pendingBefore = op.type === 'resolve_conflict' ? one("SELECT held_json FROM conflicts WHERE id = ? AND status = 'pending'", d.conflictId) : undefined;
       const held = pendingBefore ? JSON.parse(pendingBefore.held_json) : null;
-      const heldFactExisted = held?.type === 'remember' ? !!one('SELECT 1 AS x FROM facts WHERE id = ?', held.data.factId) : false;
+      const heldFactExisted = held?.type === 'remember' ? !!one('SELECT 1 AS x FROM live_facts WHERE id = ?', held.data.factId) : false;
       // 套用前的事實（被取代的那幾條改之前的樣子；被擱置或被拒絕的操作不得改到任何事實）
-      const factsBefore = new Map(db.prepare('SELECT id, valid_to, superseded_by FROM facts').all().map((f) => [f.id, f]));
-      const factsDump = isRem ? J(db.prepare('SELECT * FROM facts ORDER BY id').all()) : null;
+      const factsBefore = new Map(db.prepare('SELECT id, valid_to, superseded_by FROM live_facts').all().map((f) => [f.id, f]));
+      const factsDump = isRem ? J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()) : null;
       const heldUnitExisted = held?.type === 'create_unit' ? !!one('SELECT 1 AS x FROM units WHERE id = ?', held.data.unitId) : false;
       const epExisted = op.type === 'log_episode' ? !!one('SELECT 1 AS x FROM episodes WHERE id = ?', d.episodeId) : false;
       const heldEpExisted = held?.type === 'log_episode' ? !!one('SELECT 1 AS x FROM episodes WHERE id = ?', held.data.episodeId) : false;
-      const allFactsBefore = ['invalidate', 'set_chapters', 'log_episode'].includes(op.type) ? J(db.prepare('SELECT * FROM facts ORDER BY id').all()) : null;
+      const allFactsBefore = ['invalidate', 'set_chapters', 'log_episode'].includes(op.type) ? J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()) : null;
       const invBefore = op.type === 'set_chapters' && op.space === 's1' && op.v !== 2 ? invertedS1() : null;
       const epsBefore = op.type === 'log_episode' ? J(db.prepare('SELECT * FROM episodes ORDER BY id').all()) : null;
       // 版本 1 的引用只憑 id：到這筆為止，它引用的每個 id 被寫過幾種內容（版本 2 的寫入一律算各自一種）
@@ -476,7 +479,7 @@ function stepCheck({ ops, seen, invalid }) {
         // 不必看過解決操作（跟時間點性質測試的規格一致；實作比的是節點，被擱置那筆重試生效時節點就是它自己的）
         event(held.data.id, { needs: [held.id] });
       }
-      if (isRem && op.v !== 2 && !existed && one('SELECT 1 AS x FROM facts WHERE id = ?', d.factId)) factMaker.set(d.factId, op);
+      if (isRem && op.v !== 2 && !existed && one('SELECT 1 AS x FROM live_facts WHERE id = ?', d.factId)) factMaker.set(d.factId, op);
       if (isRem && !rejected) {
         if (!writes.has(d.factId)) writes.set(d.factId, new Set());
         writes.get(d.factId).add(op.v === 2 ? op.id : contentOf(op));
@@ -502,11 +505,11 @@ function stepCheck({ ops, seen, invalid }) {
           assert.equal(J(db.prepare('SELECT * FROM episodes ORDER BY id').all()), epsBefore, `${op.id} 沒生效卻改了紀錄`);
         }
         if (epExisted) assert.ok(conflict, `${op.id}：紀錄 ${d.episodeId} 已經存在，這筆卻沒有留下衝突紀錄`);
-        assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), allFactsBefore, `${op.id}：寫紀錄改到了事實`);
+        assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), allFactsBefore, `${op.id}：寫紀錄改到了事實`);
       }
       // 失效
       if (op.type === 'invalidate' && seen.has(op.id)) {
-        const nowF = J(db.prepare('SELECT * FROM facts ORDER BY id').all());
+        const nowF = J(db.prepare('SELECT * FROM live_facts ORDER BY id').all());
         if (op.v === 2) {
           stats.invalidates++;
           assert.ok(!(conflict && rejected), `${op.id} 同時被擱置又被拒絕`);
@@ -526,7 +529,7 @@ function stepCheck({ ops, seen, invalid }) {
             checkPoint(op, d.at, saw, before);
             if (nowF !== allFactsBefore) {
               stats.invalidateEffects++;
-              const row = one('SELECT valid_to, superseded_by FROM facts WHERE id = ?', d.factId);
+              const row = one('SELECT valid_to, superseded_by FROM live_facts WHERE id = ?', d.factId);
               assert.deepEqual([row.valid_to, row.superseded_by], [d.at, d.by ?? JSON.parse(allFactsBefore).find((x) => x.id === d.factId).superseded_by],
                 `${op.id} 生效了，目標的結束或取代者卻不是它寫的`);
             }
@@ -543,7 +546,7 @@ function stepCheck({ ops, seen, invalid }) {
         if (invBefore && !conflict && !rejected) for (const id of invertedS1()) if (!invBefore.has(id)) legacyInverted.add(id);
         stats.lists++;
         if (!conflict && !rejected) stats.listApplied++;
-        assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), allFactsBefore, `${op.id}：整份清單覆寫改到了事實`);
+        assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), allFactsBefore, `${op.id}：整份清單覆寫改到了事實`);
       }
       // 社交空間：同 id 的版本 1 寫入
       if (isRem && op.space === 'c') {
@@ -553,12 +556,12 @@ function stepCheck({ ops, seen, invalid }) {
           const same = first && contentOf(first) === contentOf(op) && (first.v ?? 1) === (op.v ?? 1);
           if (same) { stats.socialSame++; assert.ok(!conflict, `${op.id}：跟先到者內容相同，卻被擱置`); }
           else { stats.socialClash++; assert.ok(conflict, `${op.id}：同 id ${d.factId} 已經有內容不同的一條，這筆卻沒有衝突紀錄`); }
-          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id}：同 id 的後到者改了事實`);
+          assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), factsDump, `${op.id}：同 id 的後到者改了事實`);
         }
         if (d.objectFact || d.supersedes) { stats.socialRefs++; if (conflict) stats.socialRefHeld++; }
       }
       // 作者選了改採後到者，被擱置的 remember 生效
-      if (held?.type === 'remember' && !heldFactExisted && one('SELECT 1 AS x FROM facts WHERE id = ?', held.data.factId)) {
+      if (held?.type === 'remember' && !heldFactExisted && one('SELECT 1 AS x FROM live_facts WHERE id = ?', held.data.factId)) {
         assert.ok(!declined.has(held.id), `${held.id} 被決定不採用，卻因為較早的改採後到者而生效`);
         if (held.v === 2) { stats.viaResolve++; checkApplied(byId.get(held.id), null, before, factsBefore); }
         else factMaker.set(held.data.factId, byId.get(held.id));
@@ -568,20 +571,20 @@ function stepCheck({ ops, seen, invalid }) {
         stats.declinedOps++;
         assert.ok(conflict, `${op.id} 被決定不採用，卻沒有衝突紀錄`);
         if (conflict.kind === 'declined') stats.declinedWouldApply++;
-        if (isRem) assert.equal(one('SELECT 1 AS x FROM facts WHERE created_op = ?', op.id), undefined, `${op.id} 被決定不採用，卻寫出了事實`);
-        if (isRem) assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被決定不採用，卻改了事實`);
+        if (isRem) assert.equal(one('SELECT 1 AS x FROM live_facts WHERE created_op = ?', op.id), undefined, `${op.id} 被決定不採用，卻寫出了事實`);
+        if (isRem) assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), factsDump, `${op.id} 被決定不採用，卻改了事實`);
       }
       // 版本 1 的引用（不帶身分）：結局只能是生效或擱置；生效的話它指的事實要在（下面 invariants 逐列查，不得懸空）
       if (isRem && op.v !== 2 && seen.has(op.id) && (d.objectFact || d.supersedes)) {
         stats.v1Refs++;
         if (conflict) {
           stats.v1Held++;
-          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id}（版本 1）被擱置卻改了事實`);
-        } else assert.ok(!existed && one('SELECT 1 AS x FROM facts WHERE created_op = ?', op.id), `${op.id}（版本 1 的引用）沒生效也沒擱置`);
+          assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), factsDump, `${op.id}（版本 1）被擱置卻改了事實`);
+        } else assert.ok(!existed && one('SELECT 1 AS x FROM live_facts WHERE created_op = ?', op.id), `${op.id}（版本 1 的引用）沒生效也沒擱置`);
       }
       if (isRem && op.v === 2 && seen.has(op.id)) {
         stats.remembers++;
-        const mine = !existed && !!one('SELECT 1 AS x FROM facts WHERE id = ?', d.factId);
+        const mine = !existed && !!one('SELECT 1 AS x FROM live_facts WHERE id = ?', d.factId);
         assert.equal((mine ? 1 : 0) + (conflict ? 1 : 0) + (rejected ? 1 : 0), 1,
           `${op.id}（${J(d)}）的結局要恰好是生效、擱置、明確拒絕其中一種：生效 ${mine}、擱置 ${J(conflict ?? null)}、拒絕 ${rejected}`);
         assert.equal(rejected, invalid.has(op.id), `${op.id}（${J(d)}）${rejected ? '被當成無效輸入略過，但它不是產生器故意產的無效輸入' : '是故意的無效輸入，卻沒有被拒絕'}`);
@@ -599,10 +602,10 @@ function stepCheck({ ops, seen, invalid }) {
           if (conflict.kind === 'fact_time_missing' || conflict.kind === 'fact_time_inverted') stats.timeHeld++;
           if ((d.subjectKind === 'unit' && d.subjectGen === undefined) || (['unit', 'fact', 'time_point'].includes(o.kind) && d.objectGen === undefined)) stats.noGenHeld++;
           if (d.supersedes) stats.supersedeHeld++;
-          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被擱置卻改了事實（寫出新的，或取代了舊的）`);
+          assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), factsDump, `${op.id} 被擱置卻改了事實（寫出新的，或取代了舊的）`);
         } else {
           stats.rejected++;
-          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被拒絕卻改了事實`);
+          assert.equal(J(db.prepare('SELECT * FROM live_facts ORDER BY id').all()), factsDump, `${op.id} 被拒絕卻改了事實`);
         }
       }
       invariants(op.id);

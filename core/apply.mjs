@@ -31,7 +31,7 @@ import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './regis
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
-import { addEvent, refreshCache, supersedeBlocker, rankFor, cmpAt as cmpAtRank } from './events.mjs';
+import { addEvent, refreshCache, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -329,8 +329,20 @@ function rememberV2(db, op, opts = {}) {
   if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
   if (chk.why) return hold(db, op, ...chk.why);
 
+  // 第二輪 I4：要取代的事實已經有生效的取代（不論有沒有時間）：跟 supersede 一樣整筆擱置成 double_supersede，
+  // 新事實與每一條取代事件都留成 held（against 是第一筆擋住它的取代事件）。其餘照 7a 的 UPDATE（已結束的記 ignored）。
+  const olds = d.supersedes ?? [];
+  const blockers = olds.map((oldId) => activeSupersedes(db, oldId)[0] ?? null);
+  const bi = blockers.findIndex((b) => b !== null);
+  if (bi >= 0) {
+    insertFactV2(db, sp, d, op, chk, { status: 'held', heldBy: op.id });
+    olds.forEach((oldId, i) => addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
+      status: 'held', op }));
+    return hold(db, op, 'double_supersede', blockers[bi].id,
+      `事實 ${olds[bi]} 已經被 ${blockers[bi].by_fact} 取代（事件 ${blockers[bi].id}）；這筆 remember 擱置，新事實 ${d.factId} 不生效`);
+  }
   insertFactV2(db, sp, d, op, chk);
-  (d.supersedes ?? []).forEach((oldId, i) => {
+  olds.forEach((oldId, i) => {
     const r = db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
       .run(nul(d.validFrom), d.factId, oldId, sp.id);
     addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,

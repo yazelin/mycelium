@@ -62,6 +62,15 @@ function gen(r) {
         : mkOp('invalidate', { factId: target, factGen: made.get(target), at, atGen: seedNode(at) }, k, { dev, v: 2 });
     } else if (roll < 60) {
       const id = `v${i}`;
+      if (r.int(2)) {
+        // 第二輪 I4：版本 2 的 remember 取代（已有生效的取代就擱置成 double_supersede）
+        op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `新處${i}` }, validFrom: at, validFromGen: seedNode(at),
+          audience: 'public', supersedes: [target], supersedesGen: [made.get(target)] }, k, { dev, v: 2 });
+        made.set(id, op.id);
+        sups.push(op.id);
+        ops.push(op);
+        continue;
+      }
       // 第二輪 I1：有時不給 validFrom（舊格式允許），取代事件沒有時間
       op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', objectText: `舊處${i}`, ...(r.int(3) ? { validFrom: at } : {}), audience: 'public',
         supersedes: [r.pick(['f0', ...[...made.keys()].filter((x) => x !== 'g0')])] }, k, { dev });

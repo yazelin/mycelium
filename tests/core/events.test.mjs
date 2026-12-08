@@ -664,3 +664,49 @@ test('第二輪 I3：listEvents 要帶 audiences；事件指向看不到的事�
   assert.deepEqual(s.listEvents('s1', 'fb', { audiences: ['public'] }), []);
   s.close();
 });
+
+// ---- 第二輪 I4：版本 2 remember 的 supersedes 遇到已有生效的取代，擱置成 double_supersede ----
+const rv2 = (factId, at, k, dev = 'A', olds = ['f0'], gens = ['op-A-0010']) => mkOp('remember', { factId, subjectId: 'e1', predicate: '住在',
+  object: { kind: 'text', text: factId }, audience: 'public', validFrom: at, validFromGen: seedNode(at), supersedes: olds, supersedesGen: gens }, k, { dev, v: 2 });
+
+test('第二輪 I4：兩筆版本 2 remember 各自取代同一條事實，後到者擱置成 double_supersede、新事實 held；每種到達順序相同', () => {
+  const { d } = assertEveryArrival([...baseOps(), f0], [rv2('fa', 't2', 20), rv2('fb', 't3', 21, 'B')]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']]);
+  assert.equal(d.conflicts[0].against, 'op-A-0020:s0');
+  assert.deepEqual(ev(d), [['op-A-0020:s0', 'f0', 'supersede', 't2', 'fa', 'active'], ['op-B-0021:s0', 'f0', 'supersede', 't3', 'fb', 'held']]);
+  assert.deepEqual([row(d, 'fb').status, row(d, 'fb').held_by, row(d, 'f0').valid_to, row(d, 'f0').superseded_by], ['held', 'op-B-0021', 't2', 'fa']);
+  assert.deepEqual(cacheProblems(d), []);
+  // 版本 1 照 7a：後到者的事件 ignored、沒有衝突、新事實照常生效
+  const d1 = assertThreeWay([...baseOps(), f0, v1sup('fa', '山上', 't2', 20), v1sup('fb', '船上', 't3', 21, 'B')]);
+  assert.equal(d1.conflicts.length, 0);
+  assert.deepEqual([ev(d1)[1][5], row(d1, 'fb').status], ['ignored', 'active']);
+});
+
+test('第二輪 I4：remember 的 double_supersede 決議：take_second、keep_both；supersedes 有好幾條時整筆一起生效', () => {
+  let { d } = assertEveryArrival([...baseOps(), f0], [rv2('fa', 't2', 20), rv2('fb', 't3', 21, 'B'), pick('op-B-0021', 'take_second', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved']]);
+  assert.deepEqual([row(d, 'fa').status, row(d, 'fb').status, row(d, 'f0').valid_to, row(d, 'f0').superseded_by], ['held', 'active', 't3', 'fb']);
+  assert.deepEqual(cacheProblems(d), []);
+  ({ d } = assertEveryArrival([...baseOps(), f0], [rv2('fa', 't2', 20), rv2('fb', 't3', 21, 'B'), pick('op-B-0021', 'keep_both', 30)]));
+  assert.deepEqual([row(d, 'fa').valid_to, row(d, 'fa').superseded_by, row(d, 'fb').status, row(d, 'f0').superseded_by], ['t3', 'fb', 'active', 'fa']);
+  assert.deepEqual(cacheProblems(d), []);
+  // supersedes 兩條，只有 f0 被擋：整筆擱置，兩條事件都 held；take_second 之後兩條都生效
+  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', objectText: '鑰匙', validFrom: 't0', audience: 'public' }, 11);
+  const both = rv2('fb', 't3', 21, 'B', ['f0', 'g0'], ['op-A-0010', 'op-A-0011']);
+  d = assertThreeWay([...baseOps(), f0, g0, rv2('fa', 't2', 20), both]);
+  assert.deepEqual(ev(d).filter((e) => e[0].startsWith('op-B')).map((e) => e[5]), ['held', 'held']);
+  assert.equal(row(d, 'g0').valid_to, null);
+  d = assertThreeWay([...baseOps(), f0, g0, rv2('fa', 't2', 20), both, pick('op-B-0021', 'take_second', 30)]);
+  assert.deepEqual([row(d, 'f0').superseded_by, row(d, 'g0').superseded_by, row(d, 'g0').valid_to], ['fb', 'fb', 't3']);
+  assert.deepEqual(cacheProblems(d), []);
+});
+
+test('第二輪 I4：Store.remember（小說空間寫版本 2）取代已被取代的事實：拒絕，沒有寫入', () => {
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't1' }).factId;
+  s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't3', supersedes: [f] });
+  const n = s.oplog.readAll().length;
+  assert.throws(() => s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '船上', validFrom: 't5', supersedes: [f] }), /double_supersede/);
+  assert.equal(s.oplog.readAll().length, n);
+  s.close();
+});

@@ -522,7 +522,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
      - 重跑時照查上游，所以上游還在待決時 `take_second` 不套用。上游先改採後到者之後，這筆的 `take_second` 才會生效。
      - 上游被選了保留先到者是永久的，這筆就永遠無法採用。Store 入口遇到這種情況會給改用別的對象或新 id 的做法。
    - **其他種類**：重跑時條件照查，條件已經消失才會套用，否則維持待決。包括 `time_list_overwrite`；`unit_time_inverted`、`fact_time_inverted`；`fact_time_missing`、`episode_time_missing`、`update_unit` 造成的 `unit_time_missing`；時間點或錨點不存在、或已被引用不能移除的 `time_point_violation`。
-   - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。
+   - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。第二輪 I4 起，版本 2 `remember` 的 `supersedes` 遇到已有生效的取代也擱置成 `double_supersede`（`supersedes` 每一條一筆 held 事件，決議時整筆一起：被另一筆取代擋住的照上面處理，沒被擋住的照 `remember` 的 UPDATE 規則）；版本 1 維持 7a 的 `ignored`。
    - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
 3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
    - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。
@@ -564,6 +564,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    - 時間點移動（`ORDER_CHECKS`）與版本 2 的整份清單（`newlyInverted` 另加的事件檢查）：會讓 `active` 的事件早於事實的 `valid_from`，或讓某條事實「最早的終止」換成另一筆，一律擱置或拒絕（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）。版本 1 的清單照舊。
    - `REF_COUNTERS` 加 `fact_events.at`，只算版本 2 的 `active`、`held` 事件：版本 1 的事件（含 `ignored`）不算，版本 1 的整份清單拿掉點的結果才跟以前一樣；版本 1 生效中的終止已經在 `facts.valid_to` 裡被算到。另外，涉及版本 2 事件的事實（有任何版本 2 事件以它為對象），`own_valid_to` 也算引用（第二輪 I2：快取被取代蓋過之後原本的結束點不在 `valid_to` 裡，不算就能被移除）；移除時間點與整份清單都經過這個計數。只有版本 1 事件的事實不算。`cacheProblems` 也檢查這種事實的 `own_valid_to` 在清單裡。
    - 三向一致的驗收：`assertThreeWay` 的傾印含 `fact_events` 與 `facts` 的新欄位；每次套用後 `cacheProblems` 為空；各到達順序（`assertEveryArrival`）結果相同；決議後整份重播結果相同。
+7a. **第二輪 I4（主控裁定）**：版本 2（及之後）`remember` 的 `supersedes`，要取代的事實已有生效的取代（不論有沒有時間）時，比照 `supersede` 整筆擱置成 `double_supersede`：新事實 `held`（`held_by` 是這筆），每一條取代都寫一筆 `held` 事件，`against` 是第一筆擋住它的取代事件；作者在待決清單決議（第 6 點，`take_second` 照樣先查依賴、撤下後重查；`remember` 的 `at` 可以跟舊事實的開始相同）。已經被失效結束、沒有取代的舊事實照 7a 記 `ignored`。版本 1 不變。
 8. **版本**：`supersede` 是新操作類型，寫 `v: 2`；舊程式（7a 的 `OP_VERSION = 3`、更早的 2）遇到不認得的類型會丟 `UnsupportedOpError` 停下（用 `old-core` 取 8065cb8 實測）。現有操作類型不加新欄位，所以不升 `OP_VERSION`。重播語意改了（事件、`refFact` 擋 `held`、先後檢查與引用計數多了事件），`REPLAY_REV` 改成 8。
 9. **測試與負控制**：
    - 定向：下文 Step 1 的八個測試；每種身分欄位沒帶、對不上、被擱置；`refFact` 擋 `held`；連鎖擱置（版本 1 只憑 id、版本 2 帶身分）；`take_second` 的依賴檢查與重查；`keep_both`；Store 的五種拒絕；MCP 的 `supersede`、`list_events`。
