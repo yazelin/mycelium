@@ -4,6 +4,7 @@
 //   2. 主線快取跟事件表一致（cacheProblems：含 corrected_by 與「同範圍最多一筆生效的更正」）。
 //   3. 生效的事實、事件不指向 held 的事實；held 的事實、事件都有對應的衝突紀錄（不靜默丟資料）。
 //   4. 小說空間裡生效的更正，等級不低於舊事實（作者用 canon_downgrade 的改採後到者明示接受的除外）。
+//   第二輪起另外統計 corrected_target（含改採後到者）與更正的新事實沿用終止的涵蓋量（快取一致由 cacheProblems 檢查）。
 //   2、3、4 在前 FULL 組的每一筆補套之後都檢查。
 // 種子：環境變數 PROP_SEED（整數），預設 20261208。內容全是虛構的甲乙丙丁。
 import { test } from 'node:test';
@@ -78,6 +79,7 @@ function gen(r) {
     } else if (roll < 63) {
       const at = T[2 + r.int(8)];
       op = mkOp('invalidate', { factId: target, factGen: made.get(target), at, atGen: seedNode(at) }, k, { dev, v: 2 });
+      held.push(op.id); // 第二輪：對已被更正的事實的失效會擱置成 corrected_target
     } else if (roll < 75) {
       const id = `r${i}`;
       op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '聽說', object: { kind: 'fact', id: target }, objectGen: made.get(target), audience: 'public',
@@ -88,9 +90,9 @@ function gen(r) {
     } else continue;
     ops.push(op);
   }
-  // 收尾：每筆更正有一半機會再收到一個決議（多半是改採後到者），排在所有操作之後；到達順序照樣打亂
+  // 收尾：每筆更正、取代、失效有一半機會再收到一個決議（多半是改採後到者），排在所有操作之後；到達順序照樣打亂
   let k = 20 + n;
-  for (const id of [...new Set(held)].filter((x) => ops.find((o) => o.id === x)?.type === 'correct')) {
+  for (const id of [...new Set(held)].filter((x) => ['correct', 'supersede', 'invalidate'].includes(ops.find((o) => o.id === x)?.type))) {
     if (r.int(2)) continue;
     ops.push(mkOp('resolve_conflict', { conflictId: id, choice: r.pick(['take_second', 'take_second', 'take_second', 'keep_both', 'keep_first']) }, k++, { dev: r.pick(['A', 'B', 'C']), v: 2 }));
   }
@@ -130,7 +132,7 @@ function invariants(d, where) {
 
 test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏、等級不降`, () => {
   const r = rng(SEED);
-  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0 };
+  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0 };
   const quiet = console.warn;
   console.warn = () => {};
   try {
@@ -167,11 +169,16 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
       seen.scoped += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active' && e.work != null).length;
       seen.held += want.facts.filter((f) => f.status === 'held').length;
       seen.ignored += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'ignored').length;
+      // 第二輪：corrected_target、更正的新事實沿用舊事實的終止
+      seen.ct += want.conflicts.filter((x) => x.kind === 'corrected_target').length;
+      seen.ctResolved += want.conflicts.filter((x) => x.kind === 'corrected_target' && x.status === 'resolved' && x.resolution === 'take_second').length;
+      const heirs = new Set(want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active' && e.by_fact != null).map((e) => e.by_fact));
+      seen.inherited += want.facts.filter((f) => heirs.has(f.id) && f.valid_to != null && f.own_valid_to == null).length;
     }
   } finally { console.warn = quiet; }
   if (process.env.PROP_SHOW) console.error(J(seen));
   enough(seen.dc >= 20 && seen.cd >= 20 && seen.dcResolved >= 3 && seen.cdResolved >= 3 && seen.corrected >= 50 && seen.scoped >= 20
-    && seen.held >= 30 && seen.ignored >= 3, `涵蓋量不足：${J(seen)}`);
+    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10, `涵蓋量不足：${J(seen)}`);
 });
 
 // 拿來竄改的更正：生效、有新事實、不分作品、不是作者明示接受的較低等級
