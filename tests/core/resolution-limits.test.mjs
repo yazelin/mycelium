@@ -34,6 +34,8 @@ function decide(ops, heldId, choice = 'take_second', space = 's1') {
 }
 const unit = (db, id) => db.prepare('SELECT * FROM units WHERE id = ?').get(id);
 const fact = (db, id) => db.prepare('SELECT * FROM facts WHERE id = ?').get(id);
+const chapters = (db) => JSON.parse(db.prepare("SELECT chapters_json AS c FROM spaces WHERE id = 's1'").get().c);
+const episode = (db, id) => db.prepare('SELECT * FROM episodes WHERE id = ?').get(id);
 
 // 每一列：[種類, 做出擱置的操作, 被擱置的那筆, 改採後到者的預期（'applied' 或 'pending'）, 套用後的效果檢查]
 const CASES = [];
@@ -61,21 +63,24 @@ const CASES = [];
 {
   const a = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
   const b = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't5' }, 11, { dev: 'B', v: 2 });
-  CASES.push(['time_point_clash', [...baseOps(), a, b], b.id, 'applied']);
+  // 改採後到者：x 移到 B 寫的位置（t5 之後），不留在 A 的位置（第八輪：要驗效果，空的重試也會讓衝突結案）
+  CASES.push(['time_point_clash', [...baseOps(), a, b], b.id, 'applied',
+    (db) => assert.deepEqual(chapters(db), ['t0', 't1', 't2', 't3', 't4', 't5', 'x', 't6', 't7', 't8', 't9', 't10'])]);
   const gone = mkOp('remove_time_point', { id: 't1', fromNode: seedNode(1) }, 10, { v: 2 });
   const back = mkOp('insert_time_point', { id: 't1', label: 't1', after: 't8' }, 11, { v: 2 });
   const ren = mkOp('update_time_point', { id: 't1', label: '新名' }, 12, { dev: 'B', v: 2 });
   CASES.push(['time_point_reinserted', [...baseOps(), gone, back, ren], ren.id, 'applied',
     (db) => assert.equal(db.prepare("SELECT label FROM time_points WHERE id = 't1' AND vacated = 0").get().label, '新名')]);
   const mvB = mkOp('move_time_point', { id: 't3', after: 't0', fromNode: seedNode(3) }, 16, { dev: 'B', v: 2 });
-  CASES.push(['time_point_moved（移動）', [...baseOps(), mvA, mvB], mvB.id, 'applied']);
+  CASES.push(['time_point_moved（移動）', [...baseOps(), mvA, mvB], mvB.id, 'applied',
+    (db) => assert.deepEqual(chapters(db), ['t0', 't3', 't1', 't2', 't4', 't5', 't6', 't7', 't8', 't9', 't10'])]);
   const rmB = mkOp('remove_time_point', { id: 't3', fromNode: seedNode(3) }, 16, { dev: 'B', v: 2 });
   CASES.push(['time_point_moved（移除）', [...baseOps(), mvA, rmB], rmB.id, 'applied',
     (db) => assert.equal(db.prepare("SELECT COUNT(*) AS n FROM time_points WHERE id = 't3' AND vacated = 0").get().n, 0)]);
   const fm = rf('fm', 16, { validFrom: 't3', validFromGen: seedNode(3) });
   CASES.push(['fact_time_moved', [...baseOps(), mvA, fm], fm.id, 'applied', (db) => assert.equal(fact(db, 'fm').valid_from, 't3')]);
   const em = ep('pm', 't3', seedNode(3), 16);
-  CASES.push(['episode_time_moved', [...baseOps(), mvA, em], em.id, 'applied']);
+  CASES.push(['episode_time_moved', [...baseOps(), mvA, em], em.id, 'applied', (db) => assert.equal(episode(db, 'pm')?.at, 't3')]);
   const c1 = mkOp('create_unit', { unitId: 'c1', parent: 'w', parentGen: w.id, kind: '章', title: '一', ord: 'c' }, 10, { v: 2 });
   const mA = mkOp('move_unit', { unitId: 'c0', unitGen: c0.id, parent: 'w', parentGen: w.id, fromParent: 'w', fromPlaced: c0.id, ord: 'd' }, 20, { v: 2 });
   const mB = mkOp('move_unit', { unitId: 'c0', unitGen: c0.id, parent: 'w', parentGen: w.id, fromParent: 'w', fromPlaced: c0.id, ord: 'a5' }, 21, { dev: 'B', v: 2 });
