@@ -310,6 +310,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // 帶了卻寫成版本 1 等於沒有保護。
     const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
     if (gens.length) throw new Error(`內部錯誤：${type} 帶了建立身分欄位（${gens.join('、')}）卻不是版本 2 的操作，沒有寫入`);
+    // 測試用的盤點表核對（tests/core/helpers/op-check-hook.mjs 預載時才有）：每筆實際寫出的操作逐類型、欄位對盤點表。
+    globalThis.__myceliumOpCheck?.(op, db);
     db.exec('SAVEPOINT emit_op');
     try {
       if (applyOp(db, op) === 'held' && strict) {

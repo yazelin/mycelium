@@ -10,6 +10,7 @@ import { HANDLERS } from '../../core/apply.mjs';
 import { openStore, WRITERS, READONLY, INTERNAL } from '../../core/store.mjs';
 import { TOOLS } from '../../core/mcp.mjs';
 import { INVENTORY, TOOL_OPS, CONVERSIONS, statusOf, toMarkdown } from './helpers/ref-inventory.mjs';
+import { checkOp } from './helpers/op-check.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -117,43 +118,14 @@ function exercise() {
   return { ops, used, kindOf };
 }
 
-// 這個引用欄位在這筆操作裡有沒有「要帶身分」的值
-function needsGen(type, field, r, d) {
-  if (blank(d[field])) return false;
-  if (r.genWhen === 'subjectKind') return d.subjectKind != null && d.subjectKind !== 'entity';
-  if (r.genWhen === 'objectRef') return ['unit', 'time_point', 'fact'].includes(d.object?.kind);
-  return true;
-}
-
-test('Store 實際寫出的操作：每個欄位都登記過；登記了身分欄位的引用一定帶著、而且是版本 2；版本照盤點表', () => {
+test('Store 實際寫出的操作：每個欄位都登記在「這一種操作」；登記了身分欄位的引用一定帶著、而且是版本 2；版本照盤點表', () => {
   const { ops, used, kindOf } = exercise();
   assert.deepEqual(sorted(used), sorted(WRITERS), '有寫入方法沒被跑到');
   const seenTypes = { story: new Set(), social: new Set() };
   for (const op of ops) {
-    const e = INVENTORY[op.type];
-    assert.ok(e, `沒登記的操作類型：${op.type}`);
     const kind = op.type === 'create_space' ? op.data.kind : kindOf[op.space];
+    checkOp(op, kind);
     seenTypes[kind].add(op.type);
-    const d = op.data;
-    const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'open'), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]);
-    if (op.type === 'create_space') known.delete('space');
-    for (const k of Object.keys(d)) assert.ok(known.has(k), `${op.type} 寫出了盤點表沒登記的欄位：${k}（${JSON.stringify(d)}）`);
-    // 版本
-    const declared = e.v[kind];
-    assert.notEqual(declared, undefined, `${op.type} 不該出現在 ${kind} 空間`);
-    const gens = Object.values(e.refs).map((r) => r.gen).filter(Boolean);
-    const want = declared === 'refs' ? ([...gens, ...(e.v2Fields ?? [])].some((k) => d[k] !== undefined) ? 2 : 1)
-      : declared === 'list' ? ((d.chapters ?? []).some((c) => c !== null && typeof c === 'object') ? 2 : 1)
-      : declared === 'chapters' ? (d.chapters != null ? 2 : 1) : declared;
-    assert.equal(op.v ?? 1, want, `${op.type}（${kind} 空間）的格式版本不是盤點表寫的：${JSON.stringify(op)}`);
-    // 身分欄位
-    for (const [f, r] of Object.entries(e.refs)) {
-      if (!r.gen || r.gap || r.socialOnly) continue;
-      if (!(r.genIn ?? ['story']).includes(kind)) continue;
-      if (!needsGen(op.type, f, r, d)) continue;
-      assert.equal(op.v, 2, `${op.type}.${f} 指向 ${r.to}，操作卻不是版本 2：${JSON.stringify(op)}`);
-      assert.ok(d[r.gen] !== undefined, `${op.type}.${f} 指向 ${r.to}，操作沒帶 ${r.gen}：${JSON.stringify(op)}`);
-    }
   }
   for (const [type, e] of Object.entries(INVENTORY)) {
     for (const kind of Object.keys(e.v)) {
@@ -174,9 +146,10 @@ test('Store 上的每個方法都歸進 WRITERS、READONLY、INTERNAL 其中一�
   assert.deepEqual(sorted(fns), sorted(all), 'Store 上的方法沒有分類（會寫操作的要加進 WRITERS 與盤點表）');
 });
 
-// 靜態掃描：store.mjs 裡每個寫進 data 的欄位名（data.X = …、const data = { … }），都要在盤點表某一種操作登記過。
-// 只在少見分支才寫出的欄位，上面跑一遍抓不到，靠這條擋。
-test('store.mjs 裡寫進操作 data 的每個欄位名都登記在盤點表', () => {
+// 靜態掃描（輔助）：store.mjs 裡每個寫進 data 的欄位名（data.X = …、data['X'] = …、data["X"] = …、const data = { … }），
+// 都要在盤點表某一種操作登記過。只核對「所有操作欄位的聯集」、也只認得這幾種寫法，不是保證；
+// 真正的防線是 op-check-hook.mjs 掛在 emit 上的逐操作核對（全套測試每筆寫出的操作都過一次）。
+test('（輔助）靜態掃描：store.mjs 裡寫進操作 data 的欄位名都登記在盤點表', () => {
   const src = fs.readFileSync(new URL('../../core/store.mjs', import.meta.url), 'utf8');
   const known = new Set();
   for (const e of Object.values(INVENTORY)) {
@@ -184,7 +157,7 @@ test('store.mjs 裡寫進操作 data 的每個欄位名都登記在盤點表', (
   }
   const names = new Set();
   for (const m of src.matchAll(/\bdata\.([A-Za-z_$][\w$]*)\s*=(?!=)/g)) names.add(m[1]);
-  for (const m of src.matchAll(/\bdata\[\s*'([^']+)'\s*\]\s*=(?!=)/g)) names.add(m[1]);
+  for (const m of src.matchAll(/\bdata\[\s*(['"`])([^'"`]+)\1\s*\]\s*=(?!=)/g)) names.add(m[2]);
   for (const m of src.matchAll(/\bconst data = \{([^}]*)\}/g)) {
     for (const part of m[1].split(',')) { const k = part.trim().split(/[:\s]/)[0]; if (/^[A-Za-z_$][\w$]*$/.test(k)) names.add(k); }
   }
@@ -212,4 +185,18 @@ test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一�
   ].sort());
   assert.ok(Object.values(got).every((v) => ['已防護', '待裁定', '不適用'].includes(v)));
   assert.ok(Object.keys(got).length > 40, `盤點的列數太少：${Object.keys(got).length}`);
+});
+
+// 第三輪 3：全套測試都要在 emit 的盤點表核對下跑（npm run test:core 用 --import 預載 op-check-hook.mjs）。
+test('盤點表核對鉤子掛在 Store 的 emit 上：寫出沒登記的欄位、借用別種操作的欄位，寫入都會丟錯', () => {
+  assert.equal(typeof globalThis.__myceliumOpCheck, 'function', '沒有預載 tests/core/helpers/op-check-hook.mjs：請用 npm run test:core 跑');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inv-hook-'));
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  try {
+    s.createSpace({ id: 'so', name: '社交', kind: 'social' });
+    const e = s.upsertEntity('so', { type: 'person', name: '甲' }).entityId;
+    assert.throws(() => s._emit('update_entity', 'so', { entityId: e, field: 'name', value: '乙', unlistedRef: 'x' }), /盤點表沒登記的欄位：unlistedRef/);
+    assert.throws(() => s._emit('invalidate', 'so', { factId: 'f', at: 'x', objectFact: 'g' }), /盤點表沒登記的欄位：objectFact/);
+    assert.throws(() => s._emit('no_such_type', 'so', {}), /沒註冊的操作類型/);
+  } finally { s.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
