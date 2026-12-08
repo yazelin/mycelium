@@ -426,7 +426,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const sp = tpSpace(space);
       if (!currentIds(db, sp).includes(id)) throw new Error(`找不到時間點：${id}`);
       if (pointRefs(db, space, id) > 0) throw new Error(`這個時間點已被引用，不能移除：${id}`);
-      emit('remove_time_point', space, { id }, { strict: true });
+      // 帶上目前的節點：套用時跟移動同一套比對，別台重新擺放過這個點的話，這筆移除會被擱置
+      const fromNode = get('SELECT node FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).node;
+      emit('remove_time_point', space, { id, fromNode }, { strict: true });
     },
 
     listSpaces() {

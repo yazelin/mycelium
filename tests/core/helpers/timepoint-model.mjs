@@ -20,7 +20,7 @@
 //   - 整份清單覆寫：id 順序跟目前完全相同就什麼都不變；否則每個點都只剩這份清單。
 //   - 用過增量操作之後生效的整份清單：現有的點不變，多出來的點只有這份清單。
 //   - 移除後再插入是新的一個點，從頭算。
-//  移動操作帶著寫入當下那個點是哪筆操作擺的（fromNode）；它不在目前的 names 裡就擱置。
+//  移動與移除操作都帶著寫入當下那個點是哪筆操作擺的（fromNode）；它不在目前的 names 裡就擱置。
 const CHOICES = ['keep_first', 'take_second', 'keep_both'];
 const TP = ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point'];
 
@@ -260,12 +260,14 @@ function move(st, op, retry) {
   return finish(sp);
 }
 
-function remove(st, op) {
+function remove(st, op, retry) {
   const d = op.data ?? {};
   const sp = chapterSpace(st, op);
   const id = pid(d);
   const n = live(sp, id);
   if (!n) return finish(sp);
+  // 先看擺放（跟移動同一條），再看引用
+  if (!retry && !n.names.has(d.fromNode)) return hold(st, op, 'time_point_moved', n.key[2]);
   if (refs(st, op.space ?? null, id) > 0) return hold(st, op, 'time_point_violation');
   n.vacated = true; n.id = null;
   return finish(sp);
@@ -299,7 +301,7 @@ function run(st, op, retry = false) {
     case 'insert_time_point': return insert(st, op, retry);
     case 'update_time_point': return update(st, op);
     case 'move_time_point': return move(st, op, retry);
-    case 'remove_time_point': return remove(st, op);
+    case 'remove_time_point': return remove(st, op, retry);
     case 'remember':
       if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
       // 被取代的舊事實：還沒有失效點的，失效點設成新事實的生效點
