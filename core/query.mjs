@@ -422,14 +422,32 @@ function factSeen(store, isVisible, id) {
     return typeof d?.audience === 'string' && isVisible({ audience: d.audience });
   });
 }
-// 呼叫者是不是作者本人（全部可見範圍）：資料庫裡出現過的每一個 audience（事實列，以及被擱置的操作寫的）都在 audiences 裡（第四輪 2）。
-function fullScope(store, audiences) {
+// 呼叫者是不是作者本人（全部可見範圍）：資料庫裡出現過的每一個 audience 都在 audiences 裡（第四輪 2、第五輪 1）。
+//   資料表：列舉 schema 裡每一張有 audience 欄位的表（facts、episodes、aliases……，之後新增的表自動涵蓋）；
+//   被擱置的操作：held_json 裡任何一層、名為 audience 的字串（判定不了的 held_json 算不是作者本人）。
+function audienceTables(db) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
+    .filter((t) => db.prepare(`PRAGMA table_info("${t.replaceAll('"', '""')}")`).all().some((c) => c.name === 'audience'));
+}
+function heldAudiences(o, out) {
+  if (Array.isArray(o)) for (const x of o) heldAudiences(x, out);
+  else if (o && typeof o === 'object') {
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'audience' && typeof v === 'string') out.add(v);
+      else heldAudiences(v, out);
+    }
+  }
+  return out;
+}
+export function fullScope(store, audiences) {
   const allowed = new Set(audiences);
-  for (const r of all(store, 'SELECT DISTINCT audience FROM facts')) if (!allowed.has(r.audience)) return false;
+  for (const t of audienceTables(store.db)) {
+    for (const r of all(store, `SELECT DISTINCT audience FROM "${t.replaceAll('"', '""')}"`)) if (r.audience != null && !allowed.has(r.audience)) return false;
+  }
   for (const r of all(store, 'SELECT held_json FROM conflicts')) {
-    let o = {};
+    let o;
     try { o = JSON.parse(r.held_json ?? '{}'); } catch { return false; }
-    for (const a of [o?.data?.audience, o?.data?.fact?.audience]) if (a != null && !allowed.has(a)) return false;
+    for (const a of heldAudiences(o, new Set())) if (!allowed.has(a)) return false;
   }
   return true;
 }

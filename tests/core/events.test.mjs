@@ -918,3 +918,41 @@ test('第四輪 2：決議時寫進說明的別的空間私下依賴，公開範
   assert.ok(!JSON.stringify(pub).includes('private-dependency'), JSON.stringify(pub));
   s.close();
 });
+
+// ---- 第五輪 1：作者本人的判定要涵蓋每一張帶 audience 的資料表與被擱置操作寫的 audience ----
+test('第五輪 1：私下範圍只出現在紀錄、別名時，只給 public 不算作者本人（episode_clash、別名同 id、時間點相撞都不列）', () => {
+  const cases = {
+    episode: [mkOp('log_episode', { episodeId: 'secret-episode', at: 't1', source: '對話', audience: PV, body: '甲說的祕密' }, 10),
+      mkOp('log_episode', { episodeId: 'secret-episode', at: 't1', source: '對話', audience: 'public', body: '別的' }, 11, { dev: 'B' })],
+    alias: [mkOp('add_alias', { aliasId: 'secret-alias', entityId: 'e1', alias: '小甲', audience: PV }, 10),
+      mkOp('add_alias', { aliasId: 'secret-alias', entityId: 'e2', alias: '小乙', audience: 'public' }, 11, { dev: 'B' })],
+    timepoint: [mkOp('log_episode', { episodeId: 'p-ep', at: 't1', source: '對話', audience: PV, body: '祕密' }, 9),
+      f0, mkOp('insert_time_point', { id: 'tx', after: 't1', afterGen: seedNode('t1') }, 50, { v: 2 }),
+      mkOp('insert_time_point', { id: 'tx', after: 't2', afterGen: seedNode('t2') }, 51, { dev: 'B', v: 2 })],
+  };
+  for (const [name, ops] of Object.entries(cases)) {
+    const s = storeWithOps([...baseOps(), ...ops]);
+    assert.equal(vis(s, ['public', PV]).length, 1, name);
+    assert.deepEqual(vis(s, ['public']), [], name);
+    s.close();
+  }
+});
+
+test('第五輪 1：靜態檢查：schema 裡每一張帶 audience 欄位的資料表，放進一個新範圍都會讓只給 public 的呼叫者不算作者本人', async () => {
+  const { fullScope } = await import('../../core/query.mjs');
+  const db = openDb(':memory:');
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
+    .filter((t) => db.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === 'audience'));
+  assert.ok(tables.length >= 3, JSON.stringify(tables));
+  for (const t of tables) {
+    db.exec('SAVEPOINT x');
+    db.prepare(`INSERT INTO ${t}(id, audience) VALUES ('probe', 'person:probe')`).run();
+    assert.equal(fullScope({ db }, ['public']), false, t);
+    assert.equal(fullScope({ db }, ['public', 'person:probe']), true, t);
+    db.exec('ROLLBACK TO x'); db.exec('RELEASE x');
+  }
+  // 被擱置操作寫在任何層的 audience 也算
+  db.prepare("INSERT INTO conflicts(id, held_json, status) VALUES ('c', ?, 'pending')").run(JSON.stringify({ data: { deep: [{ audience: 'person:deep' }] } }));
+  assert.equal(fullScope({ db }, ['public']), false);
+  db.close();
+});
