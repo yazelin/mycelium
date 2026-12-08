@@ -590,6 +590,11 @@ test('取代不得讓舊事實變成開始晚於結束：Store 寫入時直接�
   const f1 = s.remember('s1', { subjectId: 甲, predicate: '住在', object: { kind: 'unit', id: c1 }, validFrom: 't5', audience: 'public', author: 't', supersedes: [f0] }).factId;
   assert.deepEqual(lastOp(s).data.supersedesGen, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f0).created_op]);
   assert.deepEqual({ ...s.db.prepare('SELECT valid_to, superseded_by FROM facts WHERE id = ?').get(f0) }, { valid_to: 't5', superseded_by: f1 });
+  // 只用舊欄位寫、但帶了 supersedes：小說空間一樣寫成版本 2、帶建立身分（版本 1 帶不了，會取代到別台同 id 的事實）
+  s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't6', audience: 'public', author: 't', supersedes: [f1] });
+  assert.deepEqual([lastOp(s).v, lastOp(s).data.object, lastOp(s).data.supersedesGen],
+    [2, { kind: 'text', text: '山上' }, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f1).created_op]]);
+  assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(f1).valid_to, 't6');
   s.close();
   // 重播：手寫的操作（或別台並行移動了時間點）
   const old = rf('f0', 20, { predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't5' });
