@@ -108,6 +108,7 @@ test('supersede 與 list_events：取代寫入、缺 at 回錯、列出事件', 
   input.write(JSON.stringify(call(2, 'supersede', { space: 'demo', oldFactId: old, at: '二', audience: 'public', author: 'test', objectText: '落雨劍' })) + '\n');
   input.write(JSON.stringify(call(3, 'list_events', { space: 'demo', factId: old, audiences: ['public'] })) + '\n');
   input.write(JSON.stringify(call(4, 'list_events', { space: 'demo', factId: old })) + '\n');
+  input.write(JSON.stringify(call(5, 'list_events', { space: 'demo', factId: old, audiences: ['person:別人'] })) + '\n');
   input.end(); await p;
   const r = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(r[0].result.isError, true);
@@ -117,6 +118,7 @@ test('supersede 與 list_events：取代寫入、缺 at 回錯、列出事件', 
   assert.deepEqual(JSON.parse(r[2].result.content[0].text).map((e) => [e.kind, e.at, e.byFact, e.status]), [['supersede', '二', g, 'active']]);
   assert.equal(r[3].result.isError, true); // 沒帶 audiences
   assert.match(r[3].result.content[0].text, /audiences|可見範圍/);
+  assert.deepEqual(JSON.parse(r[4].result.content[0].text), []); // 只能看 person:別人，公開事實的事件不列（照它給的範圍，不自動加 public）
   assert.equal(store.recall('demo', { names: ['白衣客'], audiences: ['public'], at: '二' }).text.includes('落雨劍'), true);
 });
 
