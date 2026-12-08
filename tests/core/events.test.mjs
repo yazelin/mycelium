@@ -325,3 +325,89 @@ test('Review Focus 4：held 的事實不從任何查詢漏出；引用它的事�
   assert.deepEqual(sameKindActive.map((f) => f.factId), ['fa']);
   s.close();
 });
+
+// ---- double_supersede 的決議（7b 設計補充第 6 點）----
+import { assertEveryArrival } from './helpers/threeway.mjs';
+const pick = (conflictId, choice, k) => mkOp('resolve_conflict', { conflictId, choice }, k, { v: 2 });
+const detail = (d, id) => d.conflicts.find((c) => c.id === id)?.detail ?? '';
+
+test('take_second：撤下先到者（事件 ignored、它的新事實 held）、後到者生效、快取重算；每種到達順序都相同', () => {
+  const base = [...baseOps(), f0];
+  const tail = [sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), pick('op-B-0021', 'take_second', 30)];
+  const { d, count } = assertEveryArrival(base, tail);
+  assert.equal(count, 6);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved']]);
+  assert.deepEqual(ev(d), [['op-A-0020', 'f0', 'supersede', 't2', 'fa', 'ignored'], ['op-B-0021', 'f0', 'supersede', 't1', 'fb', 'active']]);
+  assert.deepEqual([row(d, 'fa').status, row(d, 'fa').held_by, row(d, 'fb').status, row(d, 'fb').held_by], ['held', 'op-B-0021', 'active', null]);
+  assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').superseded_by], ['t1', 'fb']);
+  assert.deepEqual(cacheProblems(d), []);
+  assertThreeWay([...base, ...tail], { late: ['op-A-0020'] });
+});
+
+test('take_second 撤下先到者之前重查依賴：先到的新事實已被引用（事實的客體、事件的對象或 by），選擇不生效、維持待決，說明列出依賴', (t) => {
+  quiet(t);
+  const deps = {
+    客體版本2: mkOp('remember', { factId: 'r2', subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: 'fa' }, objectGen: 'op-A-0020', audience: 'public' }, 25, { v: 2 }),
+    客體版本1: mkOp('remember', { factId: 'r1', subjectId: 'e2', predicate: '聽說', objectFact: 'fa', validFrom: 't3', audience: 'public' }, 25),
+    失效: mkOp('invalidate', { factId: 'fa', at: 't6' }, 25),
+    取代: mkOp('supersede', { oldFactId: 'fa', oldFactGen: 'op-A-0020', at: 't5', atGen: seedNode('t5'), route: null,
+      fact: { factId: 'fc', subjectId: 'e1', predicate: '住在', objectText: '島上', audience: 'public' } }, 25, { v: 2 }),
+    by: mkOp('invalidate', { factId: 'f9', at: 't6', by: 'fa' }, 26),
+  };
+  const f9 = mkOp('remember', { factId: 'f9', subjectId: 'e3', predicate: '住在', objectText: '橋邊', validFrom: 't0', audience: 'public' }, 11);
+  for (const [name, dep] of Object.entries(deps)) {
+    const ops = [...baseOps(), f0, f9, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), dep, pick('op-B-0021', 'take_second', 30)];
+    const d = assertThreeWay(ops, { late: ['op-B-0021'] });
+    assert.deepEqual(kinds(d).filter((c) => c[0] === 'op-B-0021'), [['op-B-0021', 'double_supersede', 'pending']], name);
+    assert.match(detail(d, 'op-B-0021'), /已經被 .+ 引用/, name);
+    assert.ok(detail(d, 'op-B-0021').includes(dep.type === 'remember' ? dep.data.factId : dep.id), name);
+    assert.deepEqual([row(d, 'fa').status, row(d, 'fb').status, row(d, 'f0').valid_to], ['active', 'held', 't2'], name);
+    assert.deepEqual(cacheProblems(d), [], name);
+  }
+  // 依賴在決議之後才寫（而且排在決議之後）：fa 已經是 held，引用它的操作連鎖擱置（不會指向不生效的事實）
+  const after = mkOp('remember', { factId: 'r2', subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: 'fa' }, objectGen: 'op-A-0020', audience: 'public' }, 40, { dev: 'C', v: 2 });
+  const d = assertThreeWay([...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), pick('op-B-0021', 'take_second', 30), after], { late: [after.id] });
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved'], ['op-C-0040', 'fact_ref_held', 'pending']]);
+  assert.equal(d.conflicts.find((c) => c.id === 'op-C-0040').against, 'op-B-0021');
+});
+
+test('take_second 撤下先到者之後重查：後到者仍被別的終止擋住就整個退回、維持待決；擋住它的是失效或自帶的結束時不生效', () => {
+  // f0 先被 fa 在 t5 取代，再被 t3 的失效結束；fb 在 t4 取代：撤下 fa 之後，t3 的失效仍擋住 fb
+  const ops = [...baseOps(), f0, sup('fa', '山上', 't5', 20), inv('t3', 22), sup('fb', '船上', 't4', 25, 'B'), pick('op-B-0025', 'take_second', 30)];
+  let d = assertThreeWay(ops);
+  assert.deepEqual(kinds(d), [['op-B-0025', 'double_supersede', 'pending']]);
+  assert.match(detail(d, 'op-B-0025'), /仍被/);
+  assert.deepEqual([row(d, 'fa').status, row(d, 'fb').status, row(d, 'f0').valid_to, row(d, 'f0').superseded_by], ['active', 'held', 't3', 'fa']);
+  assert.deepEqual(ev(d).map((e) => e[5]), ['active', 'active', 'held']);
+  // 擋住它的是失效：改採後到者不生效（只能保留先到者）
+  d = assertThreeWay([...baseOps(), f0, inv('t2', 15, {}, 'B'), sup('fa', '山上', 't5', 20), pick('op-A-0020', 'take_second', 30), pick('op-A-0020', 'keep_both', 31)]);
+  assert.deepEqual(kinds(d), [['op-A-0020', 'double_supersede', 'pending']]);
+  assert.equal(row(d, 'fa').status, 'held');
+});
+
+test('keep_both：後到者改成取代先到者的新事實（at 要嚴格晚於它的開始）；不符合就維持待決', () => {
+  const base = [...baseOps(), f0];
+  const tail = [sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', 'keep_both', 30)];
+  const { d } = assertEveryArrival(base, tail);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved']]);
+  assert.deepEqual(ev(d), [['op-A-0020', 'f0', 'supersede', 't2', 'fa', 'active'], ['op-B-0021', 'fa', 'supersede', 't4', 'fb', 'active']]);
+  assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').superseded_by, row(d, 'fa').valid_to, row(d, 'fa').superseded_by, row(d, 'fb').status],
+    ['t2', 'fa', 't4', 'fb', 'active']);
+  assert.deepEqual(cacheProblems(d), []);
+  // fb 的時間點（t1）不晚於 fa 的開始（t2）：不能接在 fa 後面
+  const d2 = assertThreeWay([...base, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), pick('op-B-0021', 'keep_both', 30)]);
+  assert.deepEqual(kinds(d2), [['op-B-0021', 'double_supersede', 'pending']]);
+  assert.equal(row(d2, 'fb').status, 'held');
+});
+
+test('決議後重播：晚到一筆更早的取代，擋住的對象換了；同一筆衝突的選擇照新的對象套用，被擋住的另一筆維持待決', (t) => {
+  quiet(t);
+  for (const choice of ['take_second', 'keep_both']) {
+    const ops = [...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', choice, 30), sup('fz', '橋下', 't1', 15, 'C')];
+    const d = assertThreeWay(ops, { late: ['op-C-0015'] });
+    // fz 最早套用，取得效果；fa、fb 都被擋住，fb 的衝突 against 換成 fz 的事件，選擇照樣套（作者選的是「fb 優先於擋住它的」）
+    assert.deepEqual([row(d, 'f0').superseded_by], [choice === 'take_second' ? 'fb' : 'fz'], choice);
+    assert.deepEqual(cacheProblems(d), [], choice);
+    assert.equal(d.conflicts.find((c) => c.id === 'op-A-0020').status, 'pending', choice);
+  }
+});

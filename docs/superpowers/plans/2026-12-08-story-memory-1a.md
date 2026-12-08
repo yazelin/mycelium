@@ -522,6 +522,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
      - 重跑時照查上游，所以上游還在待決時 `take_second` 不套用。上游先改採後到者之後，這筆的 `take_second` 才會生效。
      - 上游被選了保留先到者是永久的，這筆就永遠無法採用。Store 入口遇到這種情況會給改用別的對象或新 id 的做法。
    - **其他種類**：重跑時條件照查，條件已經消失才會套用，否則維持待決。包括 `time_list_overwrite`；`unit_time_inverted`、`fact_time_inverted`；`fact_time_missing`、`episode_time_missing`、`update_unit` 造成的 `unit_time_missing`；時間點或錨點不存在、或已被引用不能移除的 `time_point_violation`。
+   - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。
    - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
 3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
    - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。

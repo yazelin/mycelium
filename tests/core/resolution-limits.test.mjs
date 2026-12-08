@@ -109,8 +109,25 @@ const CASES = [];
   CASES.push(['time_list_overwrite', [...baseOps(), f0, list], list.id, 'pending']);
 }
 
-test('沒有任何衝突種類登記專屬的 RESOLVERS：改採後到者一律帶 retry 重跑', () => {
-  assert.deepEqual(Object.keys(RESOLVERS), []);
+// ---- 7b：double_supersede 有專屬的 RESOLVERS（不走 retry 重跑）----
+{
+  const g0 = v1('g0', 10, { validFrom: 't0' });
+  const sp = (factId, at, k, dev, extra = {}) => mkOp('supersede', { oldFactId: 'g0', oldFactGen: g0.id, at, atGen: seedNode(Number(at.slice(1))), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', objectText: factId, audience: 'public' }, ...extra }, k, { dev, v: 2 });
+  const sa = sp('ga', 't2', 20, 'A'); const sb = sp('gb', 't4', 21, 'B');
+  // 擋住它的是另一筆取代、先到者沒被引用：改採後到者照套（先到者撤下）
+  CASES.push(['double_supersede（擋住的是取代）', [...baseOps(), g0, sa, sb], sb.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'ga').status, fact(db, 'gb').status, fact(db, 'g0').superseded_by], ['held', 'active', 'gb'])]);
+  // 先到者已被引用：維持待決（7b 設計補充第 6 點）
+  const dep = rf('rr', 22, { object: { kind: 'fact', id: 'ga' }, objectGen: sa.id });
+  CASES.push(['double_supersede（先到者已被引用）', [...baseOps(), g0, sa, dep, sb], sb.id, 'pending']);
+  // 擋住它的是失效：維持待決
+  const iv = mkOp('invalidate', { factId: 'g0', at: 't1' }, 15, { dev: 'B' });
+  CASES.push(['double_supersede（擋住的是失效）', [...baseOps(), g0, iv, sa], sa.id, 'pending']);
+}
+
+test('只有 double_supersede 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS), ['double_supersede']);
 });
 
 for (const [kind, ops, heldId, want, check] of CASES) {
