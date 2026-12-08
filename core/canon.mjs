@@ -10,7 +10,7 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
 import { REF_KINDS } from './refs.mjs';
-import { V4_FIELDS, V4_WHEN } from './registry.mjs';
+import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS } from './registry.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -56,3 +56,7 @@ V4_FIELDS.remember = ['canon', 'work', 'workGen', 'sourceRef'];
 const NEW_FACT_V4 = ['canon', 'work', 'workGen', 'sourceRef'];
 V4_WHEN.supersede = (d) => !!(d?.fact && typeof d.fact === 'object' && NEW_FACT_V4.some((f) => d.fact[f] !== undefined));
 V4_WHEN.correct = () => true;
+
+// correct（Task 8）：被擱置時，它要建立的新事實（只撤回的沒有）是連鎖擱置的對象；新事實帶時間點的引用（validFrom、validTo）。
+HELD_TARGET.correct = (d) => ['fact', d.fact?.factId];
+TIME_REF_OPS.add('correct');

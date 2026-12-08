@@ -62,6 +62,7 @@ const WRITE_CALLS = (i) => ({
   remember: (s) => s.remember('demo', { subjectId: i.a, predicate: '喜歡', objectText: '茶', audience: 'public' }),
   invalidate: (s) => s.invalidate('demo', i.fact, '二', '測試'),
   supersede: (s) => s.supersede('demo', i.fact, { at: '二', audience: 'public', objectText: '咖啡' }),
+  correct: (s) => s.correct('demo', i.fact, { fact: { objectText: '紅茶' }, reason: '聽錯了' }),
   mergeEntities: (s) => s.mergeEntities('demo', i.a, i.b, '再併'),
   unmerge: (s) => s.unmerge('demo', i.mergeId),
   resolveMerge: (s) => s.resolveMerge('demo', i.mergeId),

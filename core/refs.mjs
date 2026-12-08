@@ -180,8 +180,8 @@ export const knownKind = (kind) => typeof kind === 'string' && Object.hasOwn(REF
 // 引用種類是可以往上加的（較新版的程式會多登記幾種）：不認得的種類不可以當成資料有誤略過並記成已處理
 // （升級之後這條事實補不回來），套用層把整筆擱置成 fact_kind_unknown。
 export function unknownRefKind(op) {
-  if (!(op?.type === 'remember' || op?.type === 'supersede') || !(op.v >= 2)) return null;
-  const d = op.type === 'supersede' ? op.data?.fact : op.data; // supersede 的新事實（7b）
+  if (!(op?.type === 'remember' || op?.type === 'supersede' || op?.type === 'correct') || !(op.v >= 2)) return null;
+  const d = op.type === 'remember' ? op.data : op.data?.fact; // supersede（7b）、correct（Task 8）的新事實
   if (d === null || typeof d !== 'object') return null;
   if (typeof d.subjectKind === 'string' && !knownKind(d.subjectKind)) return d.subjectKind;
   const k = d.object !== null && typeof d.object === 'object' ? d.object.kind : undefined;

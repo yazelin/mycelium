@@ -950,6 +950,13 @@ test('時間引用的入口清單：每一種版本 2 操作引用的點被另�
         fact: { factId: 'f2', subjectId: 'e1', predicate: '相關', object: { kind: 'text', text: '山上' }, audience: 'public', ...extra } }, 21, { dev: 'B', v: 2 });
       return [[...baseOps(), f], [['at', sup('t3')], ['新事實的 validTo', sup('t2', { validTo: 't3', validToGen: seedNode(3) })]]];
     },
+    // Task 8：correct 的新事實的 validFrom（明給）、validTo
+    correct: () => {
+      const f = rf('f1', 15, { object: { kind: 'text', text: '城裡' } });
+      const c = (extra) => mkOp('correct', { oldFactId: 'f1', oldFactGen: f.id, reason: '寫錯', audience: 'public',
+        fact: { factId: 'f2', subjectId: 'e1', predicate: '相關', object: { kind: 'text', text: '山上' }, audience: 'public', canon: 'proposed', ...extra } }, 21, { dev: 'B', v: 4 });
+      return [[...baseOps(), f], [['新事實的 validFrom', c({ validFrom: 't3', validFromGen: seedNode(3) })], ['新事實的 validTo', c({ validTo: 't3', validToGen: seedNode(3) })]]];
+    },
   };
   assert.deepEqual(Object.keys(CASES).sort(), [...TIME_REF_OPS].sort());
   for (const [type, make] of Object.entries(CASES)) {

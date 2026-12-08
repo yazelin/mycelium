@@ -228,6 +228,18 @@ export const INVENTORY = {
     },
     plain: ['route'],
   },
+  // Task 8：更正。新事實（fact，可省略＝只撤回）的欄位由 op-check.mjs 的 COR_FACT_FIELDS 核對
+  correct: {
+    writers: ['correct'], tools: [], // MCP 工具在 8-5 補上
+    v: { story: 4, social: 4 },
+    creates: { fact: '新事實：同 id 已存在擱置成 fact_clash；被擱置（任何種類）時衝突表登記它的 id（HELD_TARGET），之後只憑 id 的引用連鎖擱置；被 double_correct、canon_downgrade 擱置時資料列在、status = held' },
+    refs: {
+      oldFactId: { to: 'fact', gen: 'oldFactGen', genIn: ['story', 'social'], check: 'refFact：核對建立身分、status = held 也擋；同一範圍已有生效的更正擱置成 double_correct；等級較低擱置成 canon_downgrade',
+        held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間：略過並警告' },
+      work: { to: 'unit', gen: 'workGen', check: 'canon.mjs 的 workWhy', held: '連鎖擱置成 fact_ref_held', gone: '單位沒有刪除；同 id 另一次建立：fact_ref_held' },
+    },
+    plain: ['reason', 'audience', 'canon'],
+  },
   merge: {
     writers: ['mergeEntities'], tools: ['merge_entities'],
     v: { story: 1, social: 1 },

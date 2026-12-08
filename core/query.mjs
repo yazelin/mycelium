@@ -418,7 +418,7 @@ function factSeen(store, isVisible, id) {
   return creators.every((c) => {
     let o = {};
     try { o = JSON.parse(c.held_json ?? '{}'); } catch { return false; }
-    const d = o.type === 'supersede' ? o.data?.fact : o.data;
+    const d = o.type === 'supersede' || o.type === 'correct' ? o.data?.fact : o.data; // supersede、correct 的新事實
     return typeof d?.audience === 'string' && isVisible({ audience: d.audience });
   });
 }
@@ -456,7 +456,7 @@ export function fullScope(store, audiences) {
 //   作者本人（fullScope）：照舊回全部欄位（含說明自由文字、against、操作 id），facts 是全部相關事實、hiddenFacts 是 0。
 //   其他呼叫者：不回說明自由文字、against、衝突／操作／事件 id、hlc；只回種類、狀態、決議、看得到的相關事實、看不到的數量，
 //   以及由這些結構化欄位產生的固定樣板說明。至少一個相關事實看得到才列；沒有相關事實（例如時間點類）或全部看不到的不列。
-const KIND_LABEL = { double_supersede: '取代競爭' };
+const KIND_LABEL = { double_supersede: '取代競爭', double_correct: '更正競爭', canon_downgrade: '等級較低的更正' };
 export function listConflicts(store, space, { status, audiences } = {}) {
   if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
   const isVisible = visibility(store, audiences, 'listConflicts');

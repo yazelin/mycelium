@@ -33,7 +33,8 @@ import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf } from './canon.mjs';
+import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -490,6 +491,91 @@ function supersede(db, op, opts = {}) {
   return undefined;
 }
 
+// 版本 4 的 correct（Task 8，計畫 Task 8「7b 之後的更新」第 4 點）：同一個命題、同一個時間點的另一種說法（改的是設定本身，不是世界在之後改變）。
+//   data = { oldFactId, oldFactGen, reason, audience, fact?, canon?, work?, workGen? }。fact 省略是只撤回（等級用 data.canon）；
+//   給了 fact 時等級是 fact.canon，data.canon 不能另給。新事實沒給 validFrom 沿用舊事實的開始（用那個點現在的節點）；
+//   作品範圍依序取 fact.work、data.work、舊事實的 work。route 一律丟錯，新事實不能帶 supersedes。
+// 依序：格式丟錯 → fact_kind_unknown → 引用核對（舊事實、作品、新事實）→ fact_clash → 其他擱置 → 建立新事實 →
+//   同一事實、同一個 work 值已有生效的更正：double_correct（against 是先到的更正事件）→
+//   小說空間而這次的等級低於舊事實：canon_downgrade（against 是舊事實）→ 否則事件 active，work 為空時填舊事實的 corrected_by。
+//   被擱置在建立新事實之前的，不寫事實也不寫事件；之後的，新事實與事件都留 held。
+export function activeCorrect(db, factId, work, exceptOp = null) {
+  return db.prepare(`SELECT * FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS ? AND op_id IS NOT ?
+    ORDER BY hlc, id LIMIT 1`).get(factId, nul(work), exceptOp) ?? null;
+}
+
+function correct(db, op, opts = {}) {
+  const d = op.data ?? {};
+  if (!(Number(op.v) >= 4)) throw new Error('correct 是版本 4 的操作（沒有 v 或版本較舊的 correct 是資料有誤）');
+  const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  const blank = (v) => v == null || v === '';
+  if (typeof d.oldFactId !== 'string' || d.oldFactId === '') throw new Error(`correct 的 oldFactId 要是非空字串：${JSON.stringify(d.oldFactId)}`);
+  if (typeof d.reason !== 'string' || d.reason.trim() === '') throw new Error('correct 要給原因（reason）');
+  checkAudience(d.audience);
+  if (!blank(d.route)) throw new Error(ROUTE_CLOSED);
+  const nf = d.fact ?? null;
+  if (nf !== null && (typeof nf !== 'object' || Array.isArray(nf))) throw new Error(`correct 的 fact 要是物件：${JSON.stringify(nf)}`);
+  if (nf) {
+    if (!blank(nf.route)) throw new Error(ROUTE_CLOSED);
+    if (nf.supersedes !== undefined || nf.supersedesGen !== undefined) throw new Error('correct 的新事實不能帶 supersedes（要取代請用 supersede）');
+    if (d.canon !== undefined) throw new Error('有新事實時等級寫在新事實上（fact.canon），不另給 canon');
+    checkAudience(nf.audience);
+    if (typeof nf.factId !== 'string' || nf.factId === '') throw new Error(`事實的 id 要是非空字串：${JSON.stringify(nf.factId)}`);
+  }
+  checkCanon(sp, nf ? nf.canon : d.canon);
+  const unknown = unknownRefKind(op);
+  if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
+  const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要更正的事實');
+  let why = old.why ?? null;
+  why ??= workWhy(db, sp, d.work, d.workGen);
+  let fd = null;
+  let chk = null;
+  if (nf) {
+    fd = { ...nf };
+    if (fd.validFrom === undefined && old.f && !blank(old.f.valid_from)) {
+      fd.validFrom = old.f.valid_from;
+      const node = sp.time_axis === 'chapter' ? pointNode(db, sp.id, old.f.valid_from) : null;
+      if (node != null) fd.validFromGen = node;
+    }
+    if (fd.work === undefined) {
+      if (d.work != null) { fd.work = d.work; fd.workGen = d.workGen; }
+      else if (old.f && old.f.work != null) {
+        fd.work = old.f.work;
+        fd.workGen = db.prepare('SELECT created_op FROM units WHERE id = ?').get(old.f.work)?.created_op;
+      }
+    }
+    chk = factV2Check(db, sp, fd, opts);
+    why ??= chk.why;
+    const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(nf.factId);
+    if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${nf.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
+  }
+  if (why) return hold(db, op, ...why);
+
+  const byFact = nf ? nf.factId : null;
+  const event = (status) => addEvent(db, { id: op.id, space: sp.id, factId: old.f.id, kind: 'correct', byFact, work: d.work ?? null, status, op });
+  const heldAs = (kind, against, detail) => {
+    if (nf) insertFactV2(db, sp, fd, op, chk, { status: 'held', heldBy: op.id });
+    event('held');
+    return hold(db, op, kind, against, detail);
+  };
+  const first = activeCorrect(db, old.f.id, d.work ?? null, op.id);
+  if (first) {
+    return heldAs('double_correct', first.id, `事實 ${old.f.id} 在${d.work == null ? '不分作品的範圍' : `作品 ${d.work} 的範圍`}已經被更正（事件 ${first.id}）；`
+      + `這筆更正擱置${nf ? `，新事實 ${nf.factId} 不生效` : ''}`);
+  }
+  if (canonRulesOn(sp)) {
+    const mine = nf ? nf.canon : d.canon;
+    if (rankOf(mine) < rankOf(old.f.canon)) {
+      return heldAs('canon_downgrade', old.f.id, `這筆更正的等級（${mine ?? '未分級'}）低於事實 ${old.f.id} 目前的等級（${old.f.canon}）；擱置${nf ? `，新事實 ${nf.factId} 不生效` : ''}`);
+    }
+  }
+  if (nf) insertFactV2(db, sp, fd, op, chk);
+  event('active');
+  if (d.work == null) db.prepare('UPDATE facts SET corrected_by = ? WHERE id = ?').run(String(op.id), old.f.id);
+  return undefined;
+}
+
 // 章節軸比排名、日期軸比字串；章節軸有一端不在清單裡回 null。
 function cmpAtOf(db, sp, a, b) {
   return cmpAtRank(rankFor(db, sp.id), a, b);
@@ -667,6 +753,7 @@ export const HANDLERS = {
   remember,
   invalidate,
   supersede,
+  correct,
   merge,
   unmerge,
   resolve_merge: resolveMerge,

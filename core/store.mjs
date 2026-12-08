@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt } from './events.mjs';
-import { checkCanon, checkSourceRef } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED } from './units.mjs';
 
@@ -234,7 +234,7 @@ function checkChaptersKept(db, space, chapters) {
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'supersede', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
+  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
 export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
@@ -251,6 +251,8 @@ const ENTRY_ADVICE = {
   time_list_overwrite: '新的清單會讓現有事實或敘事單位的時間倒置，或少了已被引用的點。先改那些事實或單位的時間，或改用 insert_time_point、move_time_point 逐項調整',
   time_point_violation: '引用的時間點不在清單裡，或已被移動。先用 list_time_points 確認現在的清單再重新寫入',
   double_supersede: '這條事實已經被取代，或在這個時間點已經不成立。用 list_events 看它的事件；要接著改，取代取代它的那條事實',
+  double_correct: '這條事實在這個範圍已經被更正。用 list_events 看它的事件；要再改，更正那筆更正的新事實',
+  canon_downgrade: '這次更正的等級低於事實目前的等級。要用同等或更高等級的根據（例如原作明文 source）再更正',
   default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
 };
 // 連鎖擱置類：對象名稱、已結案時的替代做法
@@ -480,6 +482,29 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         throw new Error(`${what}的事實 ${id} 目前沒有生效（${f.status}${f.held_by ? `，衝突 ${f.held_by}` : ''}），不能引用；先用 list_conflicts 處理那筆衝突，或改引用別的事實`);
       }
     }
+  };
+
+  // Task 8：更正一條事實會影響的事實：客體鏈（最多三層）指到它、目前生效的事實。只列 public 與 audience 看得到的，
+  // 看不到的只回數量（hiddenAffected）。
+  const affectedOf = (space, factId, audience) => {
+    const seen = new Set([factId]);
+    let layer = [factId];
+    const found = [];
+    for (let depth = 0; depth < 3 && layer.length; depth++) {
+      const next = [];
+      for (const id of layer) {
+        for (const r of all_(`SELECT id, audience FROM facts WHERE space = ? AND status = 'active'
+            AND (object_fact = ? OR (object_kind = 'fact' AND object_ref = ?)) ORDER BY id`, space, id, id)) {
+          if (seen.has(r.id)) continue;
+          seen.add(r.id);
+          next.push(r.id);
+          found.push(r);
+        }
+      }
+      layer = next;
+    }
+    const vis = found.filter((r) => r.audience === 'public' || r.audience === audience);
+    return { affected: vis.map((r) => r.id).sort(), hiddenAffected: found.length - vis.length };
   };
 
   // Task 8：作品範圍要是這個空間的作品（kind = work）。回寫進操作的 { work, workGen }（沒給回空物件）。
@@ -991,6 +1016,98 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (node != null) data.atGen = node;
       emit('supersede', space, data, { strict: true });
       return { factId };
+    },
+
+    // Task 8：更正（同一個命題、同一個時間點的另一種說法）。fact 省略是只撤回。新事實沒給的主體、謂詞、客體、可見範圍沿用舊事實；
+    // 開始一律沿用舊事實（套用層做，不寫進操作）；舊事實已經結束而沒給 validTo 時，結束沿用舊事實的（寫進操作、帶節點）。
+    // work：這次更正的範圍（作品）；新事實的作品依序取 fact.work、work、舊事實的作品。audience：這次根據的資訊範圍（比照 supersede 的 checkWidth）。
+    // 寫入前拒絕：同一範圍已經有生效的更正、等級低於舊事實（錯誤帶 existing：看得到是舊事實那一列，看不到只有 { id }）。
+    correct(space, oldFactId, { fact, work, reason, canon, audience = 'public' } = {}) {
+      checkAudience(audience);
+      if (typeof reason !== 'string' || reason.trim() === '') throw new Error('更正要給原因（reason）');
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+      if (!sp) throw new Error(`找不到空間：${space}`);
+      const old = get('SELECT * FROM facts WHERE id = ? AND space = ?', oldFactId ?? null, space);
+      if (!old) throw new Error(`找不到事實：${oldFactId}`);
+      assertFactLive(space, [oldFactId], '要更正');
+      checkWidth(space, audience, oldFactId);
+      const story = sp.kind === 'story';
+      if (fact != null && (typeof fact !== 'object' || Array.isArray(fact))) throw new Error(`fact 要是物件：${JSON.stringify(fact)}`);
+      const f = fact ?? null;
+      if (f && f.route != null && f.route !== '') throw new Error(ROUTE_CLOSED);
+      if (f && f.supersedes !== undefined) throw new Error('更正的新事實不能帶 supersedes（要取代請用 supersede）');
+      if (f && canon !== undefined) throw new Error('有新事實時等級寫在新事實上（fact.canon），不另給 canon');
+      const scope = workArg(space, work);
+      if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
+      const prev = get(`SELECT id FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS ?`, old.id, work ?? null);
+      if (prev) throw new Error(`這條事實在這個範圍已經被更正（事件 ${prev.id}）；要再改請更正那筆更正的新事實`);
+      const data = { oldFactId, oldFactGen: old.created_op, reason, audience, ...scope };
+      let factId = null;
+      if (f) {
+        const { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo, sourceEpisode, confidence, author,
+          audience: fAud, canon: fCanon, work: fWork, sourceRef } = f;
+        if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
+        const sub = subject != null ? refArgIn(space, subject, 'subject')
+          : subjectId != null ? { kind: 'entity', id: subjectId } : { kind: old.subject_kind ?? 'entity', id: old.subject_id };
+        const given = [['entity', objectEntity], ['fact', objectFact], ['text', objectText]].filter(([, v]) => v != null);
+        if (object != null && given.length) throw new Error('object 與 objectEntity、objectText、objectFact 擇一，不能同時給');
+        if (given.length > 1) throw new Error('客體只能給一個（objectEntity、objectText、objectFact、object 擇一）');
+        const oldObj = old.object_kind == null ? null : old.object_kind === 'text' ? { kind: 'text', text: old.object_text } : { kind: old.object_kind, id: old.object_ref };
+        const obj = object != null ? refArgIn(space, object, 'object')
+          : given.length ? refArgIn(space, given[0][0] === 'text' ? { kind: 'text', text: given[0][1] } : { kind: given[0][0], id: given[0][1] }, 'object') : oldObj;
+        if (!story && obj && !['entity', 'fact', 'text'].includes(obj.kind)) throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);
+        if (!story && sub.kind !== 'entity') throw new Error(`敘事單位只能用在小說空間（${space} 是 ${sp.kind}）`);
+        if (obj?.kind === 'fact' && obj.id === old.id) throw new Error('新事實不能以被更正的事實為客體');
+        assertFactLive(space, [obj?.kind === 'fact' ? obj.id : null], '客體');
+        const aud = fAud ?? old.audience;
+        checkAudience(aud);
+        const from = validFrom ?? old.valid_from;
+        const blank = (v) => v == null || v === '';
+        const to = validTo !== undefined ? validTo : (!blank(old.valid_to) ? old.valid_to : null);
+        checkTime(db, space, blank(from) ? null : from, blank(to) ? null : to);
+        const bad = unitTimeProblem(db, sp, blank(from) ? null : from, blank(to) ? null : to);
+        if (bad) throw new Error(`事實的時間範圍不對：${bad.detail}`);
+        const srcEp = !blank(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space) : null;
+        if (!blank(sourceEpisode) && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
+        factId = ulid();
+        const nf = { factId, subjectId: sub.id, predicate: predicate ?? old.predicate, audience: aud };
+        if (sub.kind !== 'entity') nf.subjectKind = sub.kind;
+        const sg = REF_KINDS[sub.kind].gen?.(db, space, sub.id);
+        if (sg != null) nf.subjectGen = sg;
+        if (obj) {
+          nf.object = obj;
+          const og = obj.kind === 'text' ? null : REF_KINDS[obj.kind].gen?.(db, space, obj.id);
+          if (og != null) nf.objectGen = og;
+        }
+        for (const [k, v, g] of [['validFrom', validFrom, 'validFromGen'], ['validTo', to, 'validToGen']]) {
+          if (blank(v)) continue;
+          nf[k] = v;
+          const node = sp.time_axis === 'chapter' ? pointNode(db, space, v) : null;
+          if (node != null) nf[g] = node;
+        }
+        if (srcEp) { nf.sourceEpisode = sourceEpisode; nf.sourceEpisodeGen = srcEp.created_op; }
+        if (confidence != null) nf.confidence = confidence;
+        if (author != null) nf.author = author;
+        // 新事實的作品：fact.work、這次的範圍、舊事實的作品
+        Object.assign(nf, canonArgs(sp, { canon: fCanon, work: fWork ?? work ?? (story ? old.work ?? undefined : undefined), sourceRef }));
+        data.fact = nf;
+      } else {
+        Object.assign(data, story ? { canon: canon ?? 'proposed' } : {});
+        checkCanon(sp, canon);
+      }
+      // 等級：小說空間這次的等級不能低於舊事實目前的等級
+      if (story) {
+        const mine = f ? data.fact.canon : data.canon;
+        if (rankOf(mine) < rankOf(old.canon)) {
+          // 舊事實看不到（較私下）時不說它的等級，existing 只有 id
+          const seen = old.audience === audience || old.audience === 'public';
+          const e = new Error(`這次更正的等級（${mine}）低於事實 ${old.id} 目前的等級${seen ? `（${old.canon}）` : ''}；要用同等或更高等級的根據（例如原作明文 source）才能更正`);
+          e.existing = seen ? { ...old } : { id: old.id };
+          throw e;
+        }
+      }
+      const op = emit('correct', space, data, { strict: true });
+      return { factId, eventId: op.id, ...affectedOf(space, old.id, audience) };
     },
 
     // 一條事實的事件（失效、取代；依寫入先後）。只列 id 與時間，不帶事實的內容。

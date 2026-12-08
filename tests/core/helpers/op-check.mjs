@@ -45,6 +45,7 @@ export function checkOp(op, kind, axis = 'chapter') {
   const want4 = (e.v4Fields ?? []).some((k) => d[k] !== undefined) ? 4 : want3;
   if ((op.v ?? 1) !== want4) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want4}）：${JSON.stringify(op)}`);
   if (op.type === 'supersede') checkSupersedeFact(op, axis);
+  if (op.type === 'correct' && op.data?.fact !== undefined) checkSupersedeFact(op, axis, COR_FACT_FIELDS);
   for (const [f, r] of Object.entries(e.refs)) {
     if (!r.gen || r.gap || r.socialOnly) continue;
     if (!(r.genIn ?? ['story']).includes(kind)) continue;
@@ -59,18 +60,21 @@ export function checkOp(op, kind, axis = 'chapter') {
 // 欄位只能是版本 2 remember 的欄位（不能另給 validFrom、supersedes）；指向單位、時間點、事實、紀錄的引用一定帶身分。
 const SUP_FACT_FIELDS = new Set(['factId', 'subjectId', 'subjectKind', 'subjectGen', 'predicate', 'object', 'objectGen', 'validTo', 'validToGen',
   'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef']);
-function checkSupersedeFact(op, axis) {
+// Task 8：correct 的新事實（可省略）多了 validFrom（明給時；沒給沿用舊事實的開始），不能帶 supersedes。
+const COR_FACT_FIELDS = new Set([...SUP_FACT_FIELDS, 'validFrom', 'validFromGen']);
+function checkSupersedeFact(op, axis, fields = SUP_FACT_FIELDS) {
   const f = op.data?.fact;
-  if (f === null || typeof f !== 'object') throw new Error(`supersede 沒帶新事實：${JSON.stringify(op)}`);
-  for (const k of Object.keys(f)) if (!SUP_FACT_FIELDS.has(k)) throw new Error(`supersede 的新事實寫出了沒登記的欄位：${k}（${JSON.stringify(f)}）`);
+  if (f === null || typeof f !== 'object') throw new Error(`${op.type} 沒帶新事實：${JSON.stringify(op)}`);
+  for (const k of Object.keys(f)) if (!fields.has(k)) throw new Error(`${op.type} 的新事實寫出了沒登記的欄位：${k}（${JSON.stringify(f)}）`);
   const need = [];
   if (f.subjectKind != null && f.subjectKind !== 'entity') need.push('subjectGen');
   const ok = f.object?.kind;
   if (ok === 'unit' || ok === 'fact' || (ok === 'time_point' && axis === 'chapter')) need.push('objectGen');
   if (!blank(f.validTo) && axis === 'chapter') need.push('validToGen');
+  if (!blank(f.validFrom) && axis === 'chapter') need.push('validFromGen');
   if (!blank(f.sourceEpisode)) need.push('sourceEpisodeGen');
   if (!blank(f.work)) need.push('workGen');
-  for (const k of need) if (f[k] === undefined) throw new Error(`supersede 的新事實沒帶 ${k}：${JSON.stringify(f)}`);
+  for (const k of need) if (f[k] === undefined) throw new Error(`${op.type} 的新事實沒帶 ${k}：${JSON.stringify(f)}`);
 }
 
 export const spaceKind = (k) => (k === 'story' ? 'story' : 'social');
