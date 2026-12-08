@@ -7,6 +7,7 @@ process.emitWarning = function (warning, ...args) {
   if (name === 'ExperimentalWarning' && /SQLite/.test(msg)) return;
   return origEmit.call(process, warning, ...args);
 };
+import fs from 'node:fs';
 let DatabaseSync;
 try {
   ({ DatabaseSync } = await import('node:sqlite'));
@@ -58,25 +59,83 @@ CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 export const SCHEMA_VERSION = 3;
+const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
 
-export function openDb(path) {
-  const db = new DatabaseSync(path);
-  // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
-  db.exec('PRAGMA busy_timeout = 5000');
-  db.exec('PRAGMA journal_mode = WAL');
-  // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
-  // 每次寫入不必等磁碟同步，寫入快好幾倍。
-  db.exec('PRAGMA synchronous = NORMAL');
-  const ver = db.prepare('PRAGMA user_version').get().user_version;
-  if (ver !== SCHEMA_VERSION) {
-    const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
-    if (hasTables) {
-      console.warn(`資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
-      for (const t of DERIVED) db.exec(`DROP TABLE IF EXISTS ${t}`);
-    }
+// 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
+// 保證的範圍是「不修改邏輯資料與格式版本」：資料表內容與 user_version 一律不動。
+// 不保證檔案位元組與附屬檔（-wal、-shm）完全不變：SQLite 讀取 WAL 模式的庫時可能建立或整理這些附屬檔。
+export class NewerDbError extends Error {
+  constructor(dbVersion, supported, path) {
+    super(`這個記憶庫已被較新版的 mycelium 升級到格式 ${dbVersion}，這個程式只支援到格式 ${supported}，請升級 mycelium 後再開啟（不要刪除庫檔：${path}）`);
+    this.name = 'NewerDbError';
+    this.dbVersion = dbVersion;
+    this.supported = supported;
+    this.path = path;
   }
-  db.exec(SCHEMA);
-  if (ver !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  return db;
+}
+
+// 開庫前用唯讀連線探測版本：較新的庫連 journal_mode 都不碰。
+// 檔案不存在（新庫）或唯讀開啟失敗就略過探測，由下面交易內的檢查把關。
+function probeVersion(path) {
+  try {
+    if (!fs.existsSync(path)) return 0;
+    const ro = new DatabaseSync(path, { readOnly: true });
+    try {
+      ro.exec('PRAGMA busy_timeout = 5000');
+      return ro.prepare('PRAGMA user_version').get().user_version;
+    } finally { ro.close(); }
+  } catch { return 0; }
+}
+
+// 測試掛鉤：openDb 讀完版本、準備進入建表／遷移交易之前呼叫（用來在這一刻模擬別的程序升級庫）。
+export const _hooks = { beforeMigrate: null };
+
+// 契約：
+// - 格式版本與程式相同、所需的表與索引都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
+//   之後庫若被升級，由 Store 在操作鎖內每次讀寫前重讀 user_version 擋下。
+// - 需要建表或遷移（舊庫、新庫）：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，
+//   交易內重讀 user_version，較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序
+//   升級的庫清空或降版。
+export function openDb(path) {
+  const early = probeVersion(path);
+  if (early > SCHEMA_VERSION) throw new NewerDbError(early, SCHEMA_VERSION, path);
+  const db = new DatabaseSync(path);
+  let inTx = false;
+  try {
+    // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
+    db.exec('PRAGMA busy_timeout = 5000');
+    const first = db.prepare('PRAGMA user_version').get().user_version;
+    if (first > SCHEMA_VERSION) throw new NewerDbError(first, SCHEMA_VERSION, path);
+    db.exec('PRAGMA journal_mode = WAL');
+    // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
+    // 每次寫入不必等磁碟同步，寫入快好幾倍。
+    db.exec('PRAGMA synchronous = NORMAL');
+    if (first === SCHEMA_VERSION) {
+      const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+      const haveIdx = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name));
+      if (DERIVED.every((t) => have.has(t)) && INDEXES.every((i) => haveIdx.has(i))) return db;
+    }
+    _hooks.beforeMigrate?.(db);
+    db.exec('BEGIN IMMEDIATE');
+    inTx = true;
+    const ver = db.prepare('PRAGMA user_version').get().user_version;
+    if (ver > SCHEMA_VERSION) throw new NewerDbError(ver, SCHEMA_VERSION, path);
+    if (ver !== SCHEMA_VERSION) {
+      const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+      if (hasTables) {
+        console.warn(`資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
+        for (const t of DERIVED) db.exec(`DROP TABLE IF EXISTS ${t}`);
+      }
+    }
+    db.exec(SCHEMA);
+    if (ver !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+    inTx = false;
+    return db;
+  } catch (e) {
+    if (inTx) { try { db.exec('ROLLBACK'); } catch { /* 交易已不在 */ } }
+    db.close();
+    throw e;
+  }
 }

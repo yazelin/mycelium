@@ -7,6 +7,25 @@
 // 同步收到比已套用最新者更舊的操作時，要從頭重建。
 // 引用別筆資料的操作（supersedes／invalidate／resolve_merge）hlc 一定晚於被引用者，排序重播時被引用者必已存在。
 import { cmpTime } from './time.mjs';
+import { SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
+
+// 最底層防線：進入交易後先讀庫的格式版本，較新就丟 NewerDbError、什麼都不寫（也不記 applied）。
+// 不管上層（Store、catchUp、rebuildAll、replayOp 的直接呼叫）怎麼走，舊程式都寫不進較新格式的庫。
+// 不快取語句（同一個 db 物件 close 後再 open，舊語句會失效）；每次 prepare 的成本實測可忽略。
+// 檢查語句本身出錯（連線已關、資料庫損毀等）是基礎設施錯誤，不是操作內容有問題：標記 infra，
+// replayOp 不可把它當成壞操作略過並記進 applied。
+export function assertDbNotNewer(db) {
+  let v;
+  try {
+    v = db.prepare('PRAGMA user_version').get().user_version;
+  } catch (e) {
+    if (e instanceof NewerDbError) throw e;
+    const err = new Error(`讀取資料庫格式版本失敗：${e.message}`, { cause: e });
+    err.infra = true;
+    throw err;
+  }
+  if (v > SCHEMA_VERSION) throw new NewerDbError(v, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
+}
 import { nameKey } from './names.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -278,6 +297,7 @@ export function applyOp(db, op) {
   const handler = HANDLERS[op.type];
   db.exec('SAVEPOINT apply_op');
   try {
+    assertDbNotNewer(db);
     if (db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(nul(op.id))) {
       db.exec('RELEASE apply_op');
       return;
