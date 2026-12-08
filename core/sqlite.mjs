@@ -8,6 +8,7 @@ process.emitWarning = function (warning, ...args) {
   return origEmit.call(process, warning, ...args);
 };
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 let DatabaseSync;
 try {
   ({ DatabaseSync } = await import('node:sqlite'));
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
+-- 庫檔自己的紀錄（不是操作衍生的內容）：目前只有 schema 這一列，記建表當時的結構指紋。
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS vectors(
   ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
@@ -70,9 +73,16 @@ CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 // 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、spaces.tp_incremental。
 export const SCHEMA_VERSION = 4;
+// 結構指紋：整段建表文字的雜湊。同一個格式版本的開發期間還會陸續加表加欄（版本號在發布前只升一次），
+// 庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的，一樣清空重建。
+export const SCHEMA_FINGERPRINT = createHash('sha256').update(SCHEMA).digest('hex').slice(0, 16);
+function storedFingerprint(db) {
+  const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+  return has ? db.prepare("SELECT value FROM meta WHERE key = 'schema'").get()?.value ?? null : null;
+}
 const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'applied', 'vectors'];
+  'conflicts', 'time_points', 'applied', 'vectors', 'meta'];
 
 // 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
 // 保證的範圍是「不修改邏輯資料與格式版本」：資料表內容與 user_version 一律不動。
@@ -104,7 +114,7 @@ function probeVersion(path) {
 export const _hooks = { beforeMigrate: null };
 
 // 契約：
-// - 格式版本與程式相同、所需的表與索引都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
+// - 格式版本與程式相同、結構指紋相同、所需的表與索引都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
 //   之後庫若被升級，由 Store 在操作鎖內每次讀寫前重讀 user_version 擋下。
 // - 需要建表或遷移（舊庫、新庫）：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，
 //   交易內重讀 user_version，較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序
@@ -127,25 +137,31 @@ export function openDb(path, { beforeCommit } = {}) {
     if (first === SCHEMA_VERSION) {
       const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
       const haveIdx = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name));
-      if (DERIVED.every((t) => have.has(t)) && INDEXES.every((i) => haveIdx.has(i))) return db;
+      // 指紋相同才算齊全：表名都在、但欄位是較早的開發中版本，不能走快速路徑
+      if (DERIVED.every((t) => have.has(t)) && INDEXES.every((i) => haveIdx.has(i))
+        && storedFingerprint(db) === SCHEMA_FINGERPRINT) return db;
     }
     _hooks.beforeMigrate?.(db);
     db.exec('BEGIN IMMEDIATE');
     inTx = true;
     const ver = db.prepare('PRAGMA user_version').get().user_version;
     if (ver > SCHEMA_VERSION) throw new NewerDbError(ver, SCHEMA_VERSION, path);
-    if (ver !== SCHEMA_VERSION) {
-      const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
-      if (hasTables) {
-        console.warn(`資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
-        for (const t of DERIVED) db.exec(`DROP TABLE IF EXISTS ${t}`);
-      }
+    // 版本不同，或版本相同但結構指紋不同（等鎖期間別的程序可能已經重建完，所以在交易裡重讀）：
+    // 走同一條路，清空衍生資料表（含 applied）後照現在的結構重建，Store 再從操作紀錄整份重播。
+    const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+    const sameVersion = ver === SCHEMA_VERSION;
+    const stale = !sameVersion || (hasTables && storedFingerprint(db) !== SCHEMA_FINGERPRINT);
+    if (stale && hasTables) {
+      console.warn(sameVersion
+        ? `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`
+        : `資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
+      for (const t of DERIVED) db.exec(`DROP TABLE IF EXISTS ${t}`);
     }
     db.exec(SCHEMA);
-    if (ver !== SCHEMA_VERSION) {
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      beforeCommit?.(db);
-    }
+    db.prepare("INSERT INTO meta(key, value) VALUES ('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(SCHEMA_FINGERPRINT);
+    if (!sameVersion) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    if (stale) beforeCommit?.(db);
     db.exec('COMMIT');
     inTx = false;
     return db;
