@@ -1,7 +1,8 @@
 // 事件表的性質測試（Task 7b）：亂數產生版本 1、2 的失效、取代、引用、決議、移動時間點，檢查
 //   1. 任意到達順序（一筆一筆補套）與整份排序重播相同；部分組另跑三向（晚到、重開、重建）。
 //   2. 主線快取跟事件表一致（cacheProblems；時間點被移動過時，只有版本 1 事件的事實不檢查）。
-//   3. 生效的事實、事件不指向 held 的事實；held 的事實、事件都有對應的衝突紀錄（不靜默丟資料）。
+//   3. 生效的事實、事件不指向 held 的事實；held 的事實、事件都有對應的衝突紀錄（不靜默丟資料）；每條事實最多一筆生效的取代。
+//   2、3 在前 FULL 組的每一筆補套之後都檢查。
 // 內容全是虛構的甲乙丙丁。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -98,6 +99,10 @@ function invariants(d, moved, where) {
     }
     if (e.status === 'held') assert.ok(conflicts.has(e.op_id), `${where}held 的事件 ${e.id} 沒有衝突紀錄`);
   }
+  // 每條事實最多一筆生效的取代事件
+  const sups = new Map();
+  for (const e of d.fact_events) if (e.status === 'active' && e.kind === 'supersede') sups.set(e.fact_id, (sups.get(e.fact_id) ?? 0) + 1);
+  for (const [id, n] of sups) assert.ok(n <= 1, `${where}事實 ${id} 有 ${n} 筆生效的取代事件`);
 }
 
 test(`性質測試：${CASES} 組亂數事件序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏`, () => {
@@ -116,7 +121,12 @@ test(`性質測試：${CASES} 組亂數事件序列（種子 ${SEED}），任意
     const db = openDb(':memory:');
     const have = ops.slice(0, base);
     rebuildAll(db, have);
-    for (const op of tail) { have.push(op); catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } }); }
+    for (const op of tail) {
+      have.push(op);
+      catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } });
+      // 每套用一筆之後（抽樣：前 FULL 組）不變式都成立
+      if (c < FULL) invariants(dumpDb(db), moved, `${where}套用 ${op.id} 之後：`);
+    }
     const got = dumpDb(db);
     db.close();
     if (J(got) !== J(want)) {
