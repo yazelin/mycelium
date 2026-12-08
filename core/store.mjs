@@ -1104,6 +1104,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (f && f.supersedes !== undefined) throw new Error('更正的新事實不能帶 supersedes（要取代請用 supersede）');
       if (f && canon !== undefined) throw new Error('有新事實時等級寫在新事實上（fact.canon），不另給 canon');
       const scope = workArg(space, work);
+      // 第四輪：更正的範圍不能比舊事實的作品寬（範圍的作品鏈要含舊事實的作品）
+      if (story && old.work != null && old.work !== '' && work != null && !workChain(db, work).includes(old.work)) {
+        throw new Error(`更正的範圍（作品 ${work}）要是舊事實的作品或以它為本的作品：不然新事實會出現在舊事實本來看不到的作品`);
+      }
       if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
       // 審查 I2：舊事實呼叫者看不到（較私下）時，錯誤不帶 id、等級；等級交給套用層（canon_downgrade 只有作者看得到）
       const seenOld = old.audience === 'public' || old.audience === audience;

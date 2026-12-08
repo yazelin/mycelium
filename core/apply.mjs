@@ -29,7 +29,7 @@ export function assertDbNotNewer(db) {
 import { nameKey } from './names.mjs';
 import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './registry.mjs';
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
-import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
+import { unitHandlers, unitTimeProblem, hold, workChain } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
@@ -542,6 +542,10 @@ function correct(db, op, opts = {}) {
   const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要更正的事實');
   let why = old.why ?? null;
   why ??= workWhy(db, sp, d.work, d.workGen);
+  // 第四輪：更正的範圍不能比舊事實的作品寬（範圍的作品鏈要含舊事實的作品），不然新事實會出現在舊事實本來看不到的作品
+  if (old.f && canonRulesOn(sp) && !blank(old.f.work) && !blank(d.work) && !workChain(db, d.work).includes(old.f.work)) {
+    throw new Error(`更正的範圍（作品 ${d.work}）要是舊事實的作品（${old.f.work}）或以它為本的作品`);
+  }
   let fd = null;
   let chk = null;
   if (nf) {

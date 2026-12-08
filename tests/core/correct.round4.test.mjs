@@ -193,3 +193,20 @@ test('M-c：不帶 work 的 recall 文字，帶作品的事實標上作品名；
   assert.doesNotMatch(text, /喝茶[^\n]*（/);
   s.close();
 });
+
+// ---- 第四輪補（性質測試抓到）：更正的範圍不能比舊事實的作品寬 ----
+
+test('第四輪：續作的事實不能用原作範圍更正（新事實會出現在原作）；Store 拒絕，套用層略過（格式錯）', (t) => {
+  quiet(t);
+  const { s, 甲, W1, W2 } = story();
+  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W2, audience: 'public', author: 't' }).factId;
+  assert.throws(() => s.correct('s1', y, { work: W1, fact: { objectText: '村裡', canon: 'source' }, reason: '改', audience: 'public' }), /更正的範圍.*舊事實的作品/);
+  assert.ok(s.correct('s1', y, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '改', audience: 'public' }).factId);
+  s.close();
+  const y0 = mkOp('remember', { factId: 'y0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, work: 'w2', workGen: w2.id,
+    audience: 'public', canon: 'source' }, 11, { v: 4 });
+  const bad = mkOp('correct', { oldFactId: 'y0', oldFactGen: y0.id, reason: '改', audience: 'public', work: 'w1', workGen: w1.id,
+    fact: { factId: 'n1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source', work: 'w1', workGen: w1.id } }, 20, { v: 4 });
+  const d = assertThreeWay([...wBase(), y0, bad]);
+  assert.deepEqual([d.facts.find((f) => f.id === 'n1'), d.fact_events.filter((e) => e.kind === 'correct'), d.conflicts], [undefined, [], []]);
+});
