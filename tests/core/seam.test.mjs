@@ -442,3 +442,12 @@ test('版本 1 的 sourceEpisode 指向從來不存在的紀錄：照舊寫入�
   assertThreeWay([...baseOps(), ep, { ...lost, data: { ...lost.data, sourceEpisode: 'ep' } }]);
   assert.equal(warn.mock.calls.filter((x) => String(x.arguments[0]).includes('來源紀錄')).length, 0);
 });
+
+test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、帶被取代事實的建立身分', () => {
+  const s = storeWith(baseOps());
+  const f = s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
+  const fOp = s.oplog.readAll().find((o) => o.data?.factId === f);
+  const [op] = emitted(s, () => s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '山上', supersedes: [f], audience: 'public', author: 't' }));
+  assert.deepEqual([op.v, op.data.supersedesGen, 'validFrom' in op.data], [2, [fOp.id], false]);
+  s.close();
+});
