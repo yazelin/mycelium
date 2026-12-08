@@ -84,7 +84,7 @@ export const TOOLS = [
     name: 'correct',
     description: `更正一條事實：同一個時間點的另一種說法（設定本身寫錯或改寫，不是世界在之後改變；之後的改變用 supersede）。`
       + `fact 是新事實（格式同 remember 的欄位，沒給的主詞、謂詞、受詞、可見範圍沿用舊事實，開始一律沿用舊事實）；省略 fact 是只撤回舊事實。`
-      + `work 給了表示只在那部作品（例如續作）的範圍內更正，原作照舊。小說空間裡這次的等級不能低於舊事實（例如 proposed 不能更正 source），會被拒絕並附上舊事實。`
+      + `work 給了表示只在那部作品（例如續作）的範圍內更正，原作照舊。小說空間裡這次的等級不能低於舊事實（例如 proposed 不能更正 source），會被拒絕並附上舊事實；舊事實不在這次根據的可見範圍裡時不比等級，照寫並回 notice，是否生效由作者確認。`
       + `回傳 affected：客體鏈（三層內）引用到舊事實的事實，之後查詢時會標 needs_review，請逐條確認。${CANON}${NARROW}`,
     inputSchema: obj({ space, oldFactId: S, reason: { ...S, description: '為什麼更正（必填）' },
       fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },

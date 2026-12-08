@@ -155,7 +155,7 @@ test('Store.correct：寫版本 4 的 correct；新事實沿用舊事實的主�
   s.close();
 });
 
-test('Store.correct 的拒絕：沒有 reason、decided、route、新事實帶 supersedes、較私下的資訊、等級較低（錯誤帶 existing）、同範圍已更正；都不寫操作', () => {
+test('Store.correct 的拒絕：沒有 reason、decided、route、新事實帶 supersedes、較私下的資訊、等級較低（錯誤帶 existing）、同範圍已更正；都不寫操作（看不到舊事實的例外見第二輪 I2）', () => {
   const { s, 甲 } = story();
   const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
   const n = s.oplog.readAll().length;
@@ -168,9 +168,11 @@ test('Store.correct 的拒絕：沒有 reason、decided、route、新事實帶 s
   assert.throws(() => s.correct('s1', f, { fact: { objectText: '橋邊' }, reason: 'x', audience: 'public' }), (e) => /等級/.test(e.message) && e.existing?.id === f && e.existing.canon === 'source');
   assert.throws(() => s.correct('s1', f, { reason: 'x', audience: 'public' }), (e) => e.existing?.id === f);
   assert.equal(s.oplog.readAll().length, n);
-  // 舊事實看不到（較私下）：existing 只有 id
+  // 舊事實看不到（較私下）：第二輪 I2 起 Store 不比等級，照寫、附固定提醒，套用層擱置成 canon_downgrade（只有作者看得到）
   const p = s.remember('s1', { subjectId: 甲, predicate: '藏著', objectText: '信', canon: 'source', audience: 'person:乙', author: 't' }).factId;
-  assert.throws(() => s.correct('s1', p, { fact: { objectText: '刀' }, reason: 'x', audience: 'public' }), (e) => JSON.stringify(e.existing) === JSON.stringify({ id: p }));
+  const hid = s.correct('s1', p, { fact: { objectText: '刀' }, reason: 'x', audience: 'public' });
+  assert.match(hid.notice, /作者/);
+  assert.equal(s.db.prepare('SELECT kind FROM conflicts WHERE id = ?').get(hid.eventId).kind, 'canon_downgrade');
   s.correct('s1', f, { fact: { objectText: '橋邊', canon: 'source' }, reason: 'x', audience: 'public' });
   const m = s.oplog.readAll().length;
   assert.throws(() => s.correct('s1', f, { fact: { objectText: '河邊', canon: 'source' }, reason: 'y', audience: 'public' }), /已經被更正.*要再改請更正那筆更正的新事實/);

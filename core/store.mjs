@@ -280,6 +280,9 @@ function entryAdvice(db, c) {
   return `${h.what}跟寫的時候看到的不是同一筆（同一個 id 被另一次建立過）。先確認現在的對象再重新寫入，或${h.alt}`;
 }
 
+// Task 8 第二輪 I2：更正看不到的事實時的固定提醒（不論這筆有沒有生效都一樣，看不出等級高低）
+const HIDDEN_OLD_NOTICE = '要更正的事實不在這次根據的可見範圍裡：這筆更正已經寫入，是否生效（例如等級是否足夠）只有作者本人看得到，由作者確認';
+
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
   const oplog = new OpLog({ dir: opsDir, device, deviceName, autoCommit });
@@ -343,7 +346,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
 
   // strict：這筆操作若在套用層被擱置成衝突，就當成寫入失敗（回滾、不寫進操作檔、丟錯）。
   // 自己寫出的操作不該一寫就變成待決定衝突；各方法的寫入前檢查會先給好懂的錯誤，這裡是最後一道。
-  const emit = (type, space, data, { strict = false, v2 = false } = {}) => locked(() => {
+  // keepHeld：被擱置成這些種類時照樣寫進操作紀錄、留成待決衝突（不當成寫入失敗）。Task 8 第二輪 I2：看不到舊事實的更正。
+  const emit = (type, space, data, { strict = false, v2 = false, keepHeld = [] } = {}) => locked(() => {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。v2：呼叫端要求一律寫版本 2（套用層靠版本分辨新舊語意）。
     // 版本 3（第五輪 I2）：帶了版本 2 程式會忽略的新引用欄位。
@@ -357,8 +361,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     globalThis.__myceliumOpCheck?.(op, db);
     db.exec('SAVEPOINT emit_op');
     try {
-      if (applyOp(db, op) === 'held' && strict) {
-        const c = db.prepare('SELECT kind, detail, against FROM conflicts WHERE id = ?').get(op.id);
+      const c = applyOp(db, op) === 'held' && strict ? db.prepare('SELECT kind, detail, against FROM conflicts WHERE id = ?').get(op.id) : null;
+      if (c && !keepHeld.includes(c.kind)) {
         // 入口拒絕跟同步進來後擱置不同（第五輪 Minor）：這裡什麼都沒寫，待決清單沒有這筆可以「改採後到者」，訊息要講清楚怎麼辦
         throw new Error(`這次寫入跟現有資料衝突，沒有寫入（${c?.kind}）：${c?.detail ?? ''}。`
           + `（同步進來的操作碰到這種情況會擱置成待決衝突；這裡是本機寫入前就擋下）這筆沒有寫入操作紀錄，也沒有留下待決衝突，待決清單裡沒有它可以選。`
@@ -1095,8 +1099,13 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (f && canon !== undefined) throw new Error('有新事實時等級寫在新事實上（fact.canon），不另給 canon');
       const scope = workArg(space, work);
       if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
+      // 審查 I2：舊事實呼叫者看不到（較私下）時，錯誤不帶 id、等級；等級交給套用層（canon_downgrade 只有作者看得到）
+      const seenOld = old.audience === 'public' || old.audience === audience;
       const prev = get(`SELECT id FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS ?`, old.id, work ?? null);
-      if (prev) throw new Error(`這條事實在這個範圍已經被更正（事件 ${prev.id}）；要再改請更正那筆更正的新事實`);
+      if (prev) {
+        throw new Error(seenOld ? `這條事實在這個範圍已經被更正（事件 ${prev.id}）；要再改請更正那筆更正的新事實`
+          : '這條事實在這個範圍已經被更正；要再改請更正那筆更正的新事實');
+      }
       const data = { oldFactId, oldFactGen: old.created_op, reason, audience, ...scope };
       let factId = null;
       if (f) {
@@ -1153,19 +1162,18 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         Object.assign(data, story ? { canon: canon ?? 'proposed' } : {});
         checkCanon(sp, canon);
       }
-      // 等級：小說空間這次的等級不能低於舊事實目前的等級
-      if (story) {
+      // 等級：小說空間這次的等級不能低於舊事實目前的等級（舊事實看得到才在這裡比）
+      if (story && seenOld) {
         const mine = f ? data.fact.canon : data.canon;
         if (rankOf(mine) < rankOf(old.canon)) {
-          // 舊事實看不到（較私下）時不說它的等級，existing 只有 id
-          const seen = old.audience === audience || old.audience === 'public';
-          const e = new Error(`這次更正的等級（${mine}）低於事實 ${old.id} 目前的等級${seen ? `（${old.canon}）` : ''}；要用同等或更高等級的根據（例如原作明文 source）才能更正`);
-          e.existing = seen ? { ...old } : { id: old.id };
+          const e = new Error(`這次更正的等級（${mine}）低於事實 ${old.id} 目前的等級（${old.canon}）；要用同等或更高等級的根據（例如原作明文 source）才能更正`);
+          e.existing = { ...old };
           throw e;
         }
       }
-      const op = emit('correct', space, data, { strict: true });
-      return { factId, eventId: op.id, ...affectedOf(space, old.id, audience) };
+      // 看不到舊事實：套用層擱置成 canon_downgrade 也照寫（留給作者決定），回傳形狀跟生效時一樣，另附固定提醒
+      const op = emit('correct', space, data, { strict: true, keepHeld: seenOld ? [] : ['canon_downgrade'] });
+      return { factId, eventId: op.id, ...affectedOf(space, old.id, audience), ...(seenOld ? {} : { notice: HIDDEN_OLD_NOTICE }) };
     },
 
     // 一條事實的事件（失效、取代；依寫入先後）。只列 id 與時間，不帶事實的內容。

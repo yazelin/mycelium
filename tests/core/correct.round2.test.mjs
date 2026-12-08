@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
 import { openStore } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
@@ -242,5 +243,60 @@ test('M4：supersede、remember.supersedes 用較寬的可見範圍改私下的�
   assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '樹下', validFrom: 't5', supersedes: [x], audience: 'public', author: 't' }), /可見範圍.*寬/);
   s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'person:乙', author: 't' });
   assert.doesNotMatch(s.recall('s1', { names: ['甲某'], at: 't6', audiences: ['public'] }).text, /藏寶/);
+  s.close();
+});
+
+// ---- I2：看不到舊事實的呼叫者，不比等級、不帶 id；比等級交給套用層 ----
+
+const ULID_RE = /[0-9A-HJKMNP-TV-Z]{26}/;
+test('I2（審查 e4）：呼叫者看不到舊事實時 Store 不比等級，照寫操作、回同樣形狀加固定提醒；等級較低的由套用層擱置成 canon_downgrade', () => {
+  const { s, 甲 } = story();
+  const mk = (o) => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: o, canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const [x1, x2, x3] = [mk('井底'), mk('樹下'), mk('屋頂')];
+  const results = [['proposed', x1], ['derived', x2], ['source', x3]].map(([canon, x]) => s.correct('s1', x, { fact: { objectText: '河邊', canon }, reason: '改寫', audience: 'public' }));
+  // 三種等級的回傳形狀與提醒一樣，看不出哪一筆被擱置
+  const shape = (r) => JSON.stringify([Object.keys(r).sort(), r.notice, r.affected, r.hiddenAffected]);
+  assert.equal(new Set(results.map(shape)).size, 1);
+  assert.match(results[0].notice, /作者/);
+  const kinds = s.db.prepare("SELECT held_op, kind FROM conflicts ORDER BY held_op").all().map((c) => [c.held_op, c.kind]);
+  assert.deepEqual(kinds, [[results[0].eventId, 'canon_downgrade'], [results[1].eventId, 'canon_downgrade']]);
+  assert.deepEqual([fact(s, x1).corrected_by, fact(s, x3).corrected_by], [null, results[2].eventId]);
+  s.close();
+});
+
+test('I2（審查 e4）：看不到的舊事實已被更正、等級的拒絕，錯誤都不帶 id 與等級；看得到的照舊帶', () => {
+  const { s, 甲 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  let msg = '';
+  assert.throws(() => s.correct('s1', x, { fact: { objectText: '河邊', canon: 'source' }, reason: '再改', audience: 'public' }), (e) => { msg = e.message; return /已經被更正/.test(e.message); });
+  assert.doesNotMatch(msg, ULID_RE);
+  assert.doesNotMatch(msg, /source|proposed|derived|等級/);
+  // 看得到：照舊帶事件 id、等級與 existing
+  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', audience: 'public', author: 't' }).factId;
+  assert.throws(() => s.correct('s1', y, { fact: { objectText: '村裡', canon: 'proposed' }, reason: 'x', audience: 'public' }), (e) => /source/.test(e.message) && e.existing?.id === y);
+  s.close();
+});
+
+test('I2：衝突清單給非作者本人的樣板，double_correct、canon_downgrade 一律寫成同一種（correct_review），不透露等級高低', (t) => {
+  quiet(t);
+  const pr = (k, dev, factId, canon) => mkOp('correct', { oldFactId: 'f0', oldFactGen: 'op-A-0010', reason: '寫錯', audience: 'person:乙',
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'person:乙', canon } }, k, { dev, v: 4 });
+  const pub = mkOp('remember', { factId: 'p1', subjectId: 'e2', predicate: '住在', object: { kind: 'text', text: '城外' }, audience: 'public', canon: 'source' }, 11, { v: 4 });
+  const ops = [...baseOps(), base({ audience: 'person:乙' }), pub, pr(20, 'A', 'na', 'source'), pr(21, 'B', 'nb', 'source'), pr(22, 'C', 'nc', 'proposed')];
+  // 用 Store 讀：先把操作寫進資料夾再開
+  const cfg = mkdirs();
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'x.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  const s = openStore(cfg);
+  s.db.prepare("UPDATE conflicts SET kind = 'canon_downgrade' WHERE held_op = ?").run(ops.at(-1).id); // 雙重擱置時先判 double_correct；這裡固定成兩種各一
+  const mine = s.listConflicts('s1', { audiences: ['person:乙', 'public'] });
+  assert.deepEqual(mine.map((c) => c.kind).sort(), ['canon_downgrade', 'double_correct']);
+  const part = s.listConflicts('s1', { audiences: ['person:乙'] }); // 不含 public：不是作者本人
+  assert.equal(part.length, 2);
+  for (const c of part) {
+    assert.equal(c.kind, 'correct_review');
+    assert.doesNotMatch(c.detail, /等級|canon_downgrade|double_correct/);
+  }
   s.close();
 });
