@@ -515,7 +515,7 @@ test('版本 1 沒有衝突紀錄時重播結果不變：同一組版本 1 操�
     mkOp('remember', { factId: 'v3', subjectId: 'e3', predicate: '住在', objectText: '橋邊', validFrom: 't4', audience: 'public', supersedes: ['f1', 'nope'] }, 25),
     mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't5', 't3', 't4', 't6', 't7', 't8', 't9', 't10'] }, 26)];
   const pick = (db) => ({
-    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, ...r }) => ({ ...r })),
+    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, created_v, ...r }) => ({ ...r })),
     conflicts: db.prepare('SELECT * FROM conflicts ORDER BY id').all().map((r) => ({ ...r })),
   });
   const a = openDb(':memory:'); rebuildAll(a, ops);
@@ -776,4 +776,37 @@ test('第三輪 6：先到者一次取代兩條、後到者也取代那兩條，
   assert.deepEqual([row(d, 'fa').valid_to, row(d, 'fa').superseded_by, row(d, 'fb').status], ['t4', 'fb', 'active']);
   assert.deepEqual(ev(d).filter((e) => e[0].startsWith('op-B')).map((e) => [e[1], e[5]]), [['fa', 'active'], ['fa', 'ignored']]);
   assert.deepEqual(cacheProblems(d), []);
+});
+
+// ---- 第三輪 4：版本 2 以上建立的事實，own_valid_to 一律算時間點的引用 ----
+test('第三輪 4：版本 2 建立的事實被版本 1 失效蓋過結束點：原本的結束點不能移除（移除、版本 2 整份清單）；之後的取代照常', (t) => {
+  quiet(t);
+  const g = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', audience: 'public', object: { kind: 'text', text: '城裡' },
+    validFrom: 't0', validFromGen: seedNode('t0'), validTo: 't8', validToGen: seedNode('t8') }, 10, { v: 2 });
+  const base = [...baseOps(), g, mkOp('invalidate', { factId: 'g0', at: 't4' }, 20)];
+  let d = assertThreeWay(base);
+  assert.deepEqual([row(d, 'g0').valid_to, row(d, 'g0').own_valid_to, row(d, 'g0').created_v], ['t4', 't8', 2]);
+  d = assertThreeWay([...base, mkOp('remove_time_point', { id: 't8', fromNode: seedNode('t8') }, 30, { dev: 'B', v: 2 })]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_point_violation', 'pending']]);
+  d = assertThreeWay([...base, mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't9', 't10'] }, 30, { dev: 'B', v: 2 })]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_list_overwrite', 'pending']]);
+  d = assertThreeWay([...base, mkOp('supersede', { oldFactId: 'g0', oldFactGen: 'op-A-0010', at: 't3', atGen: seedNode('t3'), route: null,
+    fact: { factId: 'ga', subjectId: 'e1', predicate: '住在', objectText: '山上', audience: 'public' } }, 30, { v: 2 })]);
+  assert.equal(d.conflicts.length, 0);
+  assert.equal(row(d, 'g0').valid_to, 't3');
+  // 版本 1 建立的照舊：版本 1 的整份清單能拿掉蓋過的結束點
+  const v1f = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't0', validTo: 't8', audience: 'public' }, 10);
+  d = assertThreeWay([...baseOps(), v1f, mkOp('invalidate', { factId: 'g0', at: 't4' }, 20),
+    mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't9', 't10'] }, 30)]);
+  assert.equal(d.conflicts.length, 0);
+  assert.equal(row(d, 'g0').created_v, 1);
+});
+
+test('第三輪 4：cacheProblems 抓得到版本 2 建立、沒有任何事件的事實，own_valid_to 指向不在清單的時間點', () => {
+  const g = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', audience: 'public', object: { kind: 'text', text: '城裡' },
+    validFrom: 't0', validFromGen: seedNode('t0'), validTo: 't8', validToGen: seedNode('t8') }, 10, { v: 2 });
+  const d = assertThreeWay([...baseOps(), g, mkOp('invalidate', { factId: 'g0', at: 't4' }, 20)]);
+  const bad = JSON.parse(JSON.stringify(d));
+  bad.spaces[0].chapters_json = JSON.stringify(JSON.parse(bad.spaces[0].chapters_json).filter((c) => c !== 't8'));
+  assert.ok(cacheProblems(bad).some((p) => /own_valid_to 是 t8，不在清單裡/.test(p)), JSON.stringify(cacheProblems(bad)));
 });

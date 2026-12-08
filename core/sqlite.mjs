@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS facts(
   valid_from TEXT, valid_to TEXT, audience TEXT, source_episode TEXT,
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
   subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT,
-  status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT);
+  status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT, created_v INTEGER);
 -- 事實的失效、取代、更正（Task 7b，設計 5.8）：一筆一列，facts.valid_to、superseded_by 是由這張表算出的主線快取。
 -- status：active 生效、ignored 照舊程式的語意沒有效果、held 被擱置。src：寫這筆事件的操作是 'v1'（舊格式）或 'v2'（版本 2 以上）。見 events.mjs。
 CREATE TABLE IF NOT EXISTS fact_events(

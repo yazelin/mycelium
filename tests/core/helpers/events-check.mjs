@@ -59,7 +59,8 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
     if (skipV1Only && !v2.has(f.id)) continue;
     const rank = rankIn(spaces.get(f.space));
     // 涉及版本 2 事件的事實：own_valid_to 要在清單裡（第二輪 I2，章節軸）
-    if (rank != null && v2.has(f.id) && !blank(f.own_valid_to) && !rank.has(f.own_valid_to)) {
+    // （第三輪 4：版本 2 以上建立的事實也算，不論有沒有事件）
+    if (rank != null && (v2.has(f.id) || f.created_v >= 2) && !blank(f.own_valid_to) && !rank.has(f.own_valid_to)) {
       out.push(`${f.id}：own_valid_to 是 ${f.own_valid_to}，不在清單裡`);
     }
     // 每條事實最多一筆生效的取代（不論有沒有時間；第二輪 I1）
