@@ -400,6 +400,8 @@ function stepCheck({ ops, seen, invalid }) {
       assert.equal(episodeMaker.get(e.id)?.id, e.created_op, `${where}：紀錄 ${e.id} 的 created_op 不是測試記下寫出它的那筆操作`);
     }
     assertFtsConsistent(db, `${where}：`);
+    // 豁免的事實恢復成不倒置就解除（第四輪 Minor）：之後再倒置是新的倒置，照樣要紅
+    if (legacyInverted.size) { const now = invertedS1(); for (const id of [...legacyInverted]) if (!now.has(id)) legacyInverted.delete(id); }
     for (const f of db.prepare('SELECT * FROM facts').all()) {
       const list = listOf(f.space);
       const chapter = axisOf(f.space) === 'chapter';
@@ -664,5 +666,22 @@ test('性質測試的倒置豁免只涵蓋歷史版本 1 清單實際造成的�
     mk('remember', { factId: 'fz', subjectId: 'e1', predicate: '住在', audience: 'public', objectText: '海邊', validFrom: 't1', validTo: 't2' }, 20),
     mk('set_chapters', { chapters: BASE_POINTS }, 21),
     mk('set_chapters', { chapters: ['t0', 't2', 't1', 't3', 't4', 't5'] }, 22, 2)];
+  stepCheck({ ops, seen: new Map(), invalid: new Set() });
+});
+
+// 第四輪 Minor：豁免在恢復正常時解除。v1 倒序（豁免）、v1 恢復正序（解除）、v2 再倒序：v2 那筆要擱置；
+// 套用層漏了這道防線時 stepCheck 要紅（負控制：拿掉 applyList 的 newlyInverted）。
+test('性質測試的倒置豁免在事實恢復正常後解除（定向序列）', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const g = generate(SEED);
+  const base = g.ops.slice(0, g.baseCount);
+  const mk = (type, data, k, v) => ({ id: `op-Y-${String(k).padStart(4, '0')}-0000`, dev: 'Y', hlc: `${String(1000 + k).padStart(13, '0')}-0000-Y`,
+    type, space: 's1', data, ...(v ? { v } : {}) });
+  const flipped = ['t0', 't2', 't1', 't3', 't4', 't5'];
+  const ops = [...base,
+    mk('remember', { factId: 'fy', subjectId: 'e1', predicate: '住在', audience: 'public', objectText: '海邊', validFrom: 't1', validTo: 't2' }, 20),
+    mk('set_chapters', { chapters: flipped }, 21),
+    mk('set_chapters', { chapters: BASE_POINTS }, 22),
+    mk('set_chapters', { chapters: flipped }, 23, 2)];
   stepCheck({ ops, seen: new Map(), invalid: new Set() });
 });
