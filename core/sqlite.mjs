@@ -24,10 +24,11 @@ export const SCHEMA_DERIVED = `
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT, tp_incremental INTEGER DEFAULT 0);
 -- 故事時間點：一列是清單裡的一個位置（節點）。清單順序由節點樹前序走訪算出，見 timepoints.mjs。
+-- via：這個節點是哪種操作擺的（insert、move、list）。
 CREATE TABLE IF NOT EXISTS time_points(
   node TEXT PRIMARY KEY, space TEXT, id TEXT, label TEXT, label_hlc TEXT, after_node TEXT, after_id TEXT,
-  c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0, moved INTEGER DEFAULT 0);
--- 節點的別名：alias 這個節點識別指的位置，現在由 node 這個節點代表（相同的插入合併、整份清單沒有動到的點）。見 timepoints.mjs。
+  c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0, via TEXT);
+-- 節點的別名：alias 這個節點識別指的位置，現在由 node 這個節點代表（只有內容相同的插入合併時記）。見 timepoints.mjs。
 CREATE TABLE IF NOT EXISTS tp_alias(alias TEXT PRIMARY KEY, space TEXT, node TEXT);
 CREATE TABLE IF NOT EXISTS entities(
   id TEXT PRIMARY KEY, space TEXT, type TEXT, name TEXT, summary TEXT, merged_into TEXT,
@@ -187,6 +188,8 @@ export function openDb(path, { beforeCommit } = {}) {
     const staleSchema = !sameVersion || (hasTables && (stored.schema !== SCHEMA_FINGERPRINT.schema || missing.length > 0));
     // vectors：版本不同照舊清掉。版本相同時只有它自己的定義變了才清：記過指紋就比指紋；
     // 沒記過（較早的開發版本建的）就核對實際欄位，跟現在的定義相同才留著。
+    // 界線：這只核對欄位（名稱、型別、非空、預設值、主鍵），用來認出已知的舊版 vectors 表；
+    // 不檢查 CHECK 之類的約束，不保證任意來源的表跟現在的定義完全相同。
     let staleVectors = !sameVersion;
     if (sameVersion && tables.has('vectors')) {
       staleVectors = stored.vectors !== null

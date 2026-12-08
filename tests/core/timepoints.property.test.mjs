@@ -19,6 +19,7 @@ import * as M from './helpers/timepoint-model.mjs';
 
 const SEED = 20261208;
 const SEQUENCES = 300;
+const SPEC_ONLY = 1500; // 另外只跑規格斷言的組數（不比模型、不比到達順序，便宜）
 const SP = 's1';
 const DEVS = ['A', 'B', 'C'];
 
@@ -68,10 +69,14 @@ function generate(seed) {
   const all = base.slice();
   const known = Object.fromEntries(DEVS.map((d) => [d, new Set(base)]));
   const stats = { ties: 0, selfTies: 0, discarded: 0, staleViews: 0 };
+  const seen = new Map(); // 操作 id → 寫它的那個程序當時看過的操作 id（規格斷言用）
   let fid = 0;
   const steps = 14 + r.int(26);
   // 三成的序列前面一段（或整組）只用舊操作：整份清單、事實、紀錄、重送 create_space，測「還沒用過增量操作」的規則
   const legacyUntil = r.next() < 0.3 ? 5 + r.int(steps) : 0;
+  // 另外三成的序列裡，有一台比別台晚開始用增量操作：別台已經在移動，它還在送整份清單，之後才帶著清單的節點移動
+  const lateDev = r.next() < 0.3 ? r.pick(DEVS) : null;
+  const lateUntil = legacyUntil + 4 + r.int(steps);
   for (let i = 0; i < steps; i++) {
     if (r.next() < 0.22) { // 同步：一台收到另一台看得到的全部操作
       const [x, y] = r.shuffle(DEVS);
@@ -86,6 +91,7 @@ function generate(seed) {
       && !mine.some((o) => kOf(o) === maxK && o.dev > dev);
     const k = sameK ? maxK : maxK + 1;
     let op = null;
+    let sawIds = null;
     for (let attempt = 0; attempt < 6 && !op; attempt++) {
       // 少數時候這台的另一個程序拿著舊畫面寫：只看得到這台較早收到的一部分操作
       const stale = r.next() < 0.05;
@@ -97,18 +103,22 @@ function generate(seed) {
       const anyId = () => (ids.length && r.next() < 0.92 ? r.pick(ids) : r.pick(pool));
       const anchor = () => (r.next() < 0.15 ? null : anyId());
       // 舊操作階段：把擲出來的數字對到整份清單（0.84–0.92）、事實（0.73–0.81）、紀錄（0.81–0.84）、重送（0.92–0.94）
-      const roll = i < legacyUntil ? r.pick([0.86, 0.86, 0.86, 0.75, 0.75, 0.75, 0.82, 0.93]) : r.next();
+      const roll = i < (dev === lateDev ? lateUntil : legacyUntil) ? r.pick([0.86, 0.86, 0.86, 0.75, 0.75, 0.75, 0.82, 0.93]) : r.next();
       let cand;
       if (roll < 0.34) {
         const fresh = pool.filter((p) => !ids.includes(p));
         const id = fresh.length && r.next() < 0.9 ? r.pick(fresh) : r.pick(pool);
         // 兩成的插入用固定的挑法（第一個還沒用的 id、接在清單第一個點之後）：沒同步的兩台容易插入內容相同的同一個點
-        cand = fresh.length && r.next() < 0.2
+        cand = fresh.length && r.next() < 0.3
           ? mk('insert_time_point', { id: fresh[0], label: fresh[0], after: ids[0] ?? null }, k, dev, 2)
           : mk('insert_time_point', { id, label: r.next() < 0.8 ? id : `${id}日`, after: anchor() }, k, dev, 2);
       } else if (roll < 0.54) {
-        const id = anyId();
-        cand = mk('move_time_point', { id, after: anchor(), fromNode: r.next() < 0.97 ? nodeOf(id) : `op-${dev}0001-0001:0` }, k, dev, 2);
+        // 三成的移動挑這台自己插入過、現在還在的點（跟別台的相同插入合併之後，帶的是自己那筆的節點）
+        const own = view.filter((o) => o.dev === dev && o.type === 'insert_time_point' && ids.includes(o.data.id)).map((o) => o.data.id);
+        const id = own.length && r.next() < 0.3 ? r.pick(own) : anyId();
+        // 一成五的移動是原地移動（目的地就是現在的前一項）：清單看起來沒變，但位置被重擺過一次
+        const inPlace = ids.includes(id) && r.next() < 0.15;
+        cand = mk('move_time_point', { id, after: inPlace ? (ids[ids.indexOf(id) - 1] ?? null) : anchor(), fromNode: r.next() < 0.97 ? nodeOf(id) : `op-${dev}0001-0001:0` }, k, dev, 2);
       } else if (roll < 0.66) {
         cand = mk('remove_time_point', { id: anyId() }, k, dev, 2);
       } else if (roll < 0.73) {
@@ -144,15 +154,16 @@ function generate(seed) {
       }
       // 在這台自己的視圖裡先試一次：大多數時候只留當下合法（會生效）的操作，少數留著當成寫錯或過時的操作
       const res = M.apply(st, cand).result;
-      if (res === 'applied' || r.next() < 0.12) { op = cand; if (stale) stats.staleViews++; } else stats.discarded++;
+      if (res === 'applied' || r.next() < 0.12) { op = cand; sawIds = new Set(view.map((o) => o.id)); if (stale) stats.staleViews++; } else stats.discarded++;
     }
     if (!op) continue;
     if (all.some((o) => o.hlc === op.hlc && o.dev !== op.dev)) stats.ties++;
     if (all.some((o) => o.hlc === op.hlc && o.dev === op.dev)) stats.selfTies++;
     all.push(op);
+    seen.set(op.id, sawIds);
     known[dev].add(op);
   }
-  return { ops: all, stats };
+  return { ops: all, stats, seen };
 }
 
 const J = JSON.stringify;
@@ -163,15 +174,86 @@ function implView(db) {
     raw: sp ? (sp.chapters_json == null ? null : JSON.parse(sp.chapters_json)) : undefined,
     inc: sp ? sp.tp_incremental : undefined,
     order: orderedIds(db, SP),
-    nodes: db.prepare('SELECT id, node, label, after_id AS after, moved FROM time_points WHERE space = ? AND vacated = 0 ORDER BY id').all(SP)
+    nodes: db.prepare('SELECT id, node, label, after_id AS after, via FROM time_points WHERE space = ? AND vacated = 0 ORDER BY id').all(SP)
       .map((n) => ({ ...n, names: db.prepare('SELECT alias FROM tp_alias WHERE node = ? ORDER BY alias').all(n.node).map((a) => a.alias).sort() })),
     overwrites: db.prepare("SELECT entity_id, old_value, new_value, hlc FROM overwrites WHERE field = 'time_point.label'").all()
       .map((o) => J([o.entity_id, o.old_value, o.new_value, o.hlc])).sort(),
     conflicts: db.prepare('SELECT id, kind, status, against FROM conflicts ORDER BY id').all().map((c) => ({ ...c })),
   };
 }
+// ---- 規格斷言（不靠對照模型、不讀 fromNode、不讀實作的節點與別名）----
+// 設計 5.1「兩台各自移動同一點：後到者擱置」的單向檢查，只擋漏報、允許誤報：
+//   一筆移動沒被擱置就生效了，那麼在它排序之前、寫它的人沒看過的操作裡，不得有改變同一個點擺放的操作。
+// 「看過」用產生器記下的集合（寫入當下那個程序的畫面）。「改變擺放」只從看得到的結果判斷（清單前後、有沒有進衝突表）：
+//   - 生效的 move（沒被擱置、沒被略過）、生效的 remove（清單裡原本有、之後沒有）
+//   - 讓這個點出現的 insert（清單裡原本沒有、之後有）。例外：寫的人看過另一筆內容相同的 insert（5.1 視為同一筆）
+//   - 生效的整份清單：跟當時的清單完全相同不算；現有的點順序都沒變、只多了點，只算那幾個新點的建立；其他算全部的點都被重擺
+//   - 選了改採後到者而生效的 resolve_conflict：算被擱置那筆操作的效果，解決與被擱置的兩筆都看過才算看過
+// 只看「寫的人最後看過的那次擺放」之後的操作：更早的已經被那次擺放蓋過。
+// 回傳 { violations: [說明], checked: 檢查了幾筆生效的移動, guarded: 有沒看過的擺放而被擱置的移動幾筆,
+//        removes: 同樣條件下生效的移除幾筆（移除照設計只看引用，這裡只統計不判定） }
+function specCheck(ops, seen) {
+  const sorted = M.sortOps(ops);
+  const byId = new Map(ops.map((o) => [o.id, o]));
+  const db = openDb(':memory:');
+  const out = { violations: [], checked: 0, guarded: 0, removes: 0, viaList: 0, leakTypes: [] };
+  const events = []; // { point（'*' 表示全部）, needs: [要看過的操作 id], insert?: 內容 }
+  const listOf = () => { const sp = db.prepare('SELECT 1 AS x FROM spaces WHERE id = ?').get(SP); return sp ? orderedIds(db, SP) : []; };
+  const conflictOf = (id) => db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(id);
+  const effectOf = (op, needs, before, after) => {
+    const d = op.data ?? {};
+    if (op.type === 'move_time_point') events.push({ point: d.id, needs });
+    else if (op.type === 'remove_time_point') { if (before.includes(d.id) && !after.includes(d.id)) events.push({ point: d.id, needs }); }
+    else if (op.type === 'insert_time_point') {
+      if (!before.includes(d.id) && after.includes(d.id)) events.push({ point: d.id, needs, insert: J([d.id, d.label ?? d.id, d.after ?? null]) });
+      else if (J(before) !== J(after)) events.push({ point: d.id, needs }); // 改採後到者的插入把既有的點移走
+    } else if (op.type === 'set_chapters' || (op.type === 'create_space' && d.chapters != null)) {
+      if (J(before) === J(after)) return;
+      const kept = after.filter((id) => before.includes(id));
+      if (J(kept) === J(before)) for (const id of after) { if (!before.includes(id)) events.push({ point: id, needs }); }
+      else events.push({ point: '*', needs });
+    }
+  };
+  try {
+    for (const op of sorted) {
+      const before = listOf();
+      const pending = new Set(db.prepare("SELECT id FROM conflicts WHERE status = 'pending'").all().map((c) => c.id));
+      let skipped = false;
+      try { applyOp(db, op); } catch { skipped = true; db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(op.id, op.hlc); }
+      if (skipped) continue;
+      const after = listOf();
+      const held = !!conflictOf(op.id);
+      const saw = seen.get(op.id);
+      const d = op.data ?? {};
+      if ((op.type === 'move_time_point' || op.type === 'remove_time_point') && saw && before.includes(d.id)) {
+        const mine = events.filter((e) => e.point === d.id || e.point === '*');
+        const known = (e) => e.needs.every((id) => saw.has(id));
+        const sawSameInsert = (e) => e.insert && [...saw].some((id) => { const o = byId.get(id); return o?.type === 'insert_time_point' && J([o.data.id, o.data.label ?? o.data.id, o.data.after ?? null]) === e.insert; });
+        // 寫的人最後看過的那次擺放（看過內容相同的插入也算看過那次建立）；更早的操作已經被它蓋過
+        let last = -1;
+        mine.forEach((e, i) => { if (known(e) || sawSameInsert(e)) last = i; });
+        const unseen = mine.slice(last + 1).filter((e) => !known(e) && !sawSameInsert(e));
+        if (op.type === 'remove_time_point') { if (unseen.length && !held) out.removes++; } else if (!held) {
+          out.checked++;
+          if (unseen.length) out.leakTypes.push(`帶${byId.get(String(d.fromNode).split(':')[0])?.type}的節點，沒看過 ${unseen.map((e) => byId.get(e.needs.at(-1))?.type).join('+')}`);
+          if (unseen.length) out.violations.push(`${op.id}（move ${J(d)}）沒被擱置就生效，但寫它的人沒看過這些改變 ${d.id} 擺放的操作：${unseen.map((e) => e.needs.join('+')).join('、')}`);
+        } else if (unseen.length && conflictOf(op.id).status === 'pending') {
+          out.guarded++;
+          // 審查找到的型態：寫的人自己送過整份清單，帶的是那份清單的節點
+          if (['set_chapters', 'create_space'].includes(byId.get(String(d.fromNode).split(':')[0])?.type) && !String(d.fromNode).startsWith(sorted[0].id)) out.viaList++;
+        }
+      }
+      if (op.type === 'resolve_conflict') {
+        const c = conflictOf(d.conflictId);
+        if (pending.has(d.conflictId) && c?.status === 'resolved' && c.resolution === 'take_second' && byId.has(d.conflictId)) effectOf(byId.get(d.conflictId), [op.id, d.conflictId], before, after);
+      } else if (!held) effectOf(op, [op.id], before, after);
+    }
+  } finally { db.close(); }
+  return out;
+}
+
 // 檢查一組操作；回傳 { cat, msg }（cat 是失敗種類），都成立回 null。tamper(db, op) 給負控制用：在某筆操作之後把資料弄壞。
-function check(ops, seed, { tamper } = {}) {
+function check(ops, seed, { tamper, seen } = {}) {
   const r = rng(seed ^ 0x9e3779b9);
   const sorted = M.sortOps(ops);
   const db = openDb(':memory:');
@@ -217,6 +299,10 @@ function check(ops, seed, { tamper } = {}) {
           && db.prepare('SELECT 1 AS x FROM facts WHERE space = ? AND (valid_from = ? OR valid_to = ?)').get(SP, id, id)) return fail('REFS', `${tag}被引用的點被移除了`);
       }
     }
+    if (seen) {
+      const spec = specCheck(ops, seen);
+      if (spec.violations.length) return fail('SPEC', `規格斷言：${spec.violations[0]}`);
+    }
     const want = dumpDb(db);
     const mem = openDb(':memory:');
     rebuildAll(mem, ops.slice());
@@ -244,13 +330,13 @@ function check(ops, seed, { tamper } = {}) {
 
 // 把失敗的序列縮小：一次拿掉一筆，還是「同一種失敗」就留著這個較短的，直到拿不掉為止。
 // 只刪整筆操作、不改操作內容，所以不保證是最短的重現序列。
-function shrink(ops, seed, cat) {
+function shrink(ops, seed, cat, seen) {
   let cur = ops;
   for (let changed = true; changed;) {
     changed = false;
     for (let i = cur.length - 1; i >= 1; i--) { // 第 0 筆是建立空間，留著
       const trial = cur.filter((_, j) => j !== i);
-      if (check(trial, seed)?.cat === cat) { cur = trial; changed = true; }
+      if (check(trial, seed, { seen })?.cat === cat) { cur = trial; changed = true; }
     }
   }
   return cur;
@@ -259,14 +345,21 @@ function shrink(ops, seed, cat) {
 test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），逐筆與對照模型相同、任意到達順序結果相同`, (t) => {
   t.mock.method(console, 'warn', () => {}); // 產生器故意留了少數資料有誤的操作，略過時的警告不印
   const total = { ops: 0, ties: 0, selfTies: 0, held: 0, resolved: 0, legacyHeld: 0, byKind: {},
-    aliasMoves: 0, staleViews: 0, invalidates: 0, invalidateSkipped: 0, refBlocked: 0, overwrites: 0 };
+    aliasMoves: 0, staleViews: 0, invalidates: 0, invalidateSkipped: 0, refBlocked: 0, overwrites: 0,
+    spec: { checked: 0, guarded: 0, removes: 0, viaList: 0, violations: 0, seeds: [], types: [] } };
   for (let i = 0; i < SEQUENCES; i++) {
     const seed = SEED + i;
-    const { ops, stats } = generate(seed);
-    const bad = check(ops, seed);
+    const { ops, stats, seen } = generate(seed);
+    const spec = specCheck(ops, seen);
+    for (const k of ['checked', 'guarded', 'removes', 'viaList']) total.spec[k] += spec[k];
+    total.spec.violations += spec.violations.length;
+    if (spec.violations.length) total.spec.seeds.push(seed);
+    total.spec.types.push(...spec.leakTypes);
+    if (process.env.SPEC_COUNT_ONLY) continue; // 只數規格斷言的違反數（修實作前確認紅燈用）
+    const bad = check(ops, seed, { seen });
     if (bad) {
-      const small = shrink(ops, seed, bad.cat);
-      assert.fail(`種子 ${seed} 失敗（${bad.cat}）：${check(small, seed).msg}\n縮小後的重現序列（${small.length} 筆，不保證最短）：\n${small.map((o) => J(o)).join('\n')}`);
+      const small = shrink(ops, seed, bad.cat, seen);
+      assert.fail(`種子 ${seed} 失敗（${bad.cat}）：${check(small, seed, { seen }).msg}\n縮小後的重現序列（${small.length} 筆，不保證最短）：\n${small.map((o) => `${J(o)}  // 看過 ${J([...(seen.get(o.id) ?? [])].filter((id) => small.some((x) => x.id === id)))}`).join('\n')}`);
     }
     // 統計用：模型逐筆重播，數「還沒用過增量操作時」被擱置的整份清單
     const st = M.newState();
@@ -298,7 +391,26 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
       assertThreeWay(ops, { late: ops.filter(() => r.next() < 0.3).map((o) => o.id) });
     }
   }
+  // 規格斷言便宜，多跑一批只過它的序列
+  for (let i = SEQUENCES; i < SEQUENCES + SPEC_ONLY; i++) {
+    const { ops, seen } = generate(SEED + i);
+    const spec = specCheck(ops, seen);
+    for (const k of ['checked', 'guarded', 'removes', 'viaList']) total.spec[k] += spec[k];
+    total.spec.violations += spec.violations.length;
+    total.spec.types.push(...spec.leakTypes);
+    if (spec.violations.length) total.spec.seeds.push(SEED + i);
+    if (spec.violations.length && !process.env.SPEC_COUNT_ONLY) {
+      const small = shrink(ops, SEED + i, 'SPEC', seen);
+      assert.fail(`種子 ${SEED + i} 失敗（SPEC）：${check(small, SEED + i, { seen }).msg}\n縮小後的重現序列（${small.length} 筆）：\n${small.map((o) => J(o)).join('\n')}`);
+    }
+  }
+  console.log(`# 規格斷言（${SEQUENCES + SPEC_ONLY} 組）：檢查了 ${total.spec.checked} 筆沒被擱置的移動，違反 ${total.spec.violations} 筆（${total.spec.seeds.length} 組）；`
+    + `寫的人沒看過別人的擺放而被擱置的移動 ${total.spec.guarded} 筆（其中帶自己那份清單節點的 ${total.spec.viaList} 筆）；同樣情況下照常生效的移除 ${total.spec.removes} 筆`);
+  if (process.env.SPEC_COUNT_ONLY) { console.log(`# 違反的型態：${J(total.spec.types)}`); return; }
   // 產生器要真的產生得出這些情境，否則上面的檢查是空的
+  assert.ok(total.spec.checked > 1500, `規格斷言檢查到的移動太少：${total.spec.checked}`);
+  assert.ok(total.spec.guarded >= 300, `寫的人沒看過別人的擺放而被擱置的移動太少：${total.spec.guarded}`);
+  assert.ok(total.spec.viaList >= 50, `帶自己那份清單節點、其實沒看過別人擺放的移動太少：${total.spec.viaList}`);
   assert.ok(total.ties > 200, `完整 hlc 相同、dev 不同的操作太少：${total.ties}`);
   assert.ok(total.selfTies > 20, `同一台同一個 hlc 的操作太少：${total.selfTies}`);
   for (const kind of ['time_point_clash', 'time_point_moved', 'time_point_violation', 'time_list_overwrite']) {
@@ -306,7 +418,7 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
   }
   assert.ok(total.legacyHeld > 20, `還沒用過增量操作時被擱置的整份清單太少：${total.legacyHeld}`);
   assert.ok(total.resolved > 20, `被解決的衝突太少：${total.resolved}`);
-  assert.ok(total.aliasMoves >= 10, `節點識別不同卻算同一次擺放的移動太少：${total.aliasMoves}`);
+  assert.ok(total.aliasMoves >= 5, `節點識別不同卻算同一次擺放的移動太少：${total.aliasMoves}`);
   assert.ok(total.staleViews >= 20, `拿舊畫面寫的操作太少：${total.staleViews}`);
   assert.ok(total.invalidates > 50 && total.invalidateSkipped >= 3, `舊格式的失效太少：${total.invalidates}（略過 ${total.invalidateSkipped}）`);
   assert.ok(total.refBlocked >= 5, `被失效寫下的引用擋住的移動或移除太少：${total.refBlocked}`);
@@ -326,6 +438,7 @@ test('性質測試的檢查器抓得到錯：弄壞清單快取、刪掉衝突�
     const { ops } = generate(SEED + i);
     const v = M.view(M.replay(ops), SP);
     if (v.inc && v.order.length >= 3 && v.conflicts.length >= 1 && v.overwrites.length >= 1 && v.nodes.some((n) => n.names.length)) picked = { ops, seed: SEED + i };
+    // 註：names 只有「相同的插入合併」會產生
   }
   assert.ok(picked, '找不到合用的序列');
   const { ops, seed } = picked;
@@ -433,29 +546,84 @@ test('內容完全相同的整份清單（還沒用過增量操作）之後，�
   assert.equal(allArrivals(ops), 24);
 });
 
-test('整份清單只多了一個點：其他點位置沒變，帶舊節點的移動生效；前一項被換掉的點算被改過', (t) => {
+test('內容完全相同的整份清單（用過增量操作之後）之後，帶舊節點的移動：生效', (t) => {
   t.mock.method(console, 'warn', () => {});
-  const list = ['set_chapters', { chapters: ['a', 'x', 'd', 'b', 'c'] }, 10, 'A']; // b 的前一項從 x 變成 d
-  const moveX = directed([space(['a', 'x', 'b', 'c']), list, ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]]);
-  assert.deepEqual([finalView(moveX).order, finalView(moveX).conflicts], [['a', 'd', 'b', 'c', 'x'], []]);
-  assert.equal(check(moveX, 5), null);
-  const moveB = directed([space(['a', 'x', 'b', 'c']), list, ['move_time_point', { id: 'b', after: null, fromNode: 'op-A0001-0001:2' }, 11, 'B', 2]]);
-  assert.deepEqual(finalView(moveB).order, ['a', 'x', 'd', 'b', 'c']);
-  assert.deepEqual(finalView(moveB).conflicts.map((c) => c.kind), ['time_point_moved']);
-  assert.equal(check(moveB, 6), null);
+  const ops = directed([space(['a', 'x', 'b', 'c']),
+    ['update_time_point', { id: 'a', label: '甲日' }, 5, 'A', 2],
+    ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 10, 'A'],
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual([v.order, v.conflicts], [['a', 'b', 'c', 'x'], []]);
+  assert.equal(check(ops, 4), null);
+  assert.equal(allArrivals(ops), 24);
 });
 
-test('一台只看到自己送的整份清單（對它是整份覆寫），合併後那份清單排在增量操作之後：順序沒變的點，帶清單節點的移動生效', (t) => {
+// ---- 保守誤報（位置其實沒被別人改，仍擱置；寧可多一筆待決定，不可靜默生效）----
+test('保守誤報：內容不同的整份覆寫之後，帶覆寫前節點的移動一律擱置（哪怕那個點前後都沒變）', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const list = ['set_chapters', { chapters: ['a', 'x', 'b', 'c', 'd'] }, 10, 'A']; // 只在最後多一個點
+  const ops = directed([space(['a', 'x', 'b', 'c']), list, ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]]);
+  assert.deepEqual(finalView(ops).order, ['a', 'x', 'b', 'c', 'd']);
+  assert.deepEqual(finalView(ops).conflicts.map((c) => c.kind), ['time_point_moved']);
+  assert.equal(check(ops, 5), null);
+  assert.equal(allArrivals(ops), 6);
+});
+
+test('保守誤報：只看過自己那份清單的裝置帶清單節點移動，合併後那份清單排在增量操作之後（沒有重建節點）：擱置', (t) => {
   t.mock.method(console, 'warn', () => {});
   const ops = directed([space(['a', 'x', 'b']),
     ['update_time_point', { id: 'a', label: '甲日' }, 10, 'A', 2], // B 沒看到；合併後這個空間已經用過增量操作
     ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 11, 'B'],
-    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0003:1' }, 12, 'B', 2]]); // B 的畫面裡 x 是那份清單重建的節點
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0003:1' }, 12, 'B', 2]]);
   const v = finalView(ops);
-  assert.deepEqual([v.order, v.conflicts], [['a', 'b', 'c', 'x'], []]);
+  assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
+  assert.deepEqual(v.conflicts.map((c) => c.kind), ['time_point_moved']);
   assert.equal(check(ops, 9), null);
   assert.equal(allArrivals(ops), 24);
 });
+
+// ---- 第三次複審的五組漏報序列：整份清單不能替作者沒看過的擺放背書 ----
+// 每組最後一筆是 B 的移動，B 沒看過 A 的操作；預期都是擱置成 time_point_moved、清單不動。跑完整到達排列，並過規格斷言。
+const leak = (name, rows, order, sawOfLast) => test(`漏報回歸：${name}`, (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed(rows);
+  const last = ops.at(-1);
+  const v = finalView(ops);
+  assert.deepEqual(v.order, order);
+  assert.deepEqual(v.conflicts.map((c) => [c.id, c.kind, c.status]), [[last.id, 'time_point_moved', 'pending']]);
+  // 每筆操作看過的集合：A 的看過所有排在前面的 A 與起點；B 的只看過 sawOfLast 指定的
+  const seen = new Map(ops.map((o, i) => [o.id, new Set(o.dev === 'B' ? [ops[0].id, ...ops.filter((x, j) => j < i && x.dev === 'B').map((x) => x.id)] : ops.slice(0, i).filter((x) => x.dev !== 'B').map((x) => x.id))]));
+  assert.equal(check(ops, 11, { seen }), null);
+  const spec = specCheck(ops, seen);
+  assert.deepEqual([spec.violations, spec.guarded], [[], 1]);
+  const n = allArrivals(ops);
+  assert.equal(n, [1, 1, 2, 6, 24, 120][ops.length]);
+});
+leak('別台把 x 移到最前，沒看到的那台送了順序剛好相同的整份清單再移動 x', [space(['a', 'x', 'b', 'c']),
+  ['move_time_point', { id: 'x', after: null, fromNode: 'op-A0001-0001:1' }, 10, 'A', 2],
+  ['set_chapters', { chapters: ['x', 'a', 'b', 'c'] }, 11, 'B'],
+  ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0003:0' }, 12, 'B', 2]], ['x', 'a', 'b', 'c']);
+leak('別台移除 x 再插入，沒看到的那台送整份清單再移動 x（不同世代）', [space(['a', 'x', 'b', 'c']),
+  ['remove_time_point', { id: 'x' }, 9, 'A', 2],
+  ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'A', 2],
+  ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 11, 'B'],
+  ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0004:1' }, 12, 'B', 2]], ['a', 'x', 'b', 'c']);
+leak('別台把 x 移走又移回（ABA），沒看到的那台送整份清單再移動 x', [space(['a', 'x', 'b', 'c']),
+  ['move_time_point', { id: 'x', after: 'b', fromNode: 'op-A0001-0001:1' }, 10, 'A', 2],
+  ['move_time_point', { id: 'x', after: 'a', fromNode: 'op-A0010-0002:0' }, 11, 'A', 2],
+  ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 12, 'B'],
+  ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0012-0004:1' }, 13, 'B', 2]], ['a', 'x', 'b', 'c']);
+leak('別台的整份清單加進 x，沒看到的那台插入內容相同的 x 再移動它（清單擺的點不跟插入合併成別名）', [space(['a', 'b', 'c']),
+  ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 10, 'A'],
+  ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 11, 'B', 2],
+  ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0003:0' }, 12, 'B', 2]], ['a', 'x', 'b', 'c']);
+leak('別台的整份清單把整段搬走（x 的前一項沒變），帶舊節點移動 x', [space(['a', 'x', 'b', 'c']),
+  ['set_chapters', { chapters: ['c', 'b', 'a', 'x'] }, 10, 'A'],
+  ['move_time_point', { id: 'x', after: null, fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]], ['c', 'b', 'a', 'x']);
+leak('別台的整份清單把整段搬走又搬回（清單的 ABA），帶舊節點移動 x', [space(['a', 'x', 'b', 'c']),
+  ['set_chapters', { chapters: ['c', 'b', 'a', 'x'] }, 10, 'A'],
+  ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 11, 'A'],
+  ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 12, 'B', 2]], ['a', 'x', 'b', 'c']);
 
 test('反向：整份清單把點移走、另一份又移回原位（位置被改過兩次），帶最早節點的移動仍被擱置', (t) => {
   t.mock.method(console, 'warn', () => {});

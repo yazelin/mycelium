@@ -1,5 +1,9 @@
-// 時間點的對照模型：照設計 5.1、5.9 與計畫 Task 4 的規則表另外寫一份，不讀實作的資料庫、不呼叫實作的函式。
-// 性質測試拿它獨立預測每筆操作「生效、擱置（哪一種）、還是資料有誤被略過」，以及套用後的清單、節點、標記與衝突。
+// 時間點的對照模型：照設計 5.1、5.9、計畫 Task 4 的規則表與歷次裁定另外寫一份，不讀實作的資料庫、不呼叫實作的函式。
+// 性質測試拿它預測每筆操作「生效、擱置（哪一種）、還是資料有誤被略過」，以及套用後的清單、節點、標記與衝突。
+//
+// 這份模型是「實作一致性」測試，不是規格判定：它跟實作採用同一套保守做法（用 fromNode 認擺放、整份清單一律重擺），
+// 兩邊可能有同一個誤解。「沒看過別人的擺放就不該靜默生效」這條規格，由 timepoints.property.test.mjs 的 specCheck
+// 另外檢查，那邊不看 fromNode、不看節點。
 //
 // 跟實作刻意不同的地方：
 //  - 清單順序不用堆疊走訪，改成替每個節點算出「從根到它的鍵路徑」再整批排序
@@ -7,16 +11,16 @@
 //  - 沒有「新節點最晚就直接接在錨點後」的捷徑，每次都重排。
 //  - 引用、衝突、被蓋掉的 label 都記在模型自己的陣列與 Map 裡。
 //
-// 「兩台各自移動同一點，後到者擱置」怎麼判（設計 5.1 的文字加上 2026-12-08 的裁定）：
+// 「兩台各自移動同一點，後到者擱置」怎麼判：
 //  每個點記著「目前這個位置算是哪些操作擺的」（names，元素是「操作 id:清單內序號」）。
 //   - 插入建立一個點：只有那筆插入。
 //   - 另一台插入同一個 id、label 與 after 都相同：視為同一筆（5.1），那筆插入也算進來；
-//     但這個點在建立之後被移動過的話不算（現在的位置是移動擺的，不是那筆插入）。
+//     但只有目前的位置也是一筆插入擺的才算；移動擺的、整份清單擺的都不算。
 //   - 移動（含作者選了改採後到者而重跑的插入）：只剩那筆移動。
-//   - 整份清單覆寫：前一項跟原本一樣的點，位置沒被改，這份清單只是再確認一次，算進來；前一項不同的點只剩這份清單。
-//   - 用過增量操作之後生效的整份清單：現有的點順序沒變，同樣只是再確認，算進來。
+//   - 整份清單覆寫：id 順序跟目前完全相同就什麼都不變；否則每個點都只剩這份清單。
+//   - 用過增量操作之後生效的整份清單：現有的點不變，多出來的點只有這份清單。
 //   - 移除後再插入是新的一個點，從頭算。
-//  移動操作帶著寫入當下那個點是哪筆操作擺的（fromNode）；它不在目前的 names 裡，就表示寫的人沒看到目前這次擺放，擱置。
+//  移動操作帶著寫入當下那個點是哪筆操作擺的（fromNode）；它不在目前的 names 裡就擱置。
 const CHOICES = ['keep_first', 'take_second', 'keep_both'];
 const TP = ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point'];
 
@@ -89,9 +93,9 @@ function hold(st, op, kind, against = null) {
   return 'held';
 }
 
-function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }) {
+function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }, via = 'list') {
   const node = `${op.id}:${idx}`;
-  sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false, names: new Set([node]), moved: false });
+  sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false, names: new Set([node]), via });
   return node;
 }
 
@@ -141,21 +145,18 @@ function applyList(st, op, items) {
       if (order(sp).some((id) => !keep.has(id) && refs(st, space, id) > 0)) return hold(st, op, 'time_list_overwrite');
     }
     if (!sp) { sp = { name: null, kind: null, axis: null, inc: false, raw: null, nodes: new Map() }; st.spaces.set(space, sp); }
-    // 覆寫前每個點的前一項，以及它的位置算是誰擺的
-    const was = new Map();
-    order(sp).forEach((id, i, ids) => { const n = live(sp, id); was.set(id, { before: i ? ids[i - 1] : null, names: n.names, moved: n.moved }); });
-    sp.nodes = new Map();
-    let prev = null;
-    points.forEach((p, i) => {
-      const node = addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev?.node ?? null, afterId: prev?.id ?? null });
-      const old = was.get(p.id);
-      if (old && old.before === (prev?.id ?? null)) { // 位置沒被這份清單改掉
-        const n = sp.nodes.get(node);
-        for (const x of old.names) n.names.add(x);
-        n.moved = old.moved;
-      }
-      prev = { node, id: p.id };
-    });
+    const cur = order(sp);
+    if (cur.length === points.length && cur.every((id, i) => id === points[i].id)) {
+      // 順序完全相同：沒有人動位置，只換 label
+      for (const p of points) { const n = live(sp, p.id); n.label = p.label; n.labelHlc = op.hlc; }
+    } else {
+      sp.nodes = new Map();
+      let prev = null;
+      points.forEach((p, i) => {
+        const node = addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev?.node ?? null, afterId: prev?.id ?? null });
+        prev = { node, id: p.id };
+      });
+    }
     sp.raw = regular ? points.map((p) => p.id) : items;
     return 'applied';
   }
@@ -167,9 +168,7 @@ function applyList(st, op, items) {
   const have = new Set(cur);
   points.forEach((p, i) => {
     if (have.has(p.id)) {
-      const n = live(sp, p.id);
-      n.names.add(`${op.id}:${i}`); // 順序沒變：這份清單再確認了一次它的位置
-      if (p.explicit) setLabel(st, n, op, p.label);
+      if (p.explicit) setLabel(st, live(sp, p.id), op, p.label);
       return;
     }
     const prev = i > 0 ? points[i - 1].id : null;
@@ -198,7 +197,7 @@ function relocate(st, op, sp, n, after) {
   const { id, label, labelHlc } = n;
   n.vacated = true; n.id = null;
   const node = addNode(sp, op, 0, { id, label, labelHlc, parent, afterId: after });
-  sp.nodes.get(node).moved = true;
+  sp.nodes.get(node).via = 'move';
   if (invertedBy(st, op.space ?? null, order(sp), id)) {
     sp.nodes.delete(node);
     n.vacated = false; n.id = id;
@@ -218,7 +217,7 @@ function insert(st, op, retry) {
   const cur = live(sp, id);
   if (cur) {
     if (cur.label === label && cur.afterId === after) { // 視為同一筆
-      if (!cur.moved) cur.names.add(`${op.id}:0`);
+      if (cur.via === 'insert') cur.names.add(`${op.id}:0`);
       return finish(sp);
     }
     if (!retry) return hold(st, op, 'time_point_clash', cur.key[2]);
@@ -232,7 +231,7 @@ function insert(st, op, retry) {
     if (!a) return hold(st, op, 'time_point_violation');
     parent = a.node;
   }
-  addNode(sp, op, 0, { id, label, labelHlc: op.hlc, parent, afterId: after });
+  addNode(sp, op, 0, { id, label, labelHlc: op.hlc, parent, afterId: after }, 'insert');
   return finish(sp);
 }
 
@@ -385,7 +384,7 @@ export function view(st, space) {
     inc: sp ? (sp.inc ? 1 : 0) : undefined,
     order: order(sp),
     nodes: sp ? [...sp.nodes.values()].filter((n) => !n.vacated)
-      .map((n) => ({ id: n.id, node: n.node, label: n.label, after: n.afterId, moved: n.moved ? 1 : 0, names: [...n.names].filter((x) => x !== n.node).sort() }))
+      .map((n) => ({ id: n.id, node: n.node, label: n.label, after: n.afterId, via: n.via, names: [...n.names].filter((x) => x !== n.node).sort() }))
       .sort((a, b) => (a.id < b.id ? -1 : 1)) : [],
     overwrites: st.overwrites.map((o) => JSON.stringify([o.point, o.lost, o.kept, o.hlc])).sort(),
     conflicts: [...st.conflicts.entries()].map(([id, c]) => ({ id, kind: c.kind, status: c.status, against: c.against }))

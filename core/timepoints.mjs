@@ -8,11 +8,18 @@
 // 插入：在錨點目前所在的節點底下建新節點。移除：節點標 vacated、id 清空。
 // 移動：舊節點標 vacated，在新錨點底下建新節點（鍵取這筆移動操作），label 帶過去。
 //   move_time_point 帶 fromNode（寫入當下該點所在的節點）；套用時它指的不是這個點目前的位置，就是另一台動過它，擱置。
-// 節點識別換了、位置其實沒被改的情形，用別名表 tp_alias 記「alias 這個識別現在由 node 代表」：
-//   - 兩台各自插入內容相同的同一個點（視為同一筆）：後到那筆的節點識別指向既有節點。
-//     既有節點是移動出來的就不記（現在的位置是那次移動擺的，不是插入）。
-//   - 整份清單覆寫會重建全部節點：前一項沒變的點，舊節點識別（連同原有的別名）指向新節點；前一項變了的點不記。
-//   - 用過增量操作之後生效的整份清單：現有的點順序沒變，這份清單裡的位置（操作 id:序號）指向現有節點。
+//   原則：寧可誤報（多一筆待決定的衝突），不可漏報（沒看過別人的擺放卻靜默生效）。
+// 別名表 tp_alias 只記一種：兩台各自插入內容相同的同一個點（設計 5.1 視為同一筆），後到那筆的節點識別指向既有節點。
+//   既有節點是移動或整份清單擺的就不記（寫後到那筆插入的人沒看過那次擺放）。
+// 整份清單不記任何別名：
+//   - 還沒用過增量操作、清單的 id 順序跟目前完全相同：節點不動（沒有人動位置），只照整份覆寫的規則更新 label。
+//   - 還沒用過增量操作、其他任何清單：全部節點重建，這個空間原有的別名刪掉。
+//   - 用過增量操作之後生效的清單：現有的點節點不動，只替多出來的點建節點。
+// 保守誤報（位置其實沒被別人改、移動仍被擱置成 time_point_moved，作者在待決定清單選一次就好）：
+//   1. 任何內容不同的整份覆寫之後，帶覆寫前節點的移動（哪怕那個點的前後都沒變）。
+//   2. 只看過自己那份清單的裝置，帶「清單操作 id:序號」移動，而合併後那份清單排在增量操作之後（它沒有重建節點）。
+//   3. 三台競爭：一台插入、沒被看到的另一台移除、第三台的相同插入重新建立；看過兩筆插入的裝置帶的是第一筆的節點。
+//   4. 同一台連續移動同一點，前一筆合併後被擱置，後一筆帶的是前一筆的節點。
 //   移除再插入會建新節點，舊識別與舊別名都指不到它（不同世代）；移走再移回也是新節點（ABA 照樣擋）。
 // 每次變動後把有序的 id 陣列寫回 spaces.chapters_json，現有只讀這一欄的程式照常運作。
 //
@@ -151,12 +158,13 @@ function liveNode(db, space, id) {
   return get(db, 'SELECT * FROM time_points WHERE space = ? AND id = ? AND vacated = 0', nul(space), nul(id));
 }
 
-function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx, moved = 0 }) {
+// via：這個節點是哪種操作擺的。'list' 整份清單、'insert' 插入、'move' 移動（含改採後到者而重跑的插入）。
+function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx, via = 'list' }) {
   const node = `${op.id}:${idx}`;
-  run(db, `INSERT INTO time_points(node, space, id, label, label_hlc, after_node, after_id, c_hlc, c_dev, c_op, c_idx, vacated, moved)
+  run(db, `INSERT INTO time_points(node, space, id, label, label_hlc, after_node, after_id, c_hlc, c_dev, c_op, c_idx, vacated, via)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?)`,
   node, nul(space), id, nul(label), nul(labelHlc), nul(afterNode), nul(afterId),
-  String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx, moved);
+  String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx, via);
   return node;
 }
 
@@ -193,10 +201,10 @@ function isNewestSibling(db, space, afterNode, op, idx) {
 }
 
 // 在 anchor（節點列，或 null 表示最前）底下建新節點，回傳新的有序 id 陣列。ids 是建之前的清單（不含這個 id）。
-function placeNode(db, op, space, { id, label, labelHlc, anchor, afterId, idx, moved }, ids) {
+function placeNode(db, op, space, { id, label, labelHlc, anchor, afterId, idx, via }, ids) {
   const at = anchor ? ids.indexOf(anchor.id) + 1 : 0;
   const fast = isNewestSibling(db, space, anchor?.node ?? null, op, idx) && (!anchor || at > 0);
-  addNode(db, op, { space, id, label, labelHlc, afterNode: anchor?.node ?? null, afterId, idx, moved });
+  addNode(db, op, { space, id, label, labelHlc, afterNode: anchor?.node ?? null, afterId, idx, via });
   if (!fast) return orderedIds(db, space);
   const out = ids.slice();
   out.splice(at, 0, id);
@@ -261,29 +269,27 @@ export function normalizeList(items, { objects = false } = {}) {
   return { points, regular };
 }
 
-// 整份覆寫：刪掉該空間所有節點，照清單重建，寫回 chapters_json。
-// 前一項跟覆寫前一樣的點，位置沒被這份清單改掉：舊節點識別與它原有的別名改指向新節點，是否移動過也帶過去。
+// 整份覆寫，寫回 chapters_json。
+// 清單的 id 順序跟目前完全相同：沒有人動位置，節點不動，label 照整份覆寫的規則直接換成這份清單的。
+// 其他情況：刪掉該空間所有節點與別名，照清單重建。
 export function seedList(db, op, items) {
   const { points, regular } = normalizeList(items, { objects: isV2(op) });
   const space = nul(op.space);
-  const before = new Map(); // id → 覆寫前的前一項
-  orderedIds(db, space).forEach((id, i, ids) => before.set(id, i ? ids[i - 1] : null));
-  const old = new Map(all(db, 'SELECT id, node, moved FROM time_points WHERE space IS ? AND vacated = 0', space).map((r) => [r.id, r]));
-  const aliases = all(db, 'SELECT alias, node FROM tp_alias WHERE space IS ?', space);
-  run(db, 'DELETE FROM time_points WHERE space IS ?', space);
-  run(db, 'DELETE FROM tp_alias WHERE space IS ?', space);
-  const kept = new Map(); // 舊節點 → 新節點
-  let prev = null;
-  points.forEach((p, i) => {
-    const was = old.get(p.id);
-    const same = was !== undefined && before.get(p.id) === (prev?.id ?? null);
-    const node = addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc,
-      afterNode: prev?.node ?? null, afterId: prev?.id ?? null, idx: i, moved: same ? was.moved : 0 });
-    if (same) kept.set(was.node, node);
-    prev = { node, id: p.id };
-  });
-  for (const a of aliases) if (kept.has(a.node)) addAlias(db, space, a.alias, kept.get(a.node));
-  for (const [from, to] of kept) addAlias(db, space, from, to);
+  const cur = orderedIds(db, space);
+  if (cur.length === points.length && cur.every((id, i) => id === points[i].id)) {
+    for (const p of points) {
+      run(db, 'UPDATE time_points SET label = ?, label_hlc = ? WHERE space IS ? AND id = ? AND vacated = 0', nul(p.label), nul(op.hlc), space, p.id);
+    }
+  } else {
+    run(db, 'DELETE FROM time_points WHERE space IS ?', space);
+    run(db, 'DELETE FROM tp_alias WHERE space IS ?', space);
+    let prev = null;
+    points.forEach((p, i) => {
+      const node = addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc,
+        afterNode: prev?.node ?? null, afterId: prev?.id ?? null, idx: i });
+      prev = { node, id: p.id };
+    });
+  }
   writeCache(db, space, regular ? points.map((p) => p.id) : items);
 }
 
@@ -320,10 +326,7 @@ export function applyList(db, op, items) {
   let added = false;
   points.forEach((p, i) => {
     if (have.has(p.id)) {
-      // 順序沒變：這份清單再確認了一次它的位置。只看得到這份清單的裝置會帶「操作 id:序號」當 fromNode
-      const node = liveNode(db, space, p.id);
-      addAlias(db, space, `${op.id}:${i}`, node.node);
-      if (p.explicit) setLabel(db, op, node, p.label);
+      if (p.explicit) setLabel(db, op, liveNode(db, space, p.id), p.label);
       return;
     }
     const prev = i > 0 ? points[i - 1].id : null;
@@ -369,7 +372,7 @@ function relocate(db, op, sp, node, after) {
   let bad;
   try {
     vacate(db, node);
-    next = placeNode(db, op, sp.id, { id: node.id, label: node.label, labelHlc: node.label_hlc, anchor, afterId: after, idx: 0, moved: 1 }, ids);
+    next = placeNode(db, op, sp.id, { id: node.id, label: node.label, labelHlc: node.label_hlc, anchor, afterId: after, idx: 0, via: 'move' }, ids);
     bad = orderViolation(db, sp.id, next, node.id);
     if (bad) db.exec('ROLLBACK TO tp_move');
   } catch (e) {
@@ -394,8 +397,9 @@ function insertTimePoint(db, op, opts = {}) {
   if (cur) {
     // 同一個 id 被兩台各自插入：label 與錨點都相同視為同一筆
     if (cur.label === label && cur.after_id === after) {
-      // 這台之後的移動會帶自己這筆插入的節點識別：記成既有節點的別名。既有節點是移動出來的就不記。
-      if (!cur.moved) addAlias(db, sp.id, `${op.id}:0`, cur.node);
+      // 這台之後的移動會帶自己這筆插入的節點識別：記成既有節點的別名。
+      // 只有既有節點也是插入擺的才記：移動擺的、整份清單擺的都不記（寫這筆插入的人沒看過那次擺放）。
+      if (cur.via === 'insert') addAlias(db, sp.id, `${op.id}:0`, cur.node);
       return finish(db, sp, null);
     }
     if (!opts.retry) return holdOp(db, op, 'time_point_clash', cur.c_op, `時間點 ${id} 已經存在，label 或位置不同`);
@@ -413,7 +417,7 @@ function insertTimePoint(db, op, opts = {}) {
     anchor = liveNode(db, sp.id, after);
     if (!anchor) return holdOp(db, op, 'time_point_violation', null, `插入的錨點不存在：${after}`);
   }
-  const next = placeNode(db, op, sp.id, { id, label, labelHlc: op.hlc, anchor, afterId: after, idx: 0 }, currentIds(db, sp));
+  const next = placeNode(db, op, sp.id, { id, label, labelHlc: op.hlc, anchor, afterId: after, idx: 0, via: 'insert' }, currentIds(db, sp));
   return finish(db, sp, next);
 }
 
