@@ -12,6 +12,7 @@ import { REF_KINDS } from '../../core/query.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival, dumpDb } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('refs-');
@@ -312,7 +313,7 @@ test('不認得的引用種類：開庫正常、其他操作不受影響、整�
   fs.mkdirSync(cfg.opsDir, { recursive: true });
   fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), [...baseOps(), ...tail].map((o) => JSON.stringify(o)).join('\n') + '\n');
   let s = openStore(cfg);
-  assert.deepEqual(s.listConflicts('s1', { status: 'pending' }).map((c) => c.kind),
+  assert.deepEqual(s.listConflicts('s1', { status: 'pending', audiences: everyone(s) }).map((c) => c.kind),
     ['fact_kind_unknown', 'fact_kind_unknown', 'fact_kind_unknown', 'fact_ref_held', 'fact_ref_held']);
   const mine = s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
   assert.equal(s.getEntity('s1', 'e1', { audiences: ['public'] }).activeFacts.length, 2);
@@ -322,7 +323,7 @@ test('不認得的引用種類：開庫正常、其他操作不受影響、整�
     s = openStore(cfg);
     // 重播時那兩筆照常生效，原本跟著擱置的（引用它、取代它的）也在同一次重播裡照常生效；打錯字的還在待決定
     assert.deepEqual(s.db.prepare('SELECT id FROM facts ORDER BY id').all().map((r) => r.id).sort(), ['f1', 'f2', 'f4', 'f5', 'f6', mine].sort());
-    assert.deepEqual(s.listConflicts('s1').map((c) => [c.conflictId, c.kind, c.status]), [[typo.id, 'fact_kind_unknown', 'pending']]);
+    assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }).map((c) => [c.conflictId, c.kind, c.status]), [[typo.id, 'fact_kind_unknown', 'pending']]);
     assert.deepEqual(s.db.prepare("SELECT subject_kind, object_kind, object_ref, superseded_by FROM facts WHERE id IN ('f1', 'f2', 'f4') ORDER BY id").all().map((r) => Object.values(r)),
       [['entity', 'demo', '圖一', 'f6'], ['demo', 'text', null, null], ['entity', 'fact', 'f1', null]]);
     const again = dumpDb(s.db);
@@ -336,7 +337,7 @@ test('不認得的引用種類：開庫正常、其他操作不受影響、整�
   // 登記拿掉（等於換回舊版程式）：重開又重播，那兩筆回到待決定，其他資料還在
   s = openStore(cfg);
   assert.deepEqual(s.db.prepare('SELECT id FROM facts ORDER BY id').all().map((r) => r.id).sort(), ['f5', mine].sort());
-  assert.equal(s.listConflicts('s1', { status: 'pending' }).length, 5);
+  assert.equal(s.listConflicts('s1', { status: 'pending', audiences: everyone(s) }).length, 5);
   s.close();
 });
 
@@ -681,7 +682,7 @@ test('保留先到者跨重播有效：不認得的種類被決定不採用，�
   s.resolveConflict('s1', f1.id, 'keep_first'); // 真的 Store 寫的決議
   const decision = lastOp(s);
   const state = () => [s.db.prepare('SELECT id, valid_to, superseded_by FROM facts ORDER BY id').all().map((r) => Object.values(r)),
-    s.listConflicts('s1').map((c) => [c.conflictId, c.kind, c.status, c.resolution])];
+    s.listConflicts('s1', { audiences: everyone(s) }).map((c) => [c.conflictId, c.kind, c.status, c.resolution])];
   assert.deepEqual(state(), [[['f0', null, null]], [[f1.id, 'fact_kind_unknown', 'resolved', 'keep_first']]]);
   s.close();
   REF_KINDS.demo = { exists: () => true, label: (db, id) => `示範圖（${id}）`, asSubject: true };
@@ -813,7 +814,7 @@ test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版�
     for (const e of ['e1', 'e2']) assert.deepEqual(b.getEntity('s1', e, { audiences: ['public'] }).activeFacts, []);
     // search 回傳的是陣列（每筆有 kind、id）：撤回之後一筆都不該有（對照：撤回之前查得到 f2，見上面）
     assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }), []);
-    assert.deepEqual(b.listConflicts('s1', { status: 'pending' }).map((c) => c.conflictId).sort(), heldIds);
+    assert.deepEqual(b.listConflicts('s1', { status: 'pending', audiences: everyone(b) }).map((c) => c.conflictId).sort(), heldIds);
     assert.equal(b.db.prepare("SELECT COUNT(*) AS n FROM facts f WHERE f.object_kind = 'fact' AND NOT EXISTS (SELECT 1 FROM facts g WHERE g.id = f.object_ref)").get().n, 0);
     b.close();
     // 對照：沒有決議時（B 的程式），整條鏈照常生效，一筆衝突都沒有

@@ -10,6 +10,7 @@ import { OP_VERSION } from '../../core/apply.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
 import { oldCore as loadOld } from './helpers/old-core.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const OLD = 'f045fce';
 const oldCore = () => loadOld(OLD);
@@ -63,7 +64,7 @@ test('codex 重現：before 指向被擱置的插入。新版擱置 q；舊程�
   const q3 = ins('q', 't5', 23, 'B', { before: 'x' }, 3);
   // 新版：q 連鎖擱置
   const s = openStore(cfgWith([...baseOps(), xA, xB, q3]));
-  assert.deepEqual(s.listConflicts('s1').map((c) => [c.conflictId, c.kind]).sort(), [[xB.id, 'time_point_clash'], [q3.id, 'time_point_ref_held']]);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }).map((c) => [c.conflictId, c.kind]).sort(), [[xB.id, 'time_point_clash'], [q3.id, 'time_point_ref_held']]);
   assert.equal(s.listTimePoints('s1').some((p) => p.id === 'q'), false);
   s.close();
   // 舊程式：停下
@@ -83,7 +84,7 @@ test('codex 重現：afterUnit 指向被擱置的單位建立。新版擱置；�
   const v = mkOp('create_unit', { unitId: 'v', parent: 'w', parentGen: w.id, kind: '章', title: '丙', ord: 'h', afterUnit: 'u', afterUnitGen: uB.id }, 22, { dev: 'B', v: 3 });
   const ops = [...baseOps(), w, uA, uB, v];
   const s = openStore(cfgWith(ops));
-  assert.deepEqual(s.listConflicts('s1').map((c) => [c.conflictId, c.kind]).sort(), [[uB.id, 'unit_clash'], [v.id, 'unit_ref_held']].sort());
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }).map((c) => [c.conflictId, c.kind]).sort(), [[uB.id, 'unit_clash'], [v.id, 'unit_ref_held']].sort());
   s.close();
   assert.throws(() => old.openStore(cfgWith(ops)), (e) => e instanceof old.UnsupportedOpError && e.opId === v.id);
 });

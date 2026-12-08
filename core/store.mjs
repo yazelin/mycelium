@@ -1011,14 +1011,6 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     // 列出待決定的衝突（可依 status 篩選：pending、resolved）。兩邊的資料都還在，由作者選。
-    listConflicts(space, { status } = {}) {
-      if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
-      const rows = all_(`SELECT * FROM conflicts WHERE space = ? ${status ? 'AND status = ?' : ''} ORDER BY hlc, id`,
-        ...(status ? [space ?? null, status] : [space ?? null]));
-      return rows.map((r) => ({ conflictId: r.id, kind: r.kind, heldOp: r.held_op, against: r.against,
-        detail: r.detail, status: r.status, resolution: r.resolution, hlc: r.hlc }));
-    },
-
     // choice：keep_first（保留先到者）、take_second（改採後到者）、keep_both（兩者都留，只有部分種類支援）。
     // 選了之後若衝突的條件仍成立（例如錨點還是不存在），衝突會維持 pending。
     resolveConflict(space, conflictId, choice) {

@@ -9,6 +9,7 @@ import { holdOp, RESOLVERS, opVersion, V2_FIELDS } from '../../core/registry.mjs
 import { openStore } from '../../core/store.mjs';
 import { mkOp, baseOps, dumpDb, threeWay, assertThreeWay } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('conflicts-');
@@ -53,7 +54,7 @@ test('holdOp：id 與 held_op 等於操作 id，記下 against、detail、space�
   const rows = db.prepare('SELECT * FROM conflicts').all();
   assert.equal(rows.length, 1);
   assert.deepEqual({ ...rows[0] }, { id: held.id, space: 's1', kind: 'demo_kind', held_op: held.id, held_json: JSON.stringify(held),
-    against: 'op-A-0002', detail: '說明', status: 'pending', resolution: null, hlc: held.hlc, ref_kind: null, ref_id: null });
+    against: 'op-A-0002', detail: '說明', status: 'pending', resolution: null, hlc: held.hlc, ref_kind: null, ref_id: null, facts_json: '[]' });
 });
 
 test('預設的 take_second：重新套用被擱置的操作，成功才 resolved', () => {
@@ -126,7 +127,7 @@ test('Review Focus 1：格式 3 的資料庫把新操作記成已處理，升級
   const { cfg, held } = oldProgramSkipped(t, 3);
   const s = openStore(cfg);
   assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 4);
-  assert.deepEqual(s.listConflicts('s1').map((c) => [c.conflictId, c.status]), [[held.id, 'pending']]);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }).map((c) => [c.conflictId, c.status]), [[held.id, 'pending']]);
   assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM applied').get().n, s.oplog.readAll().length);
   s.close();
 });
@@ -161,7 +162,7 @@ test('Review Focus 1 對照：版本號沒變、表都在時 applied 說已處�
     against TEXT, detail TEXT, status TEXT, resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT)`);
   db.close();
   const s = openStore(cfg);
-  assert.deepEqual(s.listConflicts('s1'), []);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }), []);
   s.close();
 });
 
@@ -212,17 +213,17 @@ test('Store.listConflicts／resolveConflict：欄位、篩選、找不到與已�
   s.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1'] });
   const e1 = s.upsertEntity('s1', { type: 'person', name: '甲' }).entityId;
   const held = s._emit('demo_hold', 's1', { entityId: e1, field: 'name', value: '甲二', against: 'op-X' });
-  const [c] = s.listConflicts('s1', { status: 'pending' });
+  const [c] = s.listConflicts('s1', { status: 'pending', audiences: everyone(s) });
   assert.deepEqual(c, { conflictId: held.id, kind: 'demo_kind', heldOp: held.id, against: 'op-X', detail: '示範',
-    status: 'pending', resolution: null, hlc: held.hlc });
-  assert.deepEqual(s.listConflicts('s1', { status: 'resolved' }), []);
-  assert.deepEqual(s.listConflicts('別的空間'), []);
-  assert.throws(() => s.listConflicts('s1', { status: 'x' }), /未知的衝突狀態/);
+    status: 'pending', resolution: null, hlc: held.hlc, facts: [], hiddenFacts: 0 });
+  assert.deepEqual(s.listConflicts('s1', { status: 'resolved', audiences: everyone(s) }), []);
+  assert.deepEqual(s.listConflicts('別的空間', { audiences: everyone(s) }), []);
+  assert.throws(() => s.listConflicts('s1', { status: 'x', audiences: everyone(s) }), /未知的衝突狀態/);
   assert.throws(() => s.resolveConflict('s1', 'none', 'keep_first'), /找不到衝突/);
   assert.throws(() => s.resolveConflict('別的空間', held.id, 'keep_first'), /找不到衝突/);
   assert.throws(() => s.resolveConflict('s1', held.id, 'maybe'), /未知的衝突選擇/);
   s.resolveConflict('s1', held.id, 'keep_first');
-  assert.equal(s.listConflicts('s1', { status: 'resolved' })[0].resolution, 'keep_first');
+  assert.equal(s.listConflicts('s1', { status: 'resolved', audiences: everyone(s) })[0].resolution, 'keep_first');
   assert.throws(() => s.resolveConflict('s1', held.id, 'keep_first'), /已經解決/);
   // 被拒的呼叫沒有留下操作
   assert.equal(s.oplog.readAll().filter((o) => o.type === 'resolve_conflict').length, 1);

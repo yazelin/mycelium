@@ -199,7 +199,7 @@ test('負控制：少一筆 invalidate，快照就不同', () => {
   - `keep_first`：標 `resolved`。
   - 其他：有 `RESOLVERS[kind]` 就交給它；沒有的話 `take_second` 的預設做法是用 `{ retry: true }` 重新呼叫被擱置操作的處理函式，回傳不是 `'held'` 才標 `resolved`，否則維持 `pending`。`keep_both` 沒有專屬處理就維持 `pending`。
 - Produces（`core/store.mjs`）：`emit` 產生的操作在 `opVersion(type, data) === 2` 時帶 `v: 2`，否則不帶 `v`。新方法：
-  - `listConflicts(space, { status } = {}): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc }>`
+  - `listConflicts(space, { status, audiences }): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc, facts, hiddenFacts }>`（7b 第三輪 5：audiences 必填；衝突記結構化的相關事實 `conflicts.facts_json`，看不到的不列在 facts、說明裡換成「（看不到的事實）」，相關事實全看不到的衝突不列）
   - `resolveConflict(space, conflictId, choice): void`，找不到或不是 `pending` 丟錯。
 - Produces（`core/mcp.mjs`）：工具 `list_conflicts`、`resolve_conflict`。
 - Produces（`tests/core/helpers/threeway.mjs`）：
@@ -1114,7 +1114,7 @@ test('1a 同步矩陣：兩台離線各做一件，同步後兩台的資料表�
     // a 用對話來源定案 F1；b 用 proposed 更正 F1。a、b 各自 supersede F2（時間點都用「二」）。a 再匯入三行的一小批。
     await syncBoth(a, b, order);              // 依 order 決定誰先 sync，來回到兩邊都沒有新操作
     assert.equal(S(snap4(a)), S(snap4(b)));   // snap4：helpers/threeway.mjs 的 dumpDb
-    assert.equal(a.listConflicts(SP, { status: 'pending' }).length, 2);   // 定案對更正一筆、各自取代一筆
+    assert.equal(a.listConflicts(SP, { status: 'pending', audiences: ['public'] }).length, 2);   // 定案對更正一筆、各自取代一筆
     rebuild(a);
     assert.equal(S(snap4(a)), S(snap4(b)));
   }

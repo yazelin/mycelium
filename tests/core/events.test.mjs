@@ -810,3 +810,35 @@ test('第三輪 4：cacheProblems 抓得到版本 2 建立、沒有任何事件�
   bad.spaces[0].chapters_json = JSON.stringify(JSON.parse(bad.spaces[0].chapters_json).filter((c) => c !== 't8'));
   assert.ok(cacheProblems(bad).some((p) => /own_valid_to 是 t8，不在清單裡/.test(p)), JSON.stringify(cacheProblems(bad)));
 });
+
+// ---- 第三輪 5：衝突清單照可見範圍 ----
+test('第三輪 5：listConflicts 要帶 audiences；相關事實全看不到的不列、部分看不到的在說明換成「（看不到的事實）」；衝突帶結構化的相關事實', (t) => {
+  quiet(t);
+  const P = 'person:e1';
+  const old = mkOp('remember', { factId: 'private-old', subjectId: 'e1', predicate: '住在', objectText: '密室', validFrom: 't0', audience: P }, 10);
+  const pv = (factId, at, k, dev, aud = P) => mkOp('remember', { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: aud,
+    validFrom: at, validFromGen: seedNode(at), supersedes: ['private-old'], supersedesGen: ['op-A-0010'] }, k, { dev, v: 2 });
+  // 公開的舊事實、公開的先到者、私下的後到者
+  const pub = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '持有', objectText: '鑰匙', validFrom: 't0', audience: 'public' }, 11);
+  const pubSup = (factId, at, k, dev, aud) => mkOp('remember', { factId, subjectId: 'e1', predicate: '持有', object: { kind: 'text', text: factId }, audience: aud,
+    validFrom: at, validFromGen: seedNode(at), supersedes: ['f0'], supersedesGen: ['op-A-0011'] }, k, { dev, v: 2 });
+  // 私下事實被版本 2 的整份清單倒置（說明裡會出現它的 id，衝突本身沒有相關事實）
+  const pr = mkOp('remember', { factId: 'p-range', subjectId: 'e1', predicate: '在', objectText: '某處', validFrom: 't2', validTo: 't3', audience: P }, 12);
+  const list = mkOp('set_chapters', { chapters: ['t0', 't1', 't3', 't2', 't4', 't5', 't6', 't7', 't8', 't9', 't10'] }, 40, { dev: 'C', v: 2 });
+  const s = storeWithOps([...baseOps(), old, pub, pr, pv('private-first', 't2', 20, 'A'), pv('private-second', 't3', 21, 'B'),
+    pubSup('pa', 't2', 22, 'A', 'public'), pubSup('pb', 't3', 23, 'B', P), list]);
+  assert.throws(() => s.listConflicts('s1'), /audiences|可見範圍/);
+  const allIds = s.listConflicts('s1', { audiences: ['public', P] });
+  assert.deepEqual(allIds.map((c) => c.conflictId), ['op-B-0021', 'op-B-0023', 'op-C-0040']);
+  assert.deepEqual(allIds[0].facts, ['private-old', 'private-first', 'private-second']);
+  assert.match(allIds[0].detail, /private-old/);
+  const pubView = s.listConflicts('s1', { audiences: ['public'] });
+  assert.deepEqual(pubView.map((c) => c.conflictId), ['op-B-0023', 'op-C-0040']);
+  const j = JSON.stringify(pubView);
+  for (const secret of ['private-', 'pb', 'p-range']) assert.ok(!j.includes(secret), `公開範圍看得到 ${secret}：${j}`);
+  assert.deepEqual(pubView[0].facts, ['f0', 'pa']);
+  assert.equal(pubView[0].hiddenFacts, 1);
+  assert.match(pubView[0].detail, /（看不到的事實）/);
+  assert.match(pubView[1].detail, /（看不到的事實）/);
+  s.close();
+});

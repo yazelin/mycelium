@@ -14,6 +14,7 @@ import { pointRefs } from '../../core/timepoints.mjs';
 import { unitOrder, workOf, workChain } from '../../core/units.mjs';
 import { mkOp, baseOps, assertThreeWay, dumpDb } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('units-');
@@ -694,7 +695,7 @@ test('Store：updateUnit 只寫有變的欄位；兩端一起改時中間不會�
   const u = s.listUnits('s1', { parent: w })[0];
   assert.deepEqual([u.title, u.kind, u.status, u.source, u.present, u.timeFrom, u.timeTo], ['第一章（改）', '場', '完稿', '原作第一卷', [], 't3', 't3']);
   assert.ok(s.oplog.readAll().filter((o) => o.type === 'update_unit').every((o) => o.v === 2));
-  assert.deepEqual(s.listConflicts('s1'), []);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }), []);
   const n = s.oplog.readAll().length;
   assert.throws(() => s.updateUnit('s1', c, { timeFrom: 't4' }), /時間範圍不對.*晚於/);
   assert.throws(() => s.updateUnit('s1', c, { timeTo: 't2' }), /時間範圍不對.*晚於/);
@@ -733,7 +734,7 @@ test('Store：moveUnit 換上層、調順序；成環、移動作品、不存在
   assert.ok(moves.every((o) => o.v === (o.data.afterUnit !== undefined ? 3 : 2) && typeof o.data.fromPlaced === 'string'));
   assert.deepEqual(moves.map((o) => [o.data.parent, o.data.fromParent]), [['w', 'w'], ['w', 'w'], ['w', 'w'], ['乙卷', '甲卷'], ['乙卷', 'w']]);
   assert.equal(moves[1].data.fromPlaced, moves[0].id);
-  assert.deepEqual(s.listConflicts('s1'), []);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }), []);
   const n = s.oplog.readAll().length;
   s.moveUnit('s1', '丙卷', { after: null }); // 已經在乙卷底下最前
   s.moveUnit('s1', '章', { after: '丙卷' }); // 已經緊接在丙卷之後
@@ -757,7 +758,7 @@ test('Store：moveUnit 換上層、調順序；成環、移動作品、不存在
   s.moveUnit('s1', w2, {}); // 已經在最後
   assert.equal(s.oplog.readAll().length, n2);
   assert.throws(() => s.moveUnit('s1', w2, { parent: w }), /作品/);
-  assert.deepEqual(s.listConflicts('s1'), []);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }), []);
   s.close();
 });
 

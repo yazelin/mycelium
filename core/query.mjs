@@ -408,6 +408,51 @@ export function listEvents(store, space, factId, { audiences } = {}) {
   });
 }
 
+// 衝突清單（7b 第三輪 5）：audiences 必填，跟查事實同一套可見範圍。
+//   相關事實（conflicts.facts_json）逐一判斷看不看得到：有資料列看它的 audience；沒有資料列、是這筆被擱置的操作要建立的事實，
+//   看操作寫的 audience；其餘（從來不存在的 id）沒有內容可洩漏，算看得到。
+//   相關事實都看不到的衝突不列；部分看不到的，facts 只列看得到的、hiddenFacts 記數量，說明裡看不到的事實 id
+//   （含說明裡提到、但不在相關事實裡的這個空間的事實）換成「（看不到的事實）」，against 指向看不到的事實（或對象看不到的事件）時清成 null。
+const HIDDEN_FACT = '（看不到的事實）';
+export function listConflicts(store, space, { status, audiences } = {}) {
+  if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
+  const isVisible = visibility(store, audiences, 'listConflicts');
+  const rows = all(store, `SELECT * FROM conflicts WHERE space = ? ${status ? 'AND status = ?' : ''} ORDER BY hlc, id`,
+    ...(status ? [space ?? null, status] : [space ?? null]));
+  const out = [];
+  for (const r of rows) {
+    let held = {};
+    try { held = JSON.parse(r.held_json ?? '{}'); } catch { held = {}; }
+    const own = held.type === 'supersede' ? held.data?.fact : held.type === 'remember' ? held.data : null;
+    const seen = (id) => {
+      const f = get(store, 'SELECT audience FROM facts WHERE id = ?', id);
+      if (f) return isVisible(f);
+      if (own && own.factId === id) return isVisible({ audience: own.audience });
+      return true;
+    };
+    let related = [];
+    try { related = JSON.parse(r.facts_json ?? '[]'); } catch { related = []; }
+    const visible = related.filter(seen);
+    if (related.length && !visible.length) continue;
+    const hide = new Set(related.filter((id) => !visible.includes(id)));
+    const text = r.detail ?? '';
+    for (const f of all(store, 'SELECT id, audience FROM facts WHERE space = ? AND instr(?, id) > 0', space ?? null, text)) {
+      if (!isVisible(f)) hide.add(f.id);
+    }
+    let detail = r.detail;
+    for (const id of [...hide].sort((a, b) => b.length - a.length)) if (detail) detail = detail.split(id).join(HIDDEN_FACT);
+    let against = r.against;
+    if (against != null) {
+      if (hide.has(against) || (get(store, 'SELECT 1 AS x FROM facts WHERE id = ?', against) && !seen(against))) against = null;
+      const e = against != null ? get(store, 'SELECT fact_id, by_fact FROM fact_events WHERE id = ?', against) : null;
+      if (e && [e.fact_id, e.by_fact].some((id) => id != null && !seen(id))) against = null;
+    }
+    out.push({ conflictId: r.id, kind: r.kind, heldOp: r.held_op, against, detail, status: r.status, resolution: r.resolution, hlc: r.hlc,
+      facts: visible, hiddenFacts: related.length - visible.length });
+  }
+  return out;
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -417,5 +462,6 @@ export function attachQueries(store) {
   store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
   store.getUnit = (space, id, opts) => getUnit(memoized(store), space, id, opts);
   store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
+  store.listConflicts = (space, opts) => listConflicts(memoized(store), space, opts);
   return store;
 }

@@ -107,8 +107,9 @@ export const TOOLS = [
   },
   {
     name: 'list_conflicts',
-    description: '列出待決定的衝突（兩台裝置各自合法、合併後違規的操作；後到者被擱置、兩邊資料都還在）。status 可給 pending 或 resolved；不給就全列。要給使用者看過再用 resolve_conflict 決定。',
-    inputSchema: obj({ space, status: { ...S, description: 'pending 或 resolved（可省）' } }, ['space']),
+    description: '列出待決定的衝突（兩台裝置各自合法、合併後違規的操作；後到者被擱置、兩邊資料都還在）。status 可給 pending 或 resolved；不給就全列。要給使用者看過再用 resolve_conflict 決定。'
+      + `facts 是看得到的相關事實，hiddenFacts 是看不到的數量；說明裡看不到的事實寫成「（看不到的事實）」，相關事實全看不到的衝突不列。${AUD_READ}`,
+    inputSchema: obj({ space, status: { ...S, description: 'pending 或 resolved（可省）' }, audiences }, ['space', 'audiences']),
     run: (st, a) => st.listConflicts(a.space, a),
   },
   {

@@ -35,11 +35,38 @@ export function opVersion(type, data) {
 // 衝突紀錄另外記下被擱置的操作原本要建立的對象（ref_kind、ref_id），有索引：查「這個 id 有沒有寫入沒生效」不必逐筆解析 held_json。
 export function holdOp(db, op, kind, against = null, detail = null) {
   const [refKind, refId] = HELD_TARGET[op.type]?.(op.data ?? {}) ?? [null, null];
-  db.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, resolution, hlc, ref_kind, ref_id)
-    VALUES (?,?,?,?,?,?,?,'pending',NULL,?,?,?)`)
+  db.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, resolution, hlc, ref_kind, ref_id, facts_json)
+    VALUES (?,?,?,?,?,?,?,'pending',NULL,?,?,?,?)`)
     .run(op.id, nul(op.space), kind, op.id, JSON.stringify(op), nul(against), nul(detail), nul(op.hlc),
-      typeof refId === 'string' ? refKind : null, typeof refId === 'string' ? refId : null);
+      typeof refId === 'string' ? refKind : null, typeof refId === 'string' ? refId : null, JSON.stringify(relatedFacts(db, op, against)));
   return 'held';
+}
+
+// 衝突的相關事實（7b 第三輪 5：結構化，列衝突時照可見範圍過濾）：擋住它的那一筆（事實，或事件的對象與新事實），
+// 再來是這筆操作引用的事實（要取代、要失效、客體、by），最後是這筆操作要建立的新事實。依序去重。
+export function relatedFacts(db, op, against) {
+  const d = op.data ?? {};
+  const out = [];
+  const add = (id) => { if (typeof id === 'string' && id !== '' && !out.includes(id)) out.push(id); };
+  if (typeof against === 'string' && against !== '') {
+    if (db.prepare('SELECT 1 AS x FROM facts WHERE id = ?').get(against)) add(against);
+    const e = db.prepare('SELECT fact_id, by_fact FROM fact_events WHERE id = ?').get(against);
+    if (e) { add(e.fact_id); add(e.by_fact); }
+  }
+  const objFact = (x) => (x?.object?.kind === 'fact' ? x.object.id : x?.objectFact);
+  if (op.type === 'remember') {
+    for (const id of Array.isArray(d.supersedes) ? d.supersedes : []) add(id);
+    add(objFact(d));
+    add(d.factId);
+  } else if (op.type === 'supersede') {
+    add(d.oldFactId);
+    add(objFact(d.fact));
+    add(d.fact?.factId);
+  } else if (op.type === 'invalidate') {
+    add(d.factId);
+    add(d.by);
+  }
+  return out;
 }
 
 // 會建立「之後能被別的操作用 id 引用」的對象的操作類型：type → (data) => [對象種類, id]。

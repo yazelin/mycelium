@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS overwrites(
 -- 引用那個對象的操作靠它查「上游有沒有生效」（registry.mjs 的 heldWrite）。
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
-  status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT);
+  status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT, facts_json TEXT);
 -- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；created_op 是建立身分（讓它生效的那筆建立操作的 id）；
 -- placed_op 是目前這個位置是哪一筆操作擺的（建立操作或移動操作的 id）。見 units.mjs。
 -- created_ord 是那筆建立寫的排序鍵（ord 之後會被移動改掉）。

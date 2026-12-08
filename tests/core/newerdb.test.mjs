@@ -11,6 +11,7 @@ import { openDb, SCHEMA_VERSION, NewerDbError, _hooks } from '../../core/sqlite.
 import { openStore, catchUp, replayOp } from '../../core/store.mjs';
 import { rebuild } from '../../core/sync.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const BIN = path.resolve('bin/mycelium.mjs');
 const tmp = () => mkTmp('newerdb-');
@@ -71,7 +72,7 @@ const READ_CALLS = (i) => ({
   listSpaces: (s) => s.listSpaces(),
   findByHandle: (s) => s.findByHandle('demo', null, 'x'),
   listMerges: (s) => s.listMerges('demo'),
-  listConflicts: (s) => s.listConflicts('demo'),
+  listConflicts: (s) => s.listConflicts('demo', { audiences: everyone(s) }),
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
   getUnit: (s) => s.getUnit('demo', '作品', {}),

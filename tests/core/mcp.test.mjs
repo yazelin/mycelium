@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { openStore } from '../../core/store.mjs';
 import { runMcp } from '../../core/mcp.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -212,7 +213,7 @@ test('時間點工具：插入、改名、移動、移除、列出；違規回 i
   const ops = store.oplog.readAll();
   assert.equal(ops.length, 1 + 6); // 建立空間＋六筆成功的寫入
   assert.ok(ops.slice(1).every((o) => o.v === (o.data.before !== undefined || o.data.afterUnit !== undefined ? 3 : 2)), JSON.stringify(ops.map((o) => [o.type, o.v]))); // 帶新引用欄位的寫版本 3（第五輪 I2）
-  assert.deepEqual(store.listConflicts('demo'), []);
+  assert.deepEqual(store.listConflicts('demo', { audiences: everyone(store) }), []);
 });
 
 test('敘事單位工具：建立、改屬性、調順序、換上層、列出；違規回 isError 且操作檔沒有新行', async () => {
@@ -255,7 +256,7 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
   const ops = store.oplog.readAll();
   assert.equal(ops.length, 1 + 5 + 3 + 3); // 建立空間、五筆建立、三筆欄位更新、三筆移動
   assert.ok(ops.slice(1).every((o) => o.v === (o.data.before !== undefined || o.data.afterUnit !== undefined ? 3 : 2)), JSON.stringify(ops.map((o) => [o.type, o.v]))); // 帶新引用欄位的寫版本 3（第五輪 I2）
-  assert.deepEqual(store.listConflicts('demo'), []);
+  assert.deepEqual(store.listConflicts('demo', { audiences: everyone(store) }), []);
 });
 
 test('remember 的 subject／object 與 get_unit：主詞是敘事單位、受詞是時間點與文字；缺主詞、缺 validFrom、對象不存在回 isError', async () => {
@@ -328,15 +329,18 @@ test('list_merges 列出待決定的合併，resolve_merge 選定後生效', asy
 
 test('list_conflicts 沒有衝突時回空陣列；resolve_conflict 找不到衝突回 isError、不留操作', async () => {
   const { out, store } = await session([
-    call(1, 'list_conflicts', { space: 'demo' }),
-    call(2, 'list_conflicts', { space: 'demo', status: 'pending' }),
+    call(1, 'list_conflicts', { space: 'demo', audiences: ['public'] }),
+    call(2, 'list_conflicts', { space: 'demo', status: 'pending', audiences: ['public'] }),
     call(3, 'resolve_conflict', { space: 'demo', conflictId: 'none', choice: 'keep_first' }),
     call(4, 'resolve_conflict', { space: 'demo', conflictId: 'none', choice: 'maybe' }),
+    call(5, 'list_conflicts', { space: 'demo' }),
   ]);
   assert.deepEqual(JSON.parse(out[0].result.content[0].text), []);
   assert.deepEqual(JSON.parse(out[1].result.content[0].text), []);
   assert.equal(out[2].result.isError, true);
   assert.match(out[2].result.content[0].text, /找不到衝突/);
   assert.equal(out[3].result.isError, true);
+  assert.equal(out[4].result.isError, true); // 沒帶 audiences
+  assert.match(out[4].result.content[0].text, /audiences|可見範圍/);
   assert.equal(store.oplog.readAll().some((o) => o.type === 'resolve_conflict'), false);
 });

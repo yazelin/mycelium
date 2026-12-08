@@ -10,6 +10,7 @@ import { openDb } from '../../core/sqlite.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival, assertFtsConsistent } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('seam-');
@@ -312,7 +313,7 @@ test('社交空間：同 id 相撞之後，Store 對留下來的那條寫取代�
   });
   assert.deepEqual(ops.map((o) => [o.v, o.data.objectGen, o.data.supersedesGen]), [[2, xA.id, undefined], [2, undefined, [xA.id]], [undefined, undefined, undefined]]);
   assert.deepEqual(Object.values(s.db.prepare("SELECT valid_to, superseded_by FROM facts WHERE id = 'x'").get()), ['2026-04-01', ops[1].data.factId]);
-  assert.equal(s.listConflicts('c', { status: 'pending' }).length, 1); // 只有 xB 那筆
+  assert.equal(s.listConflicts('c', { status: 'pending', audiences: everyone(s) }).length, 1); // 只有 xB 那筆
   s.close();
   const s2 = storeWith([...soc(), xA, xB]);
   const [inv] = emitted(s2, () => s2.invalidate('c', 'x', '2026-05-01'));
@@ -742,11 +743,11 @@ test('Store 入口拒絕：B 已同步 A 的移除重插，再改名、建立帶
     assert.throws(fn, (e) => why.test(e.message) && how.test(e.message) && fix.test(e.message), '訊息要帶原因與做法');
   }
   assert.equal(lines(b), n);
-  assert.deepEqual(b.listConflicts('s1'), []);
+  assert.deepEqual(b.listConflicts('s1', { audiences: everyone(b) }), []);
   // 照建議做：在重插那台（A）寫，照常
   a.updateTimePoint('s1', 't1', { label: '新名' });
   a.createUnit('s1', { kind: '章', title: '一', parent: w, timeFrom: 't1' });
-  assert.deepEqual(a.listConflicts('s1'), []);
+  assert.deepEqual(a.listConflicts('s1', { audiences: everyone(a) }), []);
 });
 
 // ---- 第六輪 Minor：入口拒絕的做法要分上游待決與上游已結案（保留先到者是永久的，再決議做不到） ----
@@ -789,7 +790,7 @@ test('Store 入口拒絕 cross_space_ref：別的空間同 id 的事實被擱置
   const fB = rem('s2', '咖啡', 11, 'B');
   const base = [sp('s1', 1), sp('s2', 2), ent('s1', 3), ent('s2', 4), rem('s1', '茶', 10, 'A'), fB];
   const s = storeWith(base);
-  assert.equal(s.listConflicts('s2')[0]?.kind, 'fact_clash');
+  assert.equal(s.listConflicts('s2', { audiences: everyone(s) })[0]?.kind, 'fact_clash');
   const n = lines(s);
   let msg = '';
   assert.throws(() => s.invalidate('s1', 'f', '2026-02-01'), (e) => { msg = e.message; return /cross_space_ref/.test(msg); });

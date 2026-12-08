@@ -13,6 +13,7 @@ import { rankOf, cmpTime } from '../../core/time.mjs';
 import { orderedIds, pointRefs, timeRefProblem, REF_COUNTERS, ORDER_CHECKS } from '../../core/timepoints.mjs';
 import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('timepoints-');
@@ -234,7 +235,7 @@ test('Store：before 換算、已被引用不能移除、未知錨點，都在�
   assert.throws(() => s.setChapters('s1', ['a', 'w', 'x', 'b']), /順序/);
   assert.throws(() => s.insertTimePoint('nope', { id: 'y', after: null }), /找不到空間/);
   assert.equal(s.oplog.readAll().length, n);
-  assert.deepEqual(s.listConflicts('s1'), []);
+  assert.deepEqual(s.listConflicts('s1', { audiences: everyone(s) }), []);
   // 合法的照常寫入
   s.moveTimePoint('s1', 'w', { after: 'a' });
   s.setChapters('s1', ['a', 'w', 'x', 'b', 'c']);
