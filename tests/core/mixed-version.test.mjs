@@ -116,3 +116,47 @@ test('7b：新版 Store 寫出的 supersede；7a 的程式（8065cb8）開啟時
     db.close();
   }
 });
+
+// ---- Task 8：版本 4。7b 結束時的程式（a69eff0，OP_VERSION 3）與 7a 的程式（8065cb8）遇到版本 4 的 remember、supersede 與 correct 都要停下 ----
+test('Task 8：新版 Store 寫出的版本 4 remember、supersede、correct；a69eff0、8065cb8 開啟時停在第一筆版本 4，不套用', async (t) => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['甲', '乙', '丙'] });
+  const e = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
+  const w = s.createUnit('s1', { kind: 'work', title: '作品' });
+  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測', canon: 'source', work: w }).factId;
+  s.supersede('s1', f, { at: '乙', objectText: '山上', audience: 'public', author: '測' });
+  const g = s.remember('s1', { subjectId: e, predicate: '有', objectText: '刀', validFrom: '甲', audience: 'public', author: '測' }).factId;
+  s.correct('s1', g, { fact: { objectText: '劍' }, reason: '寫錯' });
+  const ops = s.oplog.readAll();
+  s.close();
+  const v4 = ops.filter((o) => o.v === 4).sort((a, b) => (a.hlc < b.hlc ? -1 : 1));
+  assert.deepEqual(v4.map((o) => o.type), ['remember', 'supersede', 'remember', 'correct']);
+  for (const rev of ['a69eff0', '8065cb8']) {
+    const old = await loadOld(rev);
+    if (!old) { t.diagnostic(`拿不到 ${rev}`); continue; }
+    assert.ok(old.OP_VERSION < 4, rev);
+    assert.throws(() => old.openStore(cfgWith(ops)), (err) => err instanceof old.UnsupportedOpError && err.opId === v4[0].id && err.opV === 4, rev);
+    // 只有 correct 這一筆（強制寫成版本 3）也停：舊程式不認得這種操作
+    const onlyCorrect = ops.filter((o) => o.v !== 4 || o.type === 'correct').map((o) => (o.type === 'correct' ? { ...o, v: 3 } : o));
+    assert.throws(() => old.openStore(cfgWith(onlyCorrect)), (err) => err instanceof old.UnsupportedOpError && err.opType === 'correct', rev);
+  }
+});
+
+test('Task 8 對照：同一筆帶 canon、work 的 remember 寫成版本 3，a69eff0 會照套並把等級與作品範圍丟掉（這就是要寫版本 4 的原因）', async (t) => {
+  const old = await loadOld('a69eff0');
+  if (!old) return t.skip('拿不到 a69eff0');
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const r = mkOp('remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source', work: 'w', workGen: w.id }, 20, { v: 4 });
+  // 新版：等級與作品範圍都在
+  const s = openStore(cfgWith([...baseOps(), w, r]));
+  assert.deepEqual({ ...s.db.prepare("SELECT canon, work FROM facts WHERE id = 'f1'").get() }, { canon: 'source', work: 'w' });
+  s.close();
+  // 舊程式：版本 4 停下；改寫成版本 3 就照套，事實沒有等級與作品範圍（舊表根本沒有這些欄位）
+  assert.throws(() => old.openStore(cfgWith([...baseOps(), w, r])), (e) => e instanceof old.UnsupportedOpError && e.opId === r.id);
+  const o = old.openStore(cfgWith([...baseOps(), w, { ...r, v: 3 }]));
+  const row = o.db.prepare("SELECT * FROM facts WHERE id = 'f1'").get();
+  assert.equal(row.object_text, '城裡');
+  assert.equal('canon' in row || 'work' in row, false);
+  o.close();
+});
