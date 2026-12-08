@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, UnsupportedOpError } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
@@ -112,7 +112,17 @@ export function catchUp({ db, oplog, hlc }) {
     rebuildAll(db, all);
     return { applied: missing.length, rebuilt: true };
   }
-  for (const op of missing) replayOp(db, op);
+  // 檢查與補套在同一個交易內；每筆 applyOp 還會各自再檢查一次（讀操作檔期間庫被升級也擋得住）。
+  db.exec('SAVEPOINT catch_up');
+  try {
+    assertDbNotNewer(db);
+    for (const op of missing) replayOp(db, op);
+    db.exec('RELEASE catch_up');
+  } catch (e) {
+    db.exec('ROLLBACK TO catch_up');
+    db.exec('RELEASE catch_up');
+    throw e;
+  }
   return { applied: missing.length, rebuilt: false };
 }
 
@@ -471,7 +481,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   attachQueries(store);
   // 所有讀寫入口先看黏著狀態（close、locked、resolve、markUnsupported 例外）。
   for (const [k, f] of Object.entries(store)) {
-    if (typeof f !== 'function' || ['close', 'locked', 'resolve', 'markUnsupported'].includes(k)) continue;
+    if (typeof f !== 'function' || ['close', 'locked', 'markUnsupported'].includes(k)) continue;
     // 寫入方法已在 locked 裡 checkDb，這裡只看黏著狀態；其餘（查詢、listSpaces 等）每次讀版本。
     const check = WRITERS.includes(k) || k === '_emit' ? guard : checkDb;
     store[k] = (...args) => { check(); return f.apply(store, args); };

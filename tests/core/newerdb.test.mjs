@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { openDb, SCHEMA_VERSION, NewerDbError } from '../../core/sqlite.mjs';
+import { openDb, SCHEMA_VERSION, NewerDbError, _hooks } from '../../core/sqlite.mjs';
 import { openStore, catchUp, replayOp } from '../../core/store.mjs';
 import { rebuild } from '../../core/sync.mjs';
 
@@ -66,8 +66,11 @@ const READ_CALLS = (i) => ({
   search: (s) => s.search('demo', '林小雨', {}),
   timeline: (s) => s.timeline('demo', {}),
   neighbors: (s) => s.neighbors('demo', i.a, {}),
+  resolve: (s) => s.resolve(i.a),
 });
-const NOT_ENTRY = new Set(['close', 'locked', 'resolve', 'markUnsupported']);
+// 真的不讀庫的函式才能列為例外，逐一寫理由：
+// close：只關連線，不讀不寫。locked：包裝函式，進入最外層時自己 checkDb。markUnsupported：只改記憶體裡的黏著狀態。
+const NOT_ENTRY = new Set(['close', 'locked', 'markUnsupported']);
 
 test('openDb 遇到較新格式：丟 NewerDbError，user_version、所有資料表逐列內容、表清單都不變', () => {
   const x = makeStore();
@@ -116,33 +119,68 @@ test('較舊格式照原樣升級重建（對照）', () => {
   assert.equal(new DatabaseSync(x.dbPath).prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
 });
 
-test('openDb 的交易內重讀：探測之後、交易之前版本被升級，仍丟 NewerDbError 且不清表', async () => {
-  // 模擬沒拿操作鎖的競爭：舊庫（版本 SCHEMA-1）在 openDb 的探測通過後被另一連線升級。
-  // 用 busy 的做法難以精準插入，這裡直接驗證交易內檢查：把版本設成較舊，另一條連線持有 IMMEDIATE 交易升級後提交，
-  // 本連線等鎖後重讀要看到新版本。
+test('openDb 的交易內重讀：探測通過、進交易前別的程序升級，交易內重讀仍拒絕且不清表', () => {
+  // 舊庫走遷移路徑。掛鉤在「探測與首次讀版本都通過、BEGIN IMMEDIATE 之前」呼叫，用另一個子程序（同步）升級庫。
   const x = makeStore();
   setVer(x.dbPath, SCHEMA_VERSION - 1);
   const before = dump(x.dbPath);
-  const holder = path.join(x.root, 'holder.mjs');
-  fs.writeFileSync(holder, `
-    import { DatabaseSync } from 'node:sqlite';
-    const d = new DatabaseSync(process.argv[2]);
-    d.exec('PRAGMA busy_timeout = 5000');
-    d.exec('BEGIN IMMEDIATE');
-    process.stdout.write('LOCKED\\n');
-    await new Promise((r) => setTimeout(r, 400));
-    d.exec('PRAGMA user_version = ${NEWER}');
-    d.exec('COMMIT');
-    d.close();
-  `);
-  const child = spawn(process.execPath, [holder, x.dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
-  const hClosed = new Promise((res) => child.on('close', res));
-  await new Promise((res) => child.stdout.once('data', res));
-  assert.throws(() => openDb(x.dbPath), NewerDbError);
-  await hClosed;
+  const bumper = path.join(x.root, 'bump.mjs');
+  fs.writeFileSync(bumper, `import { DatabaseSync } from 'node:sqlite';
+    const d = new DatabaseSync(process.argv[2]); d.exec('PRAGMA user_version = ${NEWER}'); d.close();`);
+  let hooked = 0;
+  _hooks.beforeMigrate = () => {
+    hooked++;
+    const r = spawnSync(process.execPath, [bumper, x.dbPath], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  try {
+    assert.throws(() => openDb(x.dbPath), NewerDbError);
+  } finally { _hooks.beforeMigrate = null; }
+  assert.equal(hooked, 1); // 確實走到了「探測通過」之後
   const after = dump(x.dbPath);
   assert.equal(after.user_version, NEWER);
   assert.deepEqual(after.rows, before.rows);
+});
+
+test('格式相同的庫：另一條連線持有寫鎖不放，openDb 仍立即成功（不搶寫鎖）', () => {
+  const x = makeStore();
+  const holder = new DatabaseSync(x.dbPath);
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    const t0 = Date.now();
+    const db = openDb(x.dbPath);
+    assert.ok(Date.now() - t0 < 1500, `耗時 ${Date.now() - t0} ms`);
+    db.close();
+  } finally { holder.exec('ROLLBACK'); holder.close(); }
+});
+
+test('replayOp 直接呼叫、庫是較新格式：被拒，資料表與 applied 不變', () => {
+  const x = makeStore();
+  setVer(x.dbPath, NEWER);
+  const before = dump(x.dbPath);
+  const db = new DatabaseSync(x.dbPath);
+  const op = { id: 'zz-1', dev: 'd', hlc: '1900000000000-0000-d', type: 'create_space', space: 'q', data: { name: 'q', kind: 'story', timeAxis: 'chapter' } };
+  assert.throws(() => replayOp(db, op), NewerDbError);
+  db.close();
+  assert.deepEqual(dump(x.dbPath), before);
+});
+
+test('catchUp 在讀操作檔期間庫被升級：補套被拒，什麼都不寫', () => {
+  const x = makeStore();
+  const s = open(x);
+  const other = openStore({ dbPath: path.join(x.root, 'other.db'), opsDir: x.opsDir, autoCommit: false });
+  other.upsertEntity('demo', { type: 'person', name: '別處來的人' });
+  other.close();
+  const before = dump(x.dbPath);
+  // 檢查之後、讀完操作檔之時：別的連線把庫升級
+  const oplog = new Proxy(s.oplog, { get: (t, k) => (k === 'readAll'
+    ? () => { setVer(x.dbPath, NEWER); return t.readAll(); }
+    : (typeof t[k] === 'function' ? t[k].bind(t) : t[k])) });
+  assert.throws(() => catchUp({ db: s.db, oplog, hlc: s.hlc }), NewerDbError);
+  const after = dump(x.dbPath);
+  assert.equal(after.user_version, NEWER);
+  assert.deepEqual(after.rows, before.rows);
+  s.close();
 });
 
 test('CLI 各指令遇到較新格式：非零、印出訊息、庫與操作檔不變', () => {
@@ -200,10 +238,15 @@ test('黏著：被拒一次之後，即使版本改回、也不重開，讀寫�
   const x = makeStore();
   const s = open(x);
   setVer(x.dbPath, NEWER);
-  assert.throws(() => s.remember('demo', { subjectId: x.ids.a, predicate: '喜歡', objectText: '茶', audience: 'public' }), NewerDbError);
+  let first;
+  try { s.remember('demo', { subjectId: x.ids.a, predicate: '喜歡', objectText: '茶', audience: 'public' }); } catch (e) { first = e; }
+  assert.ok(first instanceof NewerDbError);
   setVer(x.dbPath, SCHEMA_VERSION);
-  assert.throws(() => s.listSpaces(), NewerDbError);
-  assert.throws(() => s.upsertEntity('demo', { type: 'person', name: '丙' }), NewerDbError);
+  for (const call of [() => s.listSpaces(), () => s.upsertEntity('demo', { type: 'person', name: '丙' }), () => s.resolve(x.ids.a)]) {
+    let again;
+    try { call(); } catch (e) { again = e; }
+    assert.strictEqual(again, first); // 同一個錯誤物件，不是重新判斷出來的
+  }
   s.close();
 });
 
@@ -266,7 +309,7 @@ test('真正的兩個程序：甲開著，乙（本程序）把版本改新，�
   assert.equal(opsBytes(x.opsDir), ob);
 });
 
-test('replayOp：NewerDbError 不被當成一般錯誤略過，也不記進 applied', () => {
+test('replayOp 的轉拋（Proxy 注入，只證明轉拋，不是防線的證明）：NewerDbError 不被略過也不記 applied', () => {
   const x = makeStore();
   const real = new DatabaseSync(x.dbPath);
   let n = 0;

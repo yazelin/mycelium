@@ -87,26 +87,36 @@ function probeVersion(path) {
   } catch { return 0; }
 }
 
-// 契約：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，交易內重讀 user_version，
-// 較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序升級的庫清空或降版。
-// 之後 Store 每次寫入或查詢前還會再讀一次 user_version（見 store.mjs 的 checkDb）。
+// 測試掛鉤：openDb 讀完版本、準備進入建表／遷移交易之前呼叫（用來在這一刻模擬別的程序升級庫）。
+export const _hooks = { beforeMigrate: null };
+
+// 契約：
+// - 格式版本與程式相同、所需的表都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
+//   之後庫若被升級，由 Store 在操作鎖內每次讀寫前重讀 user_version 擋下。
+// - 需要建表或遷移（舊庫、新庫）：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，
+//   交易內重讀 user_version，較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序
+//   升級的庫清空或降版。
 export function openDb(path) {
   const early = probeVersion(path);
   if (early > SCHEMA_VERSION) throw new NewerDbError(early, SCHEMA_VERSION, path);
   const db = new DatabaseSync(path);
-  // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
-  db.exec('PRAGMA busy_timeout = 5000');
-  const first = db.prepare('PRAGMA user_version').get().user_version;
-  if (first > SCHEMA_VERSION) {
-    db.close();
-    throw new NewerDbError(first, SCHEMA_VERSION, path);
-  }
-  db.exec('PRAGMA journal_mode = WAL');
-  // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
-  // 每次寫入不必等磁碟同步，寫入快好幾倍。
-  db.exec('PRAGMA synchronous = NORMAL');
-  db.exec('BEGIN IMMEDIATE');
+  let inTx = false;
   try {
+    // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
+    db.exec('PRAGMA busy_timeout = 5000');
+    const first = db.prepare('PRAGMA user_version').get().user_version;
+    if (first > SCHEMA_VERSION) throw new NewerDbError(first, SCHEMA_VERSION, path);
+    db.exec('PRAGMA journal_mode = WAL');
+    // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
+    // 每次寫入不必等磁碟同步，寫入快好幾倍。
+    db.exec('PRAGMA synchronous = NORMAL');
+    if (first === SCHEMA_VERSION) {
+      const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+      if (DERIVED.every((t) => have.has(t))) return db;
+    }
+    _hooks.beforeMigrate?.(db);
+    db.exec('BEGIN IMMEDIATE');
+    inTx = true;
     const ver = db.prepare('PRAGMA user_version').get().user_version;
     if (ver > SCHEMA_VERSION) throw new NewerDbError(ver, SCHEMA_VERSION, path);
     if (ver !== SCHEMA_VERSION) {
@@ -119,10 +129,11 @@ export function openDb(path) {
     db.exec(SCHEMA);
     if (ver !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec('COMMIT');
+    inTx = false;
+    return db;
   } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* 交易已不在 */ }
+    if (inTx) { try { db.exec('ROLLBACK'); } catch { /* 交易已不在 */ } }
     db.close();
     throw e;
   }
-  return db;
 }
