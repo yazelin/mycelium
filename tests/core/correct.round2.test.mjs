@@ -432,3 +432,28 @@ test('M2、M3：double_correct 決議的說明不再暗示現在就能「由作�
   assert.ok(s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'facts_object_fact'").get());
   s.close();
 });
+
+test('C1：時間點換序會讓更正的新事實最早的終止換人（自帶的結束與沿用的終止交換先後）就拒絕', () => {
+  const { s, 甲 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  s.supersede('s1', x, { at: 't5', objectText: '山上', audience: 'public', author: 't' });
+  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', validTo: 't4' }, reason: '原作寫錯', audience: 'public' }).factId;
+  assert.deepEqual([fact(s, n).valid_to, fact(s, n).superseded_by], ['t4', null]);
+  // 把 t4 移到 t6 之後：新事實自帶的結束會晚於沿用的 t5，快取會換成沿用的那條
+  assert.throws(() => s.moveTimePoint('s1', 't4', { after: 't6' }), /最早的終止|先後/);
+  assert.deepEqual([fact(s, n).valid_to, fact(s, n).superseded_by], ['t4', null]);
+  s.close();
+});
+
+test('C1、I2：看不到的舊事實已被更正，取代、失效的錯誤不帶 id', () => {
+  const { s, 甲 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  // public 看不到：不帶 id
+  let msg = '';
+  assert.throws(() => s.invalidate('s1', x, 't5', null, 'public'), (e) => { msg = e.message; return /已經被更正/.test(e.message); });
+  assert.doesNotMatch(msg, ULID_RE);
+  // person:乙 看得到：帶新事實的 id，指引改對它操作
+  assert.throws(() => s.supersede('s1', x, { at: 't5', objectText: '河邊', audience: 'person:乙', author: 't' }), (e) => ULID_RE.test(e.message.replace(x, '')));
+  s.close();
+});
