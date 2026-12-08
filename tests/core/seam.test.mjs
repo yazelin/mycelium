@@ -477,9 +477,9 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
 });
 
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
-test('重播語意版本：7b 第四輪之後是 11', async () => {
+test('重播語意版本：7b 第五輪之後是 12', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 11);
+  assert.equal(REPLAY_REV, 12);
 });
 
 // ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----

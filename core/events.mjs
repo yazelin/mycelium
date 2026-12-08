@@ -119,13 +119,13 @@ export function supersedeBlocker(db, fact, at, { except = null, exceptOp = null 
 }
 
 // 這條事實被誰引用（7b 設計補充第 6 點）：status 為 active 或 held 的事實以它為客體；active 或 held 的事件以它為對象或 by_fact。
-// except：不算的事件 id（決議時撤下的那筆本身）。回依賴的 id 清單（事實 id、事件 id），排序固定。
+// except：不算的事件 id（決議時撤下的那筆本身）。回依賴清單 [{ kind: 'fact' | 'event', id }]（第五輪 2：帶種類，事實與事件可能同名），排序固定。
 export function factDependents(db, factId, except = null) {
   const facts = all(db, `SELECT id FROM facts WHERE (object_fact = ? OR (object_kind = 'fact' AND object_ref = ?)) AND status IN ('active', 'held') ORDER BY id`,
     factId, factId).map((r) => r.id);
   const events = all(db, `SELECT id FROM fact_events WHERE (fact_id = ? OR by_fact = ?) AND id IS NOT ? AND status IN ('active', 'held') ORDER BY id`,
     factId, factId, except).map((r) => r.id);
-  return [...facts, ...events];
+  return [...facts.map((id) => ({ kind: 'fact', id })), ...events.map((id) => ({ kind: 'event', id }))];
 }
 
 // 後到的取代（事件 second、新事實 nf）現在能不能套到舊事實 old 上：回說明（不能）或 null。重查擋住它的終止、先後、時間點還在清單裡。
@@ -205,11 +205,13 @@ RESOLVERS.double_supersede = (db, row, choice) => {
       const deps = factDependents(db, first.by_fact, first.id);
       if (deps.length) {
         // 依賴寫回衝突的相關事實（事件換成它兩端的事實），列清單時照可見範圍判斷（第四輪 1）
+        // 照依賴的種類轉換（第五輪 2：不憑同 id 猜，事實與事件可能同名）
         const depFacts = deps.flatMap((x) => {
-          const e = get(db, 'SELECT fact_id, by_fact FROM fact_events WHERE id = ?', x);
-          return e ? [e.fact_id, e.by_fact] : [x];
+          if (x.kind === 'fact') return [x.id];
+          const e = get(db, 'SELECT fact_id, by_fact FROM fact_events WHERE id = ?', x.id);
+          return e ? [e.fact_id, e.by_fact] : [];
         });
-        return fail(`改採後到者要撤下先到的新事實 ${first.by_fact}，但它已經被 ${deps.join('、')} 引用；撤下會讓這些引用失去依據，這次選擇不生效（維持待決）。`
+        return fail(`改採後到者要撤下先到的新事實 ${first.by_fact}，但它已經被 ${deps.map((x) => `${x.kind === 'fact' ? '事實' : '事件'} ${x.id}`).join('、')} 引用；撤下會讓這些引用失去依據，這次選擇不生效（維持待決）。`
           + '可以改選 keep_both（後到者改成取代先到者的新事實），或保留先到者', [first.by_fact, ...depFacts]);
       }
       run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", first.id);

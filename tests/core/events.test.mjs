@@ -956,3 +956,14 @@ test('第五輪 1：靜態檢查：schema 裡每一張帶 audience 欄位的資�
   assert.equal(fullScope({ db }, ['public']), false);
   db.close();
 });
+
+// ---- 第五輪 2：依賴帶種類（事實／事件），轉換照種類，不憑同 id 猜 ----
+test('第五輪 2：私下事實的 id 剛好跟一筆無關的事件同名、引用先到者：take_second 寫回的相關事實是那條私下事實，不是事件的兩端（每一種到達順序）', () => {
+  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', objectText: '鑰匙', validFrom: 't0', audience: 'public' }, 11);
+  const invG = mkOp('invalidate', { factId: 'g0', at: 't5' }, 24, { dev: 'C' });
+  const clash = mkOp('remember', { factId: 'op-C-0024', subjectId: 'e1', predicate: '記得', objectFact: 'fa', audience: PV }, 31, { dev: 'D' });
+  const { d } = assertEveryArrival([...baseOps(), f0, g0], [sup('fa', '山上', 't2', 20), sup('fb', '船上', 't3', 21, 'B'), invG, clash,
+    pick('op-B-0021', 'take_second', 40)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']]);
+  assert.deepEqual(JSON.parse(d.conflicts[0].facts_json), ['f0', 'fa', 'fb', 'op-C-0024']);
+});
