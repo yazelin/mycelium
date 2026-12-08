@@ -3,8 +3,14 @@
 // 牽涉重播的一律證明三向相同（assertThreeWay）或每一種到達順序相同（assertEveryArrival）。內容全是虛構的甲、乙、丙、丁。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
+import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { openStore, rebuildAll } from '../../core/store.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
+import { oldCore } from './helpers/old-core.mjs';
+import { openDb } from '../../core/sqlite.mjs';
 
 const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't0', audience: 'public' }, 10);
 const row = (d, id) => d.facts.find((f) => f.id === id);
@@ -186,10 +192,6 @@ test('被擱置的新事實（status = held）：帶身分的版本 2 引用、�
 });
 
 // ---- Store.supersede、listEvents ----
-import fs from 'node:fs';
-import path from 'node:path';
-import { openStore } from '../../core/store.mjs';
-import { mkTmp } from './helpers/tmp.mjs';
 
 function story() {
   const root = mkTmp('events-');
@@ -327,7 +329,6 @@ test('Review Focus 4：held 的事實不從任何查詢漏出；引用它的事�
 });
 
 // ---- double_supersede 的決議（7b 設計補充第 6 點）----
-import { assertEveryArrival } from './helpers/threeway.mjs';
 const pick = (conflictId, choice, k) => mkOp('resolve_conflict', { conflictId, choice }, k, { v: 2 });
 const detail = (d, id) => d.conflicts.find((c) => c.id === id)?.detail ?? '';
 
@@ -478,4 +479,49 @@ test('回歸（性質測試種子 20261221）：只有版本 1 事件的事實�
   const mv = mkOp('move_time_point', { id: 't1', after: 't5', fromNode: seedNode('t1') }, 30, { dev: 'B', v: 2 });
   const d = assertThreeWay([...baseOps(), g, iv, mv]);
   assert.equal(d.conflicts.length, 0);
+});
+
+// ---- 各種到達順序（排列）----
+test('排列：兩筆取代＋一筆版本 2 失效＋引用新事實，四筆的每種到達順序結果相同、快取一致', () => {
+  const g = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', audience: 'public', object: { kind: 'text', text: '城裡' },
+    validFrom: 't1', validFromGen: seedNode('t1') }, 10, { v: 2 });
+  const gs = (factId, at, k, dev) => mkOp('supersede', { oldFactId: 'g0', oldFactGen: g.id, at, atGen: seedNode(at), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', objectText: factId, audience: 'public' } }, k, { dev, v: 2 });
+  const tail = [gs('ga', 't4', 20, 'A'), gs('gb', 't3', 21, 'B'),
+    mkOp('invalidate', { factId: 'g0', factGen: g.id, at: 't6', atGen: seedNode('t6') }, 22, { dev: 'C', v: 2 }),
+    mkOp('remember', { factId: 'rr', subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: 'gb' }, objectGen: 'op-B-0021', audience: 'public' }, 23, { dev: 'C', v: 2 })];
+  const { d, count } = assertEveryArrival([...baseOps(), g], tail);
+  assert.equal(count, 24);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending'], ['op-C-0023', 'fact_ref_held', 'pending']]);
+  assert.deepEqual([row(d, 'g0').valid_to, row(d, 'g0').superseded_by, row(d, 'gb').status, row(d, 'rr')], ['t4', 'ga', 'held', undefined]);
+  assert.deepEqual(cacheProblems(d), []);
+});
+
+test('排列：只有版本 1 的取代與失效，每種到達順序相同，結果跟 7a 一樣（沒有衝突、valid_to 取最早）', () => {
+  const tail = [v1sup('v1', '山上', 't5', 20), inv('t3', 21, {}, 'B'), v1sup('v2', '船上', 't7', 22, 'C')];
+  const { d, count } = assertEveryArrival([...baseOps(), f0], tail);
+  assert.equal(count, 6);
+  assert.equal(d.conflicts.length, 0);
+  assert.equal(row(d, 'f0').valid_to, 't3');
+  assert.deepEqual(d.facts.map((f) => f.status), ['active', 'active', 'active']);
+});
+
+test('版本 1 沒有衝突紀錄時重播結果不變：同一組版本 1 操作，新程式與 7a 的程式（8065cb8）的 facts、conflicts 逐欄相同（新欄位除外）', async (t) => {
+  const old = await oldCore('8065cb8');
+  if (!old) return t.skip('拿不到 8065cb8');
+  const f1 = mkOp('remember', { factId: 'f1', subjectId: 'e2', predicate: '持有', objectText: '鑰匙', validFrom: 't2', validTo: 't8', audience: 'public' }, 11);
+  const ops = [...baseOps(), f0, f1, v1sup('v1', '山上', 't5', 20), inv('t3', 21, {}, 'B'), v1sup('v2', '船上', 't7', 22, 'C'),
+    mkOp('invalidate', { factId: 'f1', at: 't6', by: 'v1' }, 23), mkOp('invalidate', { factId: 'nope', at: 't6' }, 24),
+    mkOp('remember', { factId: 'v3', subjectId: 'e3', predicate: '住在', objectText: '橋邊', validFrom: 't4', audience: 'public', supersedes: ['f1', 'nope'] }, 25),
+    mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't5', 't3', 't4', 't6', 't7', 't8', 't9', 't10'] }, 26)];
+  const pick = (db) => ({
+    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, ...r }) => ({ ...r })),
+    conflicts: db.prepare('SELECT * FROM conflicts ORDER BY id').all().map((r) => ({ ...r })),
+  });
+  const a = openDb(':memory:'); rebuildAll(a, ops);
+  const b = old.openDb(':memory:'); old.rebuildAll(b, ops);
+  const [x, y] = [pick(a), pick(b)];
+  assert.ok(x.facts.length === 5 && x.conflicts.length === 0);
+  assert.deepEqual(x, y);
+  a.close(); b.close();
 });

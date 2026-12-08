@@ -34,12 +34,15 @@ export function expectedCache(fact, events, rank) {
   return terms[0] ?? { at: null, by: null };
 }
 
-export function cacheProblems(d, { skipSpaces = [] } = {}) {
+// skipV1Only：只有版本 1 事件的事實不檢查（時間點被移動過時，版本 1 的快取照 7a 留在 UPDATE 寫的值，不隨清單重算）。
+export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
   const spaces = new Map((d.spaces ?? []).map((s) => [s.id, s]));
   const skip = new Set(skipSpaces);
+  const v2 = new Set(d.fact_events.filter((e) => e.src === 'v2').map((e) => e.fact_id));
   const out = [];
   for (const f of d.facts) {
     if (skip.has(f.space)) continue;
+    if (skipV1Only && !v2.has(f.id)) continue;
     const rank = rankIn(spaces.get(f.space));
     const want = expectedCache(f, d.fact_events, rank);
     const have = blank(f.valid_to) ? null : f.valid_to;
