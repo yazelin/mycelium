@@ -75,7 +75,7 @@ export function replayOp(db, op) {
   try {
     applyOp(db, op);
   } catch (e) {
-    if (e instanceof NewerDbError) throw e; // 庫比程式新：不略過、不記 applied
+    if (e instanceof NewerDbError || e.infra) throw e; // 庫比程式新、或基礎設施錯誤：不略過、不記 applied
     if (e instanceof UnsupportedOpError) {
       const where = opSource(op);
       throw where && !e.where ? new UnsupportedOpError(op, e.reason, where) : e;

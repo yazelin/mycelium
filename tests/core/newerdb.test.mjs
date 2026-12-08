@@ -165,7 +165,7 @@ test('replayOp 直接呼叫、庫是較新格式：被拒，資料表與 applied
   assert.deepEqual(dump(x.dbPath), before);
 });
 
-test('catchUp 在讀操作檔期間庫被升級：補套被拒，什麼都不寫', () => {
+test('讀操作檔期間庫被升版後：catchUp 拒絕補套，什麼都不寫', () => {
   const x = makeStore();
   const s = open(x);
   const other = openStore({ dbPath: path.join(x.root, 'other.db'), opsDir: x.opsDir, autoCommit: false });
@@ -321,4 +321,71 @@ test('replayOp 的轉拋（Proxy 注入，只證明轉拋，不是防線的證�
   assert.throws(() => replayOp(db, op), NewerDbError);
   assert.deepEqual(dump(x.dbPath), before);
   real.close();
+});
+
+test('catchUp 補套到第 N 筆才遇到版本變新：前面的筆數也一起回滾（外層 SAVEPOINT）', () => {
+  const x = makeStore();
+  const s = open(x);
+  const other = openStore({ dbPath: path.join(x.root, 'other.db'), opsDir: x.opsDir, autoCommit: false });
+  for (const n of ['甲', '乙', '丙']) other.upsertEntity('demo', { type: 'person', name: n + '來的人' });
+  other.close();
+  const before = dump(x.dbPath);
+  let selects = 0;
+  const db = new Proxy(s.db, { get: (t, k) => (k === 'prepare'
+    ? (sql) => {
+      // 第二筆操作開始套用時（在交易內）把版本改新：第三筆的檢查會擋下
+      if (/^SELECT 1 FROM applied/.test(sql) && ++selects === 2) t.exec(`PRAGMA user_version = ${NEWER}`);
+      return t.prepare(sql);
+    }
+    : (typeof t[k] === 'function' ? t[k].bind(t) : t[k])) });
+  assert.throws(() => catchUp({ db, oplog: s.oplog, hlc: s.hlc }), NewerDbError);
+  assert.ok(selects >= 2);
+  assert.deepEqual(dump(x.dbPath), before); // 前兩筆已套用的也回滾，applied 與各表都沒變
+  s.close();
+});
+
+test('replayOp：同一個 db 物件 close 再 open 之後仍正確套用，不被當壞操作略過', () => {
+  const x = makeStore();
+  const db = new DatabaseSync(x.dbPath);
+  const mk = (id, sp) => ({ id, dev: 'd', hlc: `19000000000${id.slice(-2)}-0000-d`, type: 'create_space', space: sp, data: { name: sp, kind: 'story', timeAxis: 'chapter' } });
+  replayOp(db, mk('zz-11', 'q1'));
+  db.close(); db.open();
+  const warn = console.warn; let warned = 0; console.warn = () => { warned++; };
+  try { replayOp(db, mk('zz-12', 'q2')); } finally { console.warn = warn; }
+  assert.equal(warned, 0);
+  const ids = db.prepare('SELECT id FROM spaces ORDER BY id').all().map((r) => r.id);
+  assert.ok(ids.includes('q1') && ids.includes('q2'));
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM applied WHERE op_id IN ('zz-11','zz-12')").get().c, 2);
+  db.close();
+});
+
+test('replayOp：版本檢查語句本身出錯（連線已關）往外拋，不記進 applied', () => {
+  const x = makeStore();
+  const db = new DatabaseSync(x.dbPath);
+  let n = 0;
+  const prox = new Proxy(db, { get: (t, k) => (k === 'prepare'
+    ? (sql) => { if (/PRAGMA user_version/.test(sql)) { n++; throw new Error('statement has been finalized'); } return t.prepare(sql); }
+    : (typeof t[k] === 'function' ? t[k].bind(t) : t[k])) });
+  const op = { id: 'zz-21', dev: 'd', hlc: '1900000000021-0000-d', type: 'create_space', space: 'q3', data: { name: 'q', kind: 'story', timeAxis: 'chapter' } };
+  assert.throws(() => replayOp(prox, op), /讀取資料庫格式版本失敗/);
+  assert.equal(n, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM applied WHERE op_id = 'zz-21'").get().c, 0);
+  db.close();
+});
+
+test('快速路徑要求索引也齊全：缺索引時 openDb 補回；齊全時持寫鎖仍立即成功', () => {
+  const x = makeStore();
+  const d = new DatabaseSync(x.dbPath);
+  d.exec('DROP INDEX facts_subject');
+  d.close();
+  const db = openDb(x.dbPath);
+  assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'facts_subject'").get());
+  db.close();
+  const holder = new DatabaseSync(x.dbPath);
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    const t0 = Date.now();
+    openDb(x.dbPath).close();
+    assert.ok(Date.now() - t0 < 1500);
+  } finally { holder.exec('ROLLBACK'); holder.close(); }
 });

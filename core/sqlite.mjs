@@ -59,6 +59,7 @@ CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 export const SCHEMA_VERSION = 3;
+const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
 
 // 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
@@ -91,7 +92,7 @@ function probeVersion(path) {
 export const _hooks = { beforeMigrate: null };
 
 // 契約：
-// - 格式版本與程式相同、所需的表都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
+// - 格式版本與程式相同、所需的表與索引都在：快速路徑，不開寫入交易（正常啟動不搶寫鎖，多個程序同時開啟互不等待）。
 //   之後庫若被升級，由 Store 在操作鎖內每次讀寫前重讀 user_version 擋下。
 // - 需要建表或遷移（舊庫、新庫）：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，
 //   交易內重讀 user_version，較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序
@@ -112,7 +113,8 @@ export function openDb(path) {
     db.exec('PRAGMA synchronous = NORMAL');
     if (first === SCHEMA_VERSION) {
       const have = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
-      if (DERIVED.every((t) => have.has(t))) return db;
+      const haveIdx = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name));
+      if (DERIVED.every((t) => have.has(t)) && INDEXES.every((i) => haveIdx.has(i))) return db;
     }
     _hooks.beforeMigrate?.(db);
     db.exec('BEGIN IMMEDIATE');
