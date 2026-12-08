@@ -524,7 +524,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    - **其他種類**：重跑時條件照查，條件已經消失才會套用，否則維持待決。包括 `time_list_overwrite`；`unit_time_inverted`、`fact_time_inverted`；`fact_time_missing`、`episode_time_missing`、`update_unit` 造成的 `unit_time_missing`；時間點或錨點不存在、或已被引用不能移除的 `time_point_violation`。
    - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。第二輪 I4 起，版本 2 `remember` 的 `supersedes` 遇到已有生效的取代也擱置成 `double_supersede`（`supersedes` 每一條一筆 held 事件，決議時整筆一起：被另一筆取代擋住的照上面處理，沒被擋住的照 `remember` 的 UPDATE 規則）；版本 1 維持 7a 的 `ignored`。
    - **`double_correct`、`canon_downgrade`（Task 8，專屬的 `RESOLVERS`，不走 retry；`keep_both` 都不適用、維持待決）**：兩者都在 SAVEPOINT 裡整筆重查（舊事實還生效、同一個 `work` 值沒有別的生效更正、新事實還在），不過就維持待決並更新說明。`double_correct` 的 `take_second` 先在決議當下重新認出先到的更正（不憑 `against`），它的新事實被引用（`factDependents`，除了先到那筆事件本身都算）就維持待決、依賴寫回相關事實；撤下先到者（事件 `ignored`、新事實 `held`、`held_by` 是這筆衝突、清掉它寫的 `corrected_by`）之後再查等級，後到者低於舊事實就維持待決。`canon_downgrade` 的 `take_second` 是作者明示接受較低等級的更正，不再比等級。
-   - **`corrected_target`（Task 8 第二輪，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：被擱置的是取代、失效、`remember.supersedes`（對象不分作品已被更正，或更正它的新事實已被取代），或範圍跟現有更正衝突的 `correct`。`take_second` 在 SAVEPOINT 裡把整筆操作重新套一次，所有檢查照常重查；取代、失效對不分作品已被更正的事實放行（更正的新事實沿用這次的終止），「新事實已被取代」與 `correct` 的範圍衝突不放行。又被擱置或資料有誤就整個退回、維持待決，說明寫重查沒過的理由。
+   - **`corrected_target`（Task 8 第二輪，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：被擱置的是取代、失效、`remember.supersedes`（對象不分作品已被更正，或更正它的新事實已被取代）。（第二輪曾把範圍跟現有更正互相包含的 `correct` 也擱置成這種，第三輪拿掉。）`take_second` 在 SAVEPOINT 裡把整筆操作重新套一次，所有檢查照常重查；取代、失效對不分作品已被更正的事實放行（更正的新事實沿用這次的終止），「新事實已被取代」不放行。又被擱置或資料有誤就整個退回、維持待決，說明寫重查沒過的理由。
    - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
 3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
    - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。
@@ -713,6 +713,17 @@ test('supersede 帶非空 route：Store 丟「路線在第 2 步才開放」', (
 4. **I3 作品範圍**：新事實的作品要等於更正的範圍（不分作品時等於舊事實的作品），Store 拒絕、套用層當格式錯略過。同一條事實上範圍互相包含（一筆不分作品，或作品的 `based_on` 鏈含另一部）的兩筆更正不同時生效：Store 拒絕並指引更正那筆的新事實，套用層擱置成 `corrected_target`，三種更正決議都重查；`cacheProblems` 加檢查。`based_on` 建立後不能改，判斷結果固定。
 5. **M1**：`correct` 回傳的 `affected` 只列在這次範圍查詢時會出現的事實。**M2**：`canon_downgrade` 目前只會由同步進來的操作或看不到舊事實的 Store 寫入產生；作者直接接受較低等級的更正要等 Task 10 的 `decide`，`double_correct` 的說明照此改寫。**M3 效能待辦**：`corrected()`、`needs_review` 每條客體事實多查一次事件表（有 `fact_events(fact_id)` 索引），`affectedOf` 每層查客體（加了 `facts(object_fact)` 索引，配合既有的 `facts(object_kind, object_ref)`）；資料量大時再考慮把「被更正的範圍」快取在事實上。
 6. 重播語意改了，`REPLAY_REV` 升到 14。
+
+**Task 8 第三輪（2026-12-09；跟上文衝突時以這裡為準）**
+
+**待亞澤確認（主控 12-09 依推薦先做）**：第二輪第 4 點「範圍互相包含的兩筆更正不同時生效」會讓原作卡死（續作有了範圍內的更正之後，原作就不能再做不分作品或原作範圍的勘誤），改成「最具體範圍勝出」：
+
+1. **查詢**：給了 `work = W` 時，一條更正的新事實，若被更正的那條事實在 W 的作品鏈上另有範圍較具體的生效更正（鏈上越靠近 W 越具體，不分作品最寬），這條新事實跟已被更正一樣不呈現（舊事實本身已被那筆較具體的更正濾掉）；引用它的事實標待審閱。沒給 `work` 照舊規則（只濾 `corrected_by`，作品範圍的更正不濾舊事實）。實作在 `query.mjs` 的 `corrected()`／`overridden()`，`recall`、`search`、`remember` 的 `sameKindActive`、`needs_review` 都走它。
+2. **寫入**：拿掉第二輪第 4 點的範圍互相包含規則：Store 不再拒絕、套用層不再擱置成 `corrected_target`、三種更正決議不再重查。續作已有範圍內更正時，原作範圍或不分作品的勘誤可以寫入；反過來也可以。同一範圍仍是 `double_correct`（Store 拒絕、套用層擱置）。新事實的作品等於更正範圍的規則（第二輪 I3 的前半）不變。
+3. **affected**：帶作品範圍的更正，會蓋過作品鏈上範圍較寬的生效更正的新事實，引用那些新事實（三層內）的事實也列進 `affected`。
+4. **檢查**：`cacheProblems` 拿掉「範圍互相包含」那條；性質測試改用查詢層同一套濾網，檢查查 `w`、`w2` 時同一條被更正的事實（本身與它直接的更正新事實）最多呈現一條，並統計範圍互相包含、同時生效的組數。
+5. 重播語意改了，`REPLAY_REV` 升到 15。
+6. 已知限制：不帶 `work` 的查詢跨作品，原事實的作品不分作品（`work` 為空）時，不分作品的勘誤與續作的更正會同時列出（各帶自己的作品）；這是舊規則本來的行為。
 
 
 **Files:**
