@@ -718,6 +718,37 @@ test('純版本 1 的歷史不變：v1 清單拿掉 t1 又加回，v1 的紀錄�
   assert.deepEqual(conflicts(held), [[ren.id, 'time_point_reinserted', 'pending']]);
 });
 
+// ---- 第五輪 Minor：Store 入口拒絕跟同步後擱置不同。入口拒絕不寫操作、不留衝突，待決清單沒有東西可選；錯誤訊息要講原因與做法 ----
+test('Store 入口拒絕：B 已同步 A 的移除重插，再改名、建立帶時間的單位、改單位時間：寫入前丟錯，訊息帶原因與做法；不寫操作、不留衝突', () => {
+  const ca = mkdirs();
+  const a = openStore(ca);
+  a.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1', 't2'] });
+  const w = a.createUnit('s1', { kind: 'work', title: '作品' });
+  const c0 = a.createUnit('s1', { kind: '章', title: '序章', parent: w });
+  a.removeTimePoint('s1', 't1');
+  a.insertTimePoint('s1', { id: 't1', after: 't2' });
+  // B 完整同步 A 的操作檔
+  const cb = mkdirs();
+  fs.mkdirSync(cb.opsDir, { recursive: true });
+  for (const f of fs.readdirSync(ca.opsDir).filter((x) => x.endsWith('.jsonl'))) fs.copyFileSync(path.join(ca.opsDir, f), path.join(cb.opsDir, f));
+  const b = openStore(cb);
+  const n = lines(b);
+  const why = /被移除後又以同一個 id 重插過/;
+  const how = /沒有寫入操作紀錄，也沒有留下待決衝突/;
+  const fix = /做重插的那台裝置.*另一個 id 的時間點/;
+  for (const fn of [() => b.updateTimePoint('s1', 't1', { label: '新名' }),
+    () => b.createUnit('s1', { kind: '章', title: '一', parent: w, timeFrom: 't1' }),
+    () => b.updateUnit('s1', c0, { timeTo: 't1' })]) {
+    assert.throws(fn, (e) => why.test(e.message) && how.test(e.message) && fix.test(e.message), '訊息要帶原因與做法');
+  }
+  assert.equal(lines(b), n);
+  assert.deepEqual(b.listConflicts('s1'), []);
+  // 照建議做：在重插那台（A）寫，照常
+  a.updateTimePoint('s1', 't1', { label: '新名' });
+  a.createUnit('s1', { kind: '章', title: '一', parent: w, timeFrom: 't1' });
+  assert.deepEqual(a.listConflicts('s1'), []);
+});
+
 // ---- 第四輪 I4：轉換型引用（before、單位的 after）保留引用資訊，上游被擱置就連鎖擱置 ----
 test('insert／move 的 before 指向被擱置的插入：連鎖擱置（不能只看換算出來的 after）', () => {
   const xA = ins('x', 't0', 20, 'A');

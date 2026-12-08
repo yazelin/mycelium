@@ -239,6 +239,20 @@ export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
+// Store 入口拒絕時給作者的做法（第五輪 Minor）。鍵是套用層會擱置成的衝突種類。
+const ENTRY_ADVICE = {
+  time_point_reinserted: '這個時間點被移除後又以同一個 id 重插過，操作紀錄沒有因果資訊，認不出這台裝置看過重插。'
+    + '改在做重插的那台裝置上寫這筆（那台排在重插之後寫的照常套用），或改用另一個 id 的時間點（insert_time_point 插一個新的點再引用它）',
+  time_point_ref_held: '引用的時間點有一筆插入正等作者決定。先用 list_conflicts 找到那筆、用 resolve_conflict 決定，再重新寫入',
+  unit_ref_held: '引用的敘事單位有一筆建立或移動正等作者決定，或同 id 被另一次建立過。先用 list_conflicts 處理那筆，再重新寫入',
+  fact_ref_held: '引用的事實有一筆寫入正等作者決定。先用 list_conflicts 處理那筆，再重新寫入',
+  merge_ref_held: '引用的合併正等作者決定。先用 list_conflicts 處理那筆，再重新寫入',
+  cross_space_ref: '引用的事實在別的空間，或別的空間有同 id 的事實正等作者決定。改引用這個空間裡的事實，或先處理別的空間那筆衝突',
+  time_list_overwrite: '新的清單會讓現有事實或敘事單位的時間倒置，或少了已被引用的點。先改那些事實或單位的時間，或改用 insert_time_point、move_time_point 逐項調整',
+  time_point_violation: '引用的時間點不在清單裡，或已被移動。先用 list_time_points 確認現在的清單再重新寫入',
+  default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
+};
+
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
   const oplog = new OpLog({ dir: opsDir, device, deviceName, autoCommit });
@@ -318,7 +332,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     try {
       if (applyOp(db, op) === 'held' && strict) {
         const c = db.prepare('SELECT kind, detail FROM conflicts WHERE id = ?').get(op.id);
-        throw new Error(`這次寫入跟現有資料衝突，沒有寫入（${c?.kind}）：${c?.detail ?? ''}`);
+        // 入口拒絕跟同步進來後擱置不同（第五輪 Minor）：這裡什麼都沒寫，待決清單沒有這筆可以「改採後到者」，訊息要講清楚怎麼辦
+        throw new Error(`這次寫入跟現有資料衝突，沒有寫入（${c?.kind}）：${c?.detail ?? ''}。`
+          + `（同步進來的操作碰到這種情況會擱置成待決衝突；這裡是本機寫入前就擋下）這筆沒有寫入操作紀錄，也沒有留下待決衝突，待決清單裡沒有它可以選。`
+          + `做法：${ENTRY_ADVICE[c?.kind] ?? ENTRY_ADVICE.default}`);
       }
       oplog.append(op);
       db.exec('RELEASE emit_op');
