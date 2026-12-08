@@ -530,6 +530,47 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    - [ ] `take_second` 撤下先到者時（例如 `double_supersede` 把先到的事件改 `ignored`、新事實改 `held`），重新檢查已經引用先到者的操作，並留下紀錄；不能讓依賴靜默失效。
    - [ ] 驗證事件表與主線快取：補三向一致、每種到達順序、決議後重播的測試，以及負控制。
 
+**7b 設計補充（2026-12-09，7b 開工前寫；跟下文衝突時以這裡為準）**
+
+原則：寧可誤報（多一筆待決衝突），不可漏報、不可靜默丟資料；版本 1 在沒有衝突紀錄時重播結果不變；7a 的判斷、擱置與 UPDATE 全部保留，事件只加在 UPDATE 之後。
+
+1. **資料表**。`fact_events` 照下文的欄位，另加 `src`（`'v1'` 或 `'v2'`：寫這筆事件的操作是不是版本 2 以上）。`facts` 加 `status`（預設 `'active'`）、`route`、`own_valid_to`、`held_by`（事實變成 `held` 時，讓它不生效的那筆衝突 id；`refFact` 的擱置說明與 `against` 用它）。
+2. **事件引用的身分與世代核對**。事件不自己帶身分，身分由寫事件的操作帶、套用時核對；核對不過，操作整筆擱置，不寫事件。
+
+   | 引用 | `supersede`（版本 2，新操作） | `invalidate` 版本 2（7a 已有） | 版本 1（`remember.supersedes`、`invalidate`） |
+   |---|---|---|---|
+   | 對象事實 `fact_id` | `oldFactId`＋`oldFactGen`（寫入當下它的 `created_op`），`refFact` 核對。沒帶、對不上、它的寫入被擱置、資料列在但 `status = held`：`fact_ref_held`。從來不存在、在別的空間：丟錯（略過並警告） | `factId`＋`factGen`，同左 | 不帶身分。7a 的規則照舊：那個 id 有寫入沒生效（衝突表，7b 起也含 `status = held` 的資料列）就 `fact_ref_held`；在別的空間或別的空間有同 id 被擱置就 `cross_space_ref`；從來不存在照舊（`remember` 的事件記 `ignored`，`invalidate` 也記一筆 `ignored`） |
+   | `by_fact` | 這筆操作自己建立的新事實（身分就是這筆操作 id） | `by`＋`byGen`，`refFact` 核對 | `remember`：這筆自己的 `factId`；`invalidate` 的 `by`：7a 規則照舊，不帶身分 |
+   | 時間點 `at` | `at`＋`atGen`（章節軸寫入當下所在的節點），`pointWhy`：不在清單 `fact_time_missing`；被移動、移除後重插、沒帶節點 `fact_time_moved`（改採後到者放行）。新事實的 `validTo`＋`validToGen` 同一套。日期軸沒有時間點，只比字串 | `at`＋`atGen`，同左 | 不帶節點。7a 的 `v1ReinsertWhy` 照舊（移除後重插過擱置成 `time_point_reinserted`） |
+   | 空間 | 事件的 `space` 等於操作的空間；`refFact` 確認對象在同一個空間 | 同左 | 7a 的空間條件照舊 |
+   | 先後 | `at` 跟舊事實的 `valid_from` 是同一個 id：丟錯（Store 會先擋，提示改用 `correct`）；`at` 排在 `valid_from` 之前（另一台並行移動時間點造成）：擱置成 `fact_time_inverted`，不丟錯（丟錯等於靜默略過）。新事實的 `validTo` 早於 `at` 也是 `fact_time_inverted` | 7a 照舊 | 不檢查（歷史語意） |
+
+   `route` 非空：丟錯（第 2 步才開放，Store 先擋）。新事實帶 `validFrom` 或 `supersedes`：丟錯（新事實的開始就是 `at`）。新事實的客體用了不認得的引用種類：跟 `remember` 一樣擱置成 `fact_kind_unknown`（`unknownRefKind` 也看 `supersede.fact`）。新事實的 id 已經存在：`fact_clash`。
+3. **`supersede` 的套用順序**：格式丟錯 → 舊事實與新事實的引用核對（擱置）→ `fact_clash` → 其他擱置 → 建立新事實 → 判斷能不能取代（下文第 3 步，另外：舊事實的終止時間比不出先後時也算擋住）→ 擋住就新事實與事件 `held`、`held_by` 填這筆衝突，擱置成 `double_supersede`（`against` 是擋住它的事件 id；擋住它的是 `own_valid_to` 時是舊事實 id）；否則事件 `active`、`refreshCache`。被擱置在「建立新事實」之前的，不寫事實也不寫事件（跟 `remember` 相同）。
+4. **`HELD_TARGET.supersede = ['fact', fact.factId]`**：`supersede` 被擱置（任何種類），衝突表就記下它要建立的事實 id，之後只憑 id 引用它的版本 1 操作連鎖擱置；帶身分的版本 2 操作由 `refFact` 擋（見第 5 點）。
+5. **`refFact` 擋 `status = held`**：資料列在、身分也對，但 `status` 不是 `active`，回 `fact_ref_held`，`against` 是 `held_by`（沒有就用 `created_op`）。`heldFactWrite`（版本 1 只憑 id）同樣查資料列的 `status`。Store 寫入前也查，訊息說那條事實被擱置。查詢一律只回 `status = 'active'` 的事實：`visibleFacts`、`search` 的事實分支、`renderObject`（客體是不生效的事實就整條不呈現）、`cleanFact`（`superseded_by` 指向不生效的事實清成 null）、`getUnit`、`Store.remember` 的 `sameKindActive`。
+6. **`RESOLVERS.double_supersede`**：
+   - `take_second`：只在 `against` 是一筆 `active`、`kind = supersede` 的事件時才可能生效（擋住它的是失效或舊事實自帶的結束時，維持待決，只能 `keep_first`）。依序檢查：
+     1. **依賴**：先到事件的新事實 Fa 若已被引用（`status` 為 `active` 或 `held` 的事實以它為客體；`active` 或 `held` 的事件以它為對象或 `by_fact`，先到事件本身除外），不撤下，維持待決，衝突的 `detail` 改寫成「先到的新事實 Fa 已被 X、Y 引用，改採後到者會讓這些引用失去依據；這次選擇不生效。可以改選 keep_both，或保留先到者」。這就是撤下前的重查與紀錄：依賴不會被靜默改成指向不生效的事實。之後才寫進來、引用 Fa 的操作，Fa 已經是 `held`，由第 5 點擱置成 `fact_ref_held`。
+     2. 撤下先到者（事件改 `ignored`、Fa 改 `held`、`held_by` 填這筆衝突）之後，用同一套「能不能取代」重查後到者，並重查 `at` 還嚴格晚於舊事實的 `valid_from`、新事實的區間不倒置（時間點可能被並行移動過）。仍被擋就整個退回、維持待決並更新 `detail`。
+     3. 通過就後到的事件與新事實改 `active`、`held_by` 清空，`refreshCache(舊事實)`，回 `true`。
+   - `keep_both`：後到的事件改成取代 Fa（`fact_id = Fa`）。條件：`against` 是 `active` 的 `supersede` 事件、Fa 是 `active`、後到的 `at` 嚴格晚於 Fa 的 `valid_from`、Fa 在那個時間點沒被擋住（同第 3 步的判斷）。符合就事件與新事實改 `active`、兩條舊事實都 `refreshCache`；不符合回 `false`，維持待決。Fa 不被撤下，不必查依賴。
+   - `keep_first`：照舊是永久決議；重播時 `applyDeclined` 照常試一次，仍被擋住就留原本的衝突（新事實維持 `held`）。
+   這幾條登記進上面第 2 點的決議限制表，`tests/core/resolution-limits.test.mjs` 釘住。
+7. **主線快取與三向一致**：
+   - 版本 2 的 `supersede` 與決議處理函式改完事件就呼叫 `refreshCache`；`remember`（版本 1、2）與 `invalidate`（版本 1、2）照 7a 的 UPDATE，不呼叫 `refreshCache`。
+   - 快取一致的定義（`tests/core/helpers/events-check.mjs` 的 `cacheProblems`）：每條事實的 `valid_to` 等於「`active`、`route` 為空的 `end`、`supersede` 事件的 `at`，加上 `own_valid_to`」裡最早的一個；`superseded_by` 等於那一個的 `by_fact`（`own_valid_to` 是 null）。例外只有一種：事實有 `active` 的 `end` 事件時，`invalidate` 的 UPDATE 是 `COALESCE(by, superseded_by)`（舊程式的語意），`superseded_by` 可以是任一筆 `active` 事件的 `by_fact`。版本 1 的整份清單換序（舊程式寫的）可以讓快取跟事件的最早者不同，這種空間不檢查。
+   - 時間點移動（`ORDER_CHECKS`）與版本 2 的整份清單（`newlyInverted` 另加的事件檢查）：會讓 `active` 的事件早於事實的 `valid_from`，或讓某條事實「最早的終止」換成另一筆，一律擱置或拒絕（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）。版本 1 的清單照舊。
+   - `REF_COUNTERS` 加 `fact_events.at`，只算版本 2 的 `active`、`held` 事件：版本 1 的事件（含 `ignored`）不算，版本 1 的整份清單拿掉點的結果才跟以前一樣；版本 1 生效中的終止已經在 `facts.valid_to` 裡被算到。
+   - 三向一致的驗收：`assertThreeWay` 的傾印含 `fact_events` 與 `facts` 的新欄位；每次套用後 `cacheProblems` 為空；各到達順序（`assertEveryArrival`）結果相同；決議後整份重播結果相同。
+8. **版本**：`supersede` 是新操作類型，寫 `v: 2`；舊程式（7a 的 `OP_VERSION = 3`、更早的 2）遇到不認得的類型會丟 `UnsupportedOpError` 停下（用 `old-core` 取 8065cb8 實測）。現有操作類型不加新欄位，所以不升 `OP_VERSION`。重播語意改了（事件、`refFact` 擋 `held`、先後檢查與引用計數多了事件），`REPLAY_REV` 改成 8。
+9. **測試與負控制**：
+   - 定向：下文 Step 1 的八個測試；每種身分欄位沒帶、對不上、被擱置；`refFact` 擋 `held`；連鎖擱置（版本 1 只憑 id、版本 2 帶身分）；`take_second` 的依賴檢查與重查；`keep_both`；Store 的五種拒絕；MCP 的 `supersede`、`list_events`。
+   - 排列：兩筆 `supersede` 加一筆版本 1 取代、加一筆失效的每種到達順序；決議前後各一組。
+   - 決議後重播：`take_second`、`keep_both`、`keep_first` 之後整份重建、晚到更早的取代（Review Focus 3）。
+   - 性質測試：新檔 `tests/core/events.property.test.mjs`，三台裝置隨機寫版本 1／2 的取代、失效、`supersede`（含過期的身分）、移動時間點、決議；每筆的結局恰好一種，每套用一筆後 `cacheProblems` 為空、沒有 `active` 事實引用不生效的事實、每條事實最多一筆 `active` 的 `supersede` 事件；抽樣三向比對。五組種子。
+   - 負控制（`negctl7b.py`，沿用 7a 的清單再加）：拿掉 `visibleFacts` 的 `status` 濾網；版本 1 路徑改呼叫 `refreshCache`；拿掉 `HELD_TARGET.supersede`；`refFact` 不擋 `held`；`take_second` 不查依賴；`take_second` 不重查；`refreshCache` 不看 `own_valid_to`；`REF_COUNTERS` 不算事件；`ORDER_CHECKS` 不看事件；拿掉 `oldFactGen`、`atGen` 的核對；`double_supersede` 改成不擱置。
+
 **Files:**
 - Create: `core/events.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`invalidate` 第 169–176 行、`HANDLERS`）、`core/store.mjs`（`TABLES`、`remember` 裡的 `sameKindActive` 查詢、新方法、鎖包裝清單）、`core/query.mjs`（`visibleFacts` 第 84–95 行、`renderObject`、`search` 第 203–245 行、`getUnit`）、`core/timepoints.mjs`、`core/mcp.mjs`
