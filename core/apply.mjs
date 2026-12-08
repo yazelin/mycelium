@@ -252,7 +252,8 @@ const CHOICES = ['keep_first', 'take_second', 'keep_both'];
 function resolveConflict(db, op) {
   const { conflictId, choice } = op.data ?? {};
   if (!CHOICES.includes(choice)) throw new Error(`未知的衝突選擇：${choice}`);
-  const row = db.prepare('SELECT * FROM conflicts WHERE id = ?').get(nul(conflictId));
+  const row = db.prepare('SELECT * FROM conflicts WHERE id = ? AND space IS ?').get(nul(conflictId), nul(op.space));
+  // 衝突只能由同一個空間的解決操作解掉；空間不符當成找不到。解決時套用被擱置的操作一律用衝突紀錄自己的內容（含 space）。
   if (!row || row.status === 'resolved') {
     // 更早的操作晚到、整份重建後被擱置的對象換了，原本的選擇就不生效；新的衝突會再出現在待決定清單
     console.warn(`找不到待決定的衝突，這次選擇不生效：${conflictId}（${op.id}）`);

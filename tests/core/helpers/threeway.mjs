@@ -1,4 +1,6 @@
 // 三向測試輔助：牽涉重播的測試都要證明「換序套用、重開、整份重建三者結果相同」。
+// 保證層級：證明的是「經由 Store 的增量補套（含晚到的較早操作觸發整份重建）、重開、整份重建」三者相同；
+// 不保證「直接對 applyOp 以任意順序呼叫」結果相同，套用順序的約定由 catchUp／rebuildAll 負責。
 // 之後的任務重用：assertThreeWay(ops, { late })，ops 是一組操作，late 是晚到操作的 id。
 // 內容全是虛構的甲、乙、丙、丁。
 import assert from 'node:assert/strict';

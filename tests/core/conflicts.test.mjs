@@ -236,6 +236,33 @@ test('三向：選擇指向的衝突整份重建後換了對象，原選擇不�
   assert.equal(sorted.conflicts[0].status, 'pending');
 });
 
+test('別的空間的 resolve_conflict 經重播（不經 Store API）解不掉原空間的衝突，也不改任何資料表', (t) => {
+  withDemoHandlers(t);
+  const held = heldUpdate(10);
+  const other = (k, choice) => mkOp('resolve_conflict', { conflictId: held.id, choice }, k, { v: 2, space: 's2' });
+  const ops = [mkOp('create_space', { name: '另一部', kind: 'story', timeAxis: 'chapter', chapters: ['t0'] }, 6, { space: 's2' }),
+    ...baseOps(), held, other(11, 'take_second'), other(12, 'keep_first')];
+  const sorted = assertThreeWay(ops, { late: [held.id] });
+  assert.equal(sorted.conflicts.length, 1);
+  assert.equal(sorted.conflicts[0].status, 'pending');
+  assert.equal(sorted.entities.find((e) => e.id === 'e1').name, '甲');
+  // 同一空間的就能解
+  const ok = assertThreeWay([...ops, mkOp('resolve_conflict', { conflictId: held.id, choice: 'take_second' }, 13, { v: 2 })]);
+  assert.equal(ok.conflicts[0].status, 'resolved');
+  assert.equal(ok.entities.find((e) => e.id === 'e1').name, '甲二');
+});
+
+test('解決操作比它要解的被擱置操作早到（經 Store 的 catchUp）：結果與正常順序相同', (t) => {
+  withDemoHandlers(t);
+  const held = heldUpdate(10);
+  const pick = mkOp('resolve_conflict', { conflictId: held.id, choice: 'take_second' }, 11, { v: 2 });
+  const normal = threeWay([...baseOps(), held, pick]).sorted;
+  const r = threeWay([...baseOps(), held, pick], { late: [held.id] });
+  assert.deepEqual(r.arrived, normal);
+  assert.equal(r.arrived.conflicts[0].status, 'resolved');
+  assert.equal(r.arrived.entities.find((e) => e.id === 'e1').name, '甲二');
+});
+
 test('負控制：三向輔助抓得出「結果依到達順序而定」的處理函式', (t) => {
   withDemoHandlers(t);
   const stamp = mkOp('demo_stamp', {}, 10);
