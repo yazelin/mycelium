@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { oldCore, hasRev } from './helpers/old-core.mjs';
 
 test('本 repo 拿得到混用版本與舊庫升級要用的舊提交，載入得到 openStore', async () => {
-  for (const rev of ['a18c4b7', 'f045fce']) {
+  for (const rev of ['a18c4b7', 'f045fce', '8065cb8']) {
     assert.equal(hasRev(rev), true, `本 repo 應該有 ${rev}（淺層複製請先 git fetch --unshallow）`);
     const old = await oldCore(rev);
     assert.equal(typeof old?.openStore, 'function', rev);

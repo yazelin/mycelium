@@ -87,3 +87,29 @@ test('codex 重現：afterUnit 指向被擱置的單位建立。新版擱置；�
   s.close();
   assert.throws(() => old.openStore(cfgWith(ops)), (e) => e instanceof old.UnsupportedOpError && e.opId === v.id);
 });
+
+// ---- 7b：supersede 是新的操作種類（v: 2）。7a 結束時的程式（8065cb8）不認得，遇到要停下，不能略過照套 ----
+test('7b：新版 Store 寫出的 supersede；7a 的程式（8065cb8）開啟時停在那筆，不寫資料庫', async (t) => {
+  const old = await loadOld('8065cb8');
+  if (!old) return t.skip('拿不到 8065cb8');
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['甲', '乙', '丙'] });
+  const e = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
+  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測' }).factId;
+  s.supersede('s1', f, { at: '乙', objectText: '山上', audience: 'public', author: '測' });
+  const ops = s.oplog.readAll();
+  s.close();
+  const sup = ops.find((o) => o.type === 'supersede');
+  assert.equal(sup.v, 2);
+  const c = cfgWith(ops);
+  assert.throws(() => old.openStore(c), (err) => err instanceof old.UnsupportedOpError && err.opId === sup.id);
+  // 不寫資料庫：就算檔案被建立，也沒有任何事實寫進去
+  if (fs.existsSync(c.dbPath)) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(c.dbPath);
+    const has = db.prepare("SELECT name FROM sqlite_master WHERE name = 'facts'").get();
+    if (has) assert.equal(db.prepare('SELECT COUNT(*) AS n FROM facts').get().n, 0);
+    db.close();
+  }
+});
