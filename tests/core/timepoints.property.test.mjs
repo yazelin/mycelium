@@ -188,7 +188,8 @@ function implView(db) {
 // 「看過」用產生器記下的集合（寫入當下那個程序的畫面）。「改變擺放」只從看得到的結果判斷（清單前後、有沒有進衝突表）：
 //   - 生效的 move（沒被擱置、沒被略過）、生效的 remove（清單裡原本有、之後沒有）
 //   - 讓這個點出現的 insert（清單裡原本沒有、之後有）。例外：寫的人看過另一筆內容相同的 insert（5.1 視為同一筆）
-//   - 生效的整份清單：跟當時的清單完全相同不算；現有的點順序都沒變、只多了點，只算那幾個新點的建立；其他算全部的點都被重擺
+//   - 生效的整份清單：跟當時的清單完全相同不算。還沒用過增量操作時，其他清單都算全部的點被重擺一次；
+//     用過之後（現有的點順序不變、只多了點），只算那幾個新點的建立
 //   - 選了改採後到者而生效的 resolve_conflict：算被擱置那筆操作的擺放（作者同意照它擺），看過被擱置的那筆就算看過。
 //     寫那筆操作的裝置自己之後的移動或移除，對的正是這次擺放
 // 只看「寫的人最後看過的那次擺放」之後的操作：更早的已經被那次擺放蓋過。
@@ -199,6 +200,7 @@ function specCheck(ops, seen) {
   const byId = new Map(ops.map((o) => [o.id, o]));
   const db = openDb(':memory:');
   const out = { violations: [], checked: 0, guarded: 0, removes: 0, guardedRemoves: 0, viaList: 0, leakTypes: [] };
+  let inc = false; // 這個空間用過增量操作了沒：斷言自己記（有任何一筆時間點操作生效過），不讀實作的標記
   const events = []; // { point（'*' 表示全部）, needs: [要看過的操作 id], insert?: 內容 }
   const listOf = () => { const sp = db.prepare('SELECT 1 AS x FROM spaces WHERE id = ?').get(SP); return sp ? orderedIds(db, SP) : []; };
   const conflictOf = (id) => db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(id);
@@ -212,7 +214,8 @@ function specCheck(ops, seen) {
     } else if (op.type === 'set_chapters' || (op.type === 'create_space' && d.chapters != null)) {
       if (J(before) === J(after)) return;
       const kept = after.filter((id) => before.includes(id));
-      if (J(kept) === J(before)) for (const id of after) { if (!before.includes(id)) events.push({ point: id, needs }); }
+      // 「只算新點的建立」限於用過增量操作之後；之前的整份覆寫只要清單有變，就是把每個點都重擺一次
+      if (inc && J(kept) === J(before)) for (const id of after) { if (!before.includes(id)) events.push({ point: id, needs }); }
       else events.push({ point: '*', needs });
     }
   };
@@ -249,8 +252,14 @@ function specCheck(ops, seen) {
       }
       if (op.type === 'resolve_conflict') {
         const c = conflictOf(d.conflictId);
-        if (pending.has(d.conflictId) && c?.status === 'resolved' && c.resolution === 'take_second' && byId.has(d.conflictId)) effectOf(byId.get(d.conflictId), [d.conflictId], before, after);
-      } else if (!held) effectOf(op, [op.id], before, after);
+        if (pending.has(d.conflictId) && c?.status === 'resolved' && c.resolution === 'take_second' && byId.has(d.conflictId)) {
+          effectOf(byId.get(d.conflictId), [d.conflictId], before, after);
+          if (M.isTimePointOp(byId.get(d.conflictId).type)) inc = true;
+        }
+      } else if (!held) {
+        effectOf(op, [op.id], before, after);
+        if (M.isTimePointOp(op.type)) inc = true;
+      }
     }
   } finally { db.close(); }
   return out;
@@ -675,4 +684,23 @@ test('舊格式的失效讓事實的失效點指到某個點：把那個點移�
   assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
   assert.deepEqual(v.conflicts.map((c) => [c.id, c.kind]), [[ops[4].id, 'time_point_violation'], [ops[5].id, 'time_point_violation']]);
   assert.equal(check(ops, 8), null);
+});
+
+// 規格斷言自己的回歸（第四次複審）：還沒用過增量操作時的整份覆寫會重新擺放每個點，寫的人看過那份清單就算看過那些點的擺放。
+// 原本只記多出來的點，把下面這些合法序列誤判成違反。
+test('規格斷言：增量之前的整份覆寫算重新擺放所有的點，看過它之後的移動不算違反', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'b', 'c']),
+    ['set_chapters', { chapters: ['b', 'c'] }, 10, 'A'],
+    ['set_chapters', { chapters: ['a', 'b', 'p', 'c'] }, 11, 'B'], // B 沒看過 A 那份
+    ['move_time_point', { id: 'b', after: 'c', fromNode: 'op-B0011-0003:1' }, 12, 'B', 2]]);
+  const seen = new Map([[ops[1].id, new Set([ops[0].id])], [ops[2].id, new Set([ops[0].id])], [ops[3].id, new Set([ops[0].id, ops[2].id])]]);
+  const v = finalView(ops);
+  assert.deepEqual([v.order, v.conflicts], [['a', 'p', 'c', 'b'], []]);
+  assert.deepEqual(specCheck(ops, seen).violations, []);
+  assert.equal(check(ops, 12, { seen }), null);
+  for (const seed of [20270311, 20270566, 20271320]) {
+    const g = generate(seed);
+    assert.deepEqual(specCheck(g.ops, g.seen).violations, [], `種子 ${seed}`);
+  }
 });
