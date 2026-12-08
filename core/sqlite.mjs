@@ -60,15 +60,31 @@ CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 export const SCHEMA_VERSION = 3;
 const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
 
+// 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
+export class NewerDbError extends Error {
+  constructor(dbVersion, supported, path) {
+    super(`這個記憶庫已被較新版的 mycelium 升級到格式 ${dbVersion}，這個程式只支援到格式 ${supported}，請升級 mycelium 後再開啟（不要刪除庫檔：${path}）`);
+    this.name = 'NewerDbError';
+    this.dbVersion = dbVersion;
+    this.supported = supported;
+    this.path = path;
+  }
+}
+
 export function openDb(path) {
   const db = new DatabaseSync(path);
   // 多個程序（多個 MCP server、命令列 sync）可能同時開同一個檔：等鎖最多 5 秒，並用 WAL 讓讀寫不互擋。
   db.exec('PRAGMA busy_timeout = 5000');
+  // 版本檢查必須在任何寫入（journal_mode、建表、遷移）之前：只讀 user_version，遇到較新的就原封不動關閉。
+  const ver = db.prepare('PRAGMA user_version').get().user_version;
+  if (ver > SCHEMA_VERSION) {
+    db.close();
+    throw new NewerDbError(ver, SCHEMA_VERSION, path);
+  }
   db.exec('PRAGMA journal_mode = WAL');
   // 資料庫只是可從操作紀錄重建的快取：WAL 下用 NORMAL 不會損壞，只是斷電時可能少最後幾筆，下次開啟由 catchUp 補回。
   // 每次寫入不必等磁碟同步，寫入快好幾倍。
   db.exec('PRAGMA synchronous = NORMAL');
-  const ver = db.prepare('PRAGMA user_version').get().user_version;
   if (ver !== SCHEMA_VERSION) {
     const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
     if (hasTables) {

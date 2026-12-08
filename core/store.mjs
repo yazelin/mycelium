@@ -1,7 +1,7 @@
 // Store：把 SQLite（applyOp）、操作檔（OpLog）與混合時鐘綁在一起，提供寫入 API。
 // 每次寫入：建 op → 在 SAVEPOINT 裡先 applyOp → 成功才 append 到操作檔（含 commit）→ RELEASE。
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
-import { openDb } from './sqlite.mjs';
+import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
 import { applyOp, compareOps, assertSupported, UnsupportedOpError } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
@@ -54,6 +54,9 @@ export function rebuildAll(db, ops) {
   valid.sort(compareOps);
   db.exec('SAVEPOINT rebuild_all');
   try {
+    // 程序開著期間庫可能被較新版升級：清空前再確認一次格式，較新就拒絕。
+    const dbVer = db.prepare('PRAGMA user_version').get().user_version;
+    if (dbVer > SCHEMA_VERSION) throw new NewerDbError(dbVer, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
     for (const t of TABLES) db.exec(`DELETE FROM ${t}`);
     for (const op of valid) replayOp(db, op);
     db.exec('RELEASE rebuild_all');
