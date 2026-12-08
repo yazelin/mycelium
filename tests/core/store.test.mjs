@@ -331,10 +331,16 @@ test('rebuildAll 中途失敗：回滾，舊資料保留', () => {
   const s = openStore(mkdirs());
   const { a } = seed(s);
   const ops = s.oplog.readAll();
-  const bomb = { id: 'x', get hlc() { throw new Error('壞掉的操作'); } };
-  assert.throws(() => rebuildAll(s.db, [...ops, bomb]), /壞掉的操作/);
+  // 注入：一筆認得的操作，寫 applied 時被觸發器擋下（replayOp 的善後也寫 applied，所以錯誤會往外丟）。
+  // 這時 rebuildAll 已經清空衍生資料表，要靠 SAVEPOINT 回滾才能保住舊資料。注入的操作排在最前面，失敗時其餘操作還沒重播。
+  const boom = { id: 'x-boom', dev: 'A', hlc: '0000000000001-0000-A', type: 'create_entity', space: SP,
+    data: { entityId: 'boom', type: 'person', name: '丁' } };
+  s.db.exec(`CREATE TEMP TRIGGER boom BEFORE INSERT ON applied WHEN NEW.op_id = 'x-boom'
+    BEGIN SELECT RAISE(ABORT, '注入的失敗'); END`);
+  assert.throws(() => rebuildAll(s.db, [...ops, boom]), /注入的失敗/);
   assert.equal(s.db.prepare('SELECT name FROM entities WHERE id=?').get(a).name, '林小雨');
   assert.equal(s.db.prepare('SELECT COUNT(*) n FROM applied').get().n, ops.length);
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM facts').get().n, 1);
   s.close();
 });
 
@@ -495,7 +501,7 @@ for (const [label, patch] of [['格式版本過高', { v: 2, type: 'create_entit
       data: { entityId: 'n1', type: 'person', name: '甲' }, ...patch };
     const file = path.join(cfg.opsDir, 'other-ZZZ.jsonl');
     fs.writeFileSync(file, JSON.stringify(alien) + '\n');
-    assert.throws(() => openStore(cfg), (e) => e instanceof UnsupportedOpError && /請升級 mycelium/.test(e.message) && e.opId === '01ALIEN');
+    assert.throws(() => openStore(cfg), (e) => e instanceof UnsupportedOpError && /升級 mycelium/.test(e.message) && e.opId === '01ALIEN');
     const db = openDb(cfg.dbPath);
     assert.equal(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01ALIEN'), undefined);
     assert.equal(db.prepare('SELECT name FROM entities WHERE id = ?').get(a).name, '林小雨');
@@ -700,5 +706,29 @@ test('舊版略過並記成已處理的看不懂操作：開啟、補套、重�
   fs.writeFileSync(alienFile, text);
   assert.throws(() => catchUp(s2), only);
   assert.throws(() => rebuild(s2), only); // 重建
+  s2.close();
+});
+
+test('兩筆看不懂的操作（檔案順序與排序鍵相反）：三條路徑都回報排序鍵最前的那一筆', () => {
+  const mk = () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    s.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+    s.close();
+    const late = { id: '01LATE', dev: 'ZZZ', hlc: '9999999999005-0000-ZZZ', type: 'nope', space: SP, data: {} };
+    const early = { id: '01EARLY', dev: 'ZZZ', hlc: '9999999999001-0000-ZZZ', v: 7, type: 'create_entity', space: SP, data: {} };
+    // 檔案順序：晚的在前、早的在後
+    fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), [late, early].map((o) => JSON.stringify(o)).join('\n') + '\n');
+    return cfg;
+  };
+  const first = (e) => e instanceof UnsupportedOpError && e.opId === '01EARLY' && /第 2 行/.test(e.message);
+  assert.throws(() => openStore(mk()), first);
+  const c2 = mk();
+  const keep = fs.readFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), 'utf8');
+  fs.rmSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'));
+  const s2 = openStore(c2);
+  fs.writeFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), keep);
+  assert.throws(() => catchUp(s2), first);
+  assert.throws(() => rebuild(s2), first);
   s2.close();
 });

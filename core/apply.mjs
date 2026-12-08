@@ -247,15 +247,15 @@ export const OP_VERSION = 1;
 // 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。
 export class UnsupportedOpError extends Error {
   constructor(op, reason, where) {
-    const v = Number.isInteger(op?.v) ? op.v : 1;
+    const v = op?.v === undefined ? '1' : JSON.stringify(op.v);
     const loc = where ? `（${where.file} 第 ${where.line} 行）` : '';
-    super(`看不懂操作 ${op?.id}（${op?.type}，格式版本 ${v}）${loc}：${reason}。請升級 mycelium 再開啟`
-      + `（需要能處理格式版本 ${v} 與「${op?.type}」的較新版；目前這版只支援到格式版本 ${OP_VERSION}，`
-      + '升級後這筆操作不用另外處理，會自動套用）');
+    super(`看不懂操作 ${op?.id}（${op?.type}，格式版本 ${v}）${loc}：${reason}。`
+      + `可能需要升級 mycelium 再開啟（目前這版只支援到格式版本 ${OP_VERSION}，升級後這筆操作會自動套用）；`
+      + '若這筆不是較新版本寫的，則是資料有誤，需要修復那一行');
     this.name = 'UnsupportedOpError';
     this.opId = String(op?.id);
     this.opType = String(op?.type);
-    this.opV = v;
+    this.opV = op?.v === undefined ? 1 : op.v;
     this.op = op;
     this.reason = reason;
     this.where = where ?? null;
@@ -263,17 +263,17 @@ export class UnsupportedOpError extends Error {
 }
 
 // 純函式：這筆操作程式看不看得懂。只看操作本身（v、type），不看資料庫、不看 applied。
-// 看不懂（格式版本高於 OP_VERSION、類型不在處理表）丟 UnsupportedOpError；
-// v 本身不是正整數屬於資料有誤，不在這裡處理（applyOp 會丟一般 Error，重播時略過並警告）。
+// 沒有 v 欄視為版本 1；明示的 v 只要不是「1 到 OP_VERSION 的整數」、或類型不在處理表，一律看不懂，
+// 丟 UnsupportedOpError（不略過、不記 applied）。
 export function assertSupported(op, where) {
   const v = op.v === undefined ? 1 : op.v;
-  if (Number.isInteger(v) && v > OP_VERSION) throw new UnsupportedOpError(op, `格式版本高於程式支援的 ${OP_VERSION}`, where);
+  if (!Number.isInteger(v) || v < 1 || v > OP_VERSION) {
+    throw new UnsupportedOpError(op, `操作格式版本 ${JSON.stringify(v)} 不在支援的範圍（1 到 ${OP_VERSION} 的整數）`, where);
+  }
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
 }
 
 export function applyOp(db, op) {
-  const v = op.v === undefined ? 1 : op.v;
-  if (!Number.isInteger(v) || v < 1) throw new Error(`操作格式版本要是正整數：${JSON.stringify(op.v)}`);
   assertSupported(op);
   const handler = HANDLERS[op.type];
   db.exec('SAVEPOINT apply_op');

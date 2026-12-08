@@ -129,14 +129,18 @@ test('未知類型與失敗時整體回滾', () => {
   const db = setup();
   const before = count(db);
   assert.throws(() => applyOp(db, op('nope', {})), /未知的操作類型/);
-  const ce = () => op('create_entity', { entityId: 'z', type: 'person', name: '甲' });
+  const one = op('create_entity', { entityId: 'z', type: 'person', name: '甲' });
+  const ce = () => one;
   assert.throws(() => applyOp(db, op('nope', {})), UnsupportedOpError);
   assert.throws(() => applyOp(db, { ...ce(), v: 2 }), UnsupportedOpError);
-  assert.throws(() => applyOp(db, { ...ce(), v: 0 }), (e) => !(e instanceof UnsupportedOpError));
-  assert.throws(() => applyOp(db, { ...ce(), v: '1' }), (e) => !(e instanceof UnsupportedOpError));
-  assert.throws(() => applyOp(db, { ...ce(), v: 1.5 }), (e) => !(e instanceof UnsupportedOpError));
+  for (const v of [0, -1, '1', 1.5, null, {}, [1], 99]) {
+    assert.throws(() => applyOp(db, { ...ce(), v }), (e) => e instanceof UnsupportedOpError && e.message.includes(JSON.stringify(v)), `v=${JSON.stringify(v)}`);
+  }
+  assert.equal(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(ce().id), undefined);
   assert.throws(() => applyOp(db, op('remember', { factId: 'f9', subjectId: 'e1', predicate: 'p', validFrom: '一', audience: 'x:y', author: 'a' })), /未知的可見範圍/);
   assert.deepEqual(count(db), before);
+  applyOp(db, { ...one, v: 1 }); // 明示 v:1 與沒有 v 相同，可以套用
+  assert.ok(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(one.id));
 });
 
 test('compareOps 依 hlc、dev、id 排序', () => {

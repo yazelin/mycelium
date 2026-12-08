@@ -33,15 +33,25 @@ function validOps(ops) {
 // 舊版略過並記成已處理的、別的程序已套用的，一樣要擋。依 (hlc, dev, id) 排序，三條路徑停在同一筆。
 // 檢查在動資料庫之前做，看不懂的操作出現時，資料庫完全不變。
 export function assertAllSupported(ops) {
-  for (const op of [...ops].sort(compareOps)) assertSupported(op, opSource(op));
+  let first = null;
+  for (const op of ops) {
+    try {
+      assertSupported(op, opSource(op));
+    } catch (e) {
+      if (!(e instanceof UnsupportedOpError)) throw e;
+      if (!first || compareOps(op, first.op) < 0) first = { op, e };
+    }
+  }
+  if (first) throw first.e;
 }
 
 // 清空所有由操作衍生的資料表後，依 (hlc, dev, id) 排序重播全部操作。
 // vectors 不是操作衍生的（由嵌入流程另外寫入），保留不動。
 // 整個清空＋重播包在一個交易（SAVEPOINT，可巢狀在外層交易裡）；失敗就回滾，舊資料保留。
 export function rebuildAll(db, ops) {
-  const valid = ops.filter(isValidOp).sort(compareOps);
+  const valid = ops.filter(isValidOp);
   assertAllSupported(valid);
+  valid.sort(compareOps);
   db.exec('SAVEPOINT rebuild_all');
   try {
     for (const t of TABLES) db.exec(`DELETE FROM ${t}`);
