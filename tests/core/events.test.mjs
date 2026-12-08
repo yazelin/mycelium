@@ -721,3 +721,23 @@ test('第二輪 I1：沒有時間的取代擋住後到者時的決議：keep_bot
   assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').superseded_by, row(d, 'fa').status], ['t4', 'fb', 'held']);
   assert.deepEqual(cacheProblems(d), []);
 });
+
+// ---- 第三輪 1：版本 1 的例外只限相關事件全是版本 1 ----
+test('第三輪 1：版本 2 沒有時間的取代之後，版本 1 的 remember 再取代同一條事實：擱置成 double_supersede（混用版本不走版本 1 例外）', () => {
+  const fa = mkOp('remember', { factId: 'fa', subjectId: 'c', subjectKind: 'unit', subjectGen: 'op-A-0007', predicate: '揭露',
+    object: { kind: 'text', text: '山上' }, audience: 'public', supersedes: ['f0'], supersedesGen: ['op-A-0010'] }, 15, { v: 2 });
+  const { d } = assertEveryArrival([...baseOps(), ...unitOps(), f0], [fa, v1sup('fb', '船上', 't4', 21, 'B')]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']]);
+  assert.deepEqual([row(d, 'fb').status, row(d, 'f0').superseded_by, row(d, 'f0').valid_to], ['held', 'fa', null]);
+  assert.deepEqual(ev(d).map((e) => e[5]), ['active', 'held']);
+  assert.deepEqual(cacheProblems(d), []);
+  // 決議：take_second 撤下 fa、fb 生效
+  const d2 = assertThreeWay([...baseOps(), ...unitOps(), f0, fa, v1sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', 'take_second', 30)]);
+  assert.deepEqual([row(d2, 'fa').status, row(d2, 'fb').status, row(d2, 'f0').valid_to, row(d2, 'f0').superseded_by], ['held', 'active', 't4', 'fb']);
+  assert.deepEqual(cacheProblems(d2), []);
+  // 對照：全是版本 1 時照 7a（第二筆生效、沒有衝突）
+  const v1undated = mkOp('remember', { factId: 'fa', subjectId: 'e1', predicate: '住在', objectText: '山上', audience: 'public', supersedes: ['f0'] }, 15);
+  const d3 = assertThreeWay([...baseOps(), f0, v1undated, v1sup('fb', '船上', 't4', 21, 'B')]);
+  assert.equal(d3.conflicts.length, 0);
+  assert.equal(row(d3, 'f0').superseded_by, 'fb');
+});

@@ -278,13 +278,29 @@ function remember(db, op, opts = {}) {
     && !db.prepare('SELECT 1 AS x FROM episodes WHERE id = ? AND space IS ?').get(d.sourceEpisode, nul(op.space))) {
     console.warn(`事實的來源紀錄不存在，照舊寫入：${d.sourceEpisode}（${op.id}）`);
   }
-  if (fresh) db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
+  // 7b 第三輪 1：要取代的事實已有版本 2（以上）寫的生效取代（不論有沒有時間）：版本 1 的例外只限相關事件全是版本 1，
+  // 這裡整筆擱置成 double_supersede（新事實與事件 held），作者在待決清單決議。全是版本 1 的照 7a 的 UPDATE。
+  const olds1 = Array.isArray(d.supersedes) ? d.supersedes : [];
+  const blockers1 = olds1.map((oldId) => activeSupersedes(db, oldId).find((e) => e.src === 'v2') ?? null);
+  const bi1 = blockers1.findIndex((b) => b !== null);
+  const insert = (status, heldBy) => db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?,?,?,?)`)
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op), nul(d.validTo));
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op), nul(d.validTo), status, heldBy);
+  if (bi1 >= 0) {
+    if (fresh) {
+      insert('held', String(op.id));
+      ftsSet(db, 'fact', d.factId, op.space, [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
+    }
+    olds1.forEach((oldId, i) => addEvent(db, { id: `${op.id}:s${i}`, space: op.space, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
+      status: 'held', op }));
+    return hold(db, op, 'double_supersede', blockers1[bi1].id,
+      `事實 ${olds1[bi1]} 已經被 ${blockers1[bi1].by_fact} 取代（事件 ${blockers1[bi1].id}，較新版的程式寫的）；這筆版本 1 的 remember 擱置，新事實 ${d.factId} 不生效`);
+  }
+  if (fresh) insert('active', null);
   // 被取代的舊事實依約定已存在；若不存在，UPDATE 不影響任何列，略過（在別的空間的上面已經擱置）。
   // 7b：UPDATE 照舊，之後每條加一筆 supersede 事件（UPDATE 有改到列是 active，否則 ignored；不重算快取）
   let si = 0;

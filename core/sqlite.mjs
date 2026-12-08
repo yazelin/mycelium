@@ -155,7 +155,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //    時間點的引用計數與先後檢查加入事件。
 // 9：7b 第二輪：「已有生效的取代」含沒有時間的取代；涉及版本 2 事件的事實，own_valid_to 也算時間點的引用；
 //    版本 2 remember 的 supersedes 遇到已有生效的取代擱置成 double_supersede。
-export const REPLAY_REV = 9;
+// 10：7b 第三輪：版本 1 的 remember 遇到版本 2 寫的生效取代擱置；決議逐條重查；版本 2 建立的事實 own_valid_to 算引用；衝突的相關事實。
+export const REPLAY_REV = 10;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

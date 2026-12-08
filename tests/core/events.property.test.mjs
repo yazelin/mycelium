@@ -64,7 +64,7 @@ function gen(r) {
       const id = `v${i}`;
       if (r.int(2)) {
         // 第二輪 I4：版本 2 的 remember 取代（已有生效的取代就擱置成 double_supersede）
-        op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `新處${i}` }, validFrom: at, validFromGen: seedNode(at),
+        op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `新處${i}` }, ...(r.int(4) ? { validFrom: at, validFromGen: seedNode(at) } : {}),
           audience: 'public', supersedes: [target], supersedesGen: [made.get(target)] }, k, { dev, v: 2 });
         made.set(id, op.id);
         sups.push(op.id);
