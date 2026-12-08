@@ -1,0 +1,324 @@
+// 時間點的對照模型：照設計 5.1、5.9 與計畫 Task 4 的規則表另外寫一份，不讀實作的資料庫、不呼叫實作的函式。
+// 性質測試拿它獨立預測每筆操作「生效、擱置（哪一種）、還是資料有誤被略過」，以及套用後的清單、節點、標記與衝突。
+//
+// 跟實作刻意不同的地方：
+//  - 清單順序不用堆疊走訪，改成替每個節點算出「從根到它的鍵路徑」再整批排序
+//    （路徑逐段比，鍵較大的在前；一條是另一條的開頭時，短的在前）。
+//  - 沒有「新節點最晚就直接接在錨點後」的捷徑，每次都重排。
+//  - 引用、衝突都記在模型自己的陣列與 Map 裡。
+const CHOICES = ['keep_first', 'take_second', 'keep_both'];
+const TP = ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point'];
+
+class Skip extends Error {}
+const skip = (why) => { throw new Skip(why); };
+
+export const sortOps = (ops) => ops.slice().sort((a, b) => {
+  for (const k of ['hlc', 'dev', 'id']) {
+    const x = String(a[k] ?? '');
+    const y = String(b[k] ?? '');
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+});
+
+export function newState() {
+  return { spaces: new Map(), conflicts: new Map(), facts: new Map(), episodes: new Map() };
+}
+
+const keyOf = (op, idx) => [String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx];
+// 鍵較大的排前面
+function laterFirst(a, b) {
+  for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[i] > b[i] ? -1 : 1;
+  return 0;
+}
+
+// 清單順序：每個節點的路徑是從根到它一路上的鍵。
+export function order(sp) {
+  if (!sp) return [];
+  const paths = new Map();
+  const pathOf = (n) => {
+    if (!paths.has(n.node)) paths.set(n.node, n.parent == null ? [n.key] : [...pathOf(sp.nodes.get(n.parent)), n.key]);
+    return paths.get(n.node);
+  };
+  const all = [...sp.nodes.values()];
+  all.sort((x, y) => {
+    const a = pathOf(x);
+    const b = pathOf(y);
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      const c = laterFirst(a[i], b[i]);
+      if (c) return c;
+    }
+    return a.length - b.length;
+  });
+  return all.filter((n) => !n.vacated).map((n) => n.id);
+}
+
+const live = (sp, id) => [...sp.nodes.values()].find((n) => !n.vacated && n.id === id) ?? null;
+
+function refs(st, space, id) {
+  let n = 0;
+  for (const f of st.facts.values()) if (f.space === space && (f.from === id || f.to === id)) n++;
+  for (const e of st.episodes.values()) if (e.space === space && e.at === id) n++;
+  return n;
+}
+
+// 引用 pid 的事實裡，有沒有開始晚於結束的
+function invertedBy(st, space, ids, pid) {
+  const rank = new Map(ids.map((id, i) => [id, i]));
+  for (const f of st.facts.values()) {
+    if (f.space !== space || (f.from !== pid && f.to !== pid)) continue;
+    if (f.from == null || f.from === '' || f.to == null || f.to === '') continue;
+    if (rank.has(f.from) && rank.has(f.to) && rank.get(f.from) > rank.get(f.to)) return true;
+  }
+  return false;
+}
+
+function hold(st, op, kind, against = null) {
+  if (!st.conflicts.has(op.id)) st.conflicts.set(op.id, { kind, status: 'pending', against, op, space: op.space ?? null });
+  return 'held';
+}
+
+function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }) {
+  const node = `${op.id}:${idx}`;
+  sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false });
+  return node;
+}
+
+function setLabel(n, op, label) {
+  let wins;
+  if (n.labelHlc == null) wins = true;
+  else if (op.hlc !== n.labelHlc) wins = op.hlc > n.labelHlc;
+  else wins = String(label ?? '') > String(n.label ?? '');
+  if (wins) { n.label = label; n.labelHlc = op.hlc; }
+}
+
+// 清單項目：字串；版本 2 的操作另外接受 { id, label }。
+function normalize(items, objects) {
+  if (!Array.isArray(items)) skip('清單不是陣列');
+  const points = [];
+  const seen = new Set();
+  let regular = true;
+  for (const c of items) {
+    let p;
+    if (typeof c === 'string') p = { id: c, label: c, explicit: false };
+    else if (objects && c !== null && typeof c === 'object' && !Array.isArray(c)) {
+      if (typeof c.id !== 'string' || c.id === '') skip('id 不合法');
+      if (c.label != null && typeof c.label !== 'string') skip('label 不合法');
+      p = { id: c.id, label: c.label ?? c.id, explicit: c.label != null };
+    } else { regular = false; continue; }
+    if (p.id === '' || seen.has(p.id)) { regular = false; continue; }
+    seen.add(p.id);
+    points.push(p);
+  }
+  if (!regular && objects) skip('版本 2 的清單不規則');
+  return { points, regular };
+}
+
+// 整份清單（set_chapters、帶 chapters 的 create_space）
+function applyList(st, op, items) {
+  const space = op.space ?? null;
+  let sp = st.spaces.get(space);
+  const { points, regular } = normalize(items, op.v === 2);
+  if (!sp?.inc) {
+    if (sp?.axis === 'chapter') {
+      const keep = new Set(points.map((p) => p.id));
+      if (order(sp).some((id) => !keep.has(id) && refs(st, space, id) > 0)) return hold(st, op, 'time_list_overwrite');
+    }
+    if (!sp) { sp = { name: null, kind: null, axis: null, inc: false, raw: null, nodes: new Map() }; st.spaces.set(space, sp); }
+    sp.nodes = new Map();
+    let prev = null;
+    points.forEach((p, i) => {
+      const node = addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev?.node ?? null, afterId: prev?.id ?? null });
+      prev = { node, id: p.id };
+    });
+    sp.raw = regular ? points.map((p) => p.id) : items;
+    return 'applied';
+  }
+  if (!regular) skip('用過增量操作後清單不規則');
+  const cur = order(sp);
+  const pos = new Map(points.map((p, i) => [p.id, i]));
+  if (cur.some((id) => !pos.has(id))) return hold(st, op, 'time_list_overwrite');
+  for (let i = 1; i < cur.length; i++) if (pos.get(cur[i]) < pos.get(cur[i - 1])) return hold(st, op, 'time_list_overwrite');
+  const have = new Set(cur);
+  points.forEach((p, i) => {
+    if (have.has(p.id)) { if (p.explicit) setLabel(live(sp, p.id), op, p.label); return; }
+    const prev = i > 0 ? points[i - 1].id : null;
+    addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev == null ? null : live(sp, prev).node, afterId: prev });
+  });
+  sp.raw = order(sp);
+  return 'applied';
+}
+
+function chapterSpace(st, op) {
+  const sp = st.spaces.get(op.space ?? null);
+  if (!sp || sp.axis !== 'chapter') skip('不是章節軸的空間');
+  return sp;
+}
+const pid = (d) => (typeof d?.id === 'string' && d.id !== '' ? d.id : skip('id 不合法'));
+function finish(sp) { sp.raw = order(sp); sp.inc = true; return 'applied'; }
+
+// 把 n 移到 after 之後；回傳 'held' 或 undefined。
+function relocate(st, op, sp, n, after) {
+  let parent = null;
+  if (after != null) {
+    const a = live(sp, after);
+    if (!a) return hold(st, op, 'time_point_violation');
+    parent = a.node;
+  }
+  const { id, label, labelHlc } = n;
+  n.vacated = true; n.id = null;
+  const node = addNode(sp, op, 0, { id, label, labelHlc, parent, afterId: after });
+  if (invertedBy(st, op.space ?? null, order(sp), id)) {
+    sp.nodes.delete(node);
+    n.vacated = false; n.id = id;
+    return hold(st, op, 'time_point_violation');
+  }
+  return undefined;
+}
+
+function insert(st, op, retry) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(st, op);
+  const id = pid(d);
+  const label = d.label ?? id;
+  if (typeof label !== 'string') skip('label 不合法');
+  const after = d.after ?? null;
+  if (after === id) skip('排在自己之後');
+  const cur = live(sp, id);
+  if (cur) {
+    if (cur.label === label && cur.afterId === after) return finish(sp);
+    if (!retry) return hold(st, op, 'time_point_clash', cur.key[2]);
+    if (cur.afterId !== after && relocate(st, op, sp, cur, after) === 'held') return 'held';
+    setLabel(live(sp, id), op, label);
+    return finish(sp);
+  }
+  let parent = null;
+  if (after != null) {
+    const a = live(sp, after);
+    if (!a) return hold(st, op, 'time_point_violation');
+    parent = a.node;
+  }
+  addNode(sp, op, 0, { id, label, labelHlc: op.hlc, parent, afterId: after });
+  return finish(sp);
+}
+
+function update(st, op) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(st, op);
+  const id = pid(d);
+  if (typeof d.label !== 'string') skip('label 不合法');
+  const n = live(sp, id);
+  if (!n) return hold(st, op, 'time_point_violation');
+  setLabel(n, op, d.label);
+  return finish(sp);
+}
+
+function move(st, op, retry) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(st, op);
+  const id = pid(d);
+  const after = d.after ?? null;
+  if (after === id) skip('排在自己之後');
+  const n = live(sp, id);
+  if (!n) return hold(st, op, 'time_point_violation');
+  if (!retry && d.fromNode !== n.node) return hold(st, op, 'time_point_moved', n.key[2]);
+  if (relocate(st, op, sp, n, after) === 'held') return 'held';
+  return finish(sp);
+}
+
+function remove(st, op) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(st, op);
+  const id = pid(d);
+  const n = live(sp, id);
+  if (!n) return finish(sp);
+  if (refs(st, op.space ?? null, id) > 0) return hold(st, op, 'time_point_violation');
+  n.vacated = true; n.id = null;
+  return finish(sp);
+}
+
+function createSpace(st, op, retry) {
+  const d = op.data ?? {};
+  const space = op.space ?? null;
+  const before = st.spaces.get(space);
+  const saved = before ? { name: before.name, kind: before.kind, axis: before.axis } : null;
+  if (!retry) {
+    const sp = before ?? { inc: false, raw: null, nodes: new Map() };
+    Object.assign(sp, { name: d.name ?? null, kind: d.kind ?? null, axis: d.timeAxis ?? null });
+    st.spaces.set(space, sp);
+  }
+  if (d.chapters == null) return 'applied';
+  try {
+    return applyList(st, op, d.chapters);
+  } catch (e) {
+    // 清單資料有誤：整筆操作略過，名稱也不更新
+    if (!retry) { if (saved) Object.assign(before, saved); else st.spaces.delete(space); }
+    throw e;
+  }
+}
+
+function run(st, op, retry = false) {
+  const d = op.data ?? {};
+  switch (op.type) {
+    case 'create_space': return createSpace(st, op, retry);
+    case 'set_chapters': return applyList(st, op, d.chapters ?? []);
+    case 'insert_time_point': return insert(st, op, retry);
+    case 'update_time_point': return update(st, op);
+    case 'move_time_point': return move(st, op, retry);
+    case 'remove_time_point': return remove(st, op);
+    case 'remember':
+      if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
+      return 'applied';
+    case 'log_episode':
+      if (!st.episodes.has(d.episodeId)) st.episodes.set(d.episodeId, { space: op.space ?? null, at: d.at ?? null });
+      return 'applied';
+    case 'resolve_conflict': {
+      if (!CHOICES.includes(d.choice)) skip('未知的選擇');
+      const c = st.conflicts.get(d.conflictId);
+      if (!c || c.space !== (op.space ?? null) || c.status !== 'pending') return 'applied'; // 找不到：不生效
+      let done = false;
+      if (d.choice === 'keep_first') done = true;
+      else if (d.choice === 'take_second') done = run(st, c.op, true) !== 'held';
+      if (done) { c.status = 'resolved'; c.resolution = d.choice; }
+      return 'applied';
+    }
+    default: return 'applied'; // 其他操作（建立實體等）跟時間點無關
+  }
+}
+
+// 套用一筆操作，回傳 { result: 'applied' | 'held' | 'skipped', kind }。同一筆操作只生效一次。
+export function apply(st, op) {
+  st.seen ??= new Set();
+  if (st.seen.has(op.id)) return { result: 'applied' };
+  st.seen.add(op.id);
+  try {
+    const r = run(st, op);
+    if (r === 'held') return { result: 'held', kind: st.conflicts.get(op.id)?.kind };
+    return { result: 'applied' };
+  } catch (e) {
+    if (e instanceof Skip) return { result: 'skipped', why: e.message };
+    throw e;
+  }
+}
+
+export function replay(ops) {
+  const st = newState();
+  for (const op of sortOps(ops)) apply(st, op);
+  return st;
+}
+
+export const isTimePointOp = (type) => TP.includes(type);
+
+// 模型的狀態攤平成可以跟實作逐項比的樣子
+export function view(st, space) {
+  const sp = st.spaces.get(space);
+  return {
+    raw: sp ? sp.raw : undefined,
+    inc: sp ? (sp.inc ? 1 : 0) : undefined,
+    order: order(sp),
+    nodes: sp ? [...sp.nodes.values()].filter((n) => !n.vacated)
+      .map((n) => ({ id: n.id, node: n.node, label: n.label, after: n.afterId })).sort((a, b) => (a.id < b.id ? -1 : 1)) : [],
+    conflicts: [...st.conflicts.entries()].map(([id, c]) => ({ id, kind: c.kind, status: c.status, against: c.against }))
+      .sort((a, b) => (a.id < b.id ? -1 : 1)),
+  };
+}
