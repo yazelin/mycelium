@@ -233,8 +233,9 @@ function logEpisode(db, op, opts = {}) {
 function otherSpaceFact(db, space, id) {
   if (typeof id !== 'string' || id === '') return null;
   const f = db.prepare('SELECT space FROM facts WHERE id = ?').get(id);
-  if (f) return f.space !== nul(space) ? (f.space ?? '（沒有空間）') : null;
-  // 別的空間裡這個 id 有一筆建立被擱置（還在待決定，或作者選了保留先到者）：也算別的空間的事實，不能當成從來不存在（第四輪 I2）
+  if (f && f.space !== nul(space)) return f.space ?? '（沒有空間）';
+  // 別的空間裡這個 id 有一筆建立被擱置（還在待決定，或作者選了保留先到者）：也算別的空間的事實，不能當成從來不存在（第四輪 I2）。
+  // 本空間已經有同 id 的資料列也要查：引用沒帶身分，認不出指的是本空間那筆還是被擱置那筆，寧可誤報（第五輪 I3）
   const c = db.prepare(`SELECT space FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ? AND space IS NOT ?
     AND (status = 'pending' OR resolution = 'keep_first') ORDER BY id LIMIT 1`).get(id, nul(space));
   return c ? (c.space ?? '（沒有空間）') : null;

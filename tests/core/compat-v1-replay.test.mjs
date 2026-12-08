@@ -64,3 +64,16 @@ test('版本 1 引用別的空間「已被擱置」的事實（取代、失效�
   check(assertEveryArrival(base, [old, x, y, inv, pick('keep_first', 12)]), 'resolved');
   check(assertEveryArrival(base, [old, x, y, inv, pick('take_second', 12)]), 'pending');
 });
+
+// 第五輪 I3：本空間已有同 id 事實，也要再查別的空間已被擱置的同 id 建立（沒帶身分，認不出指哪一筆：寧可誤報）
+test('本空間有 x、別的空間同 id 的 x 被擱置：沒帶身分的取代、失效 by 指向 x 也擱置成 cross_space_ref（24 種排列）', () => {
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1', 't2'] }, 6, { space: 's2' });
+  const old = v1('old', 7, { objectText: '城裡', validFrom: 't1' });
+  const xA = v1('x', 8, { objectText: '甲處', validFrom: 't1' });
+  const xB = mkOp('remember', { factId: 'x', subjectId: 'e1', predicate: '住在', audience: 'public', author: '測', objectText: '別處', validFrom: 't2', supersedes: ['old'] }, 9, { space: 's2', dev: 'B' });
+  const y = v1('y', 10, { objectText: '山上', validFrom: 't2', supersedes: ['x'] }, 'B');
+  const inv = mkOp('invalidate', { factId: 'old', at: 't2', by: 'x' }, 11, { dev: 'B' });
+  const r = assertEveryArrival([...baseOps(), s2, old, xA], [xB, y, inv]);
+  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind]).sort(), [[xB.id, 'fact_clash'], [y.id, 'cross_space_ref'], [inv.id, 'cross_space_ref']].sort());
+  assert.deepEqual([row(r.d, 'old').valid_to, row(r.d, 'x').superseded_by, row(r.d, 'y')], [null, null, undefined]);
+});
