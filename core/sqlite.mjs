@@ -44,13 +44,12 @@ CREATE TABLE IF NOT EXISTS aliases(
 -- object_entity、object_text、object_fact 是舊欄位，繼續填值（種類是 entity、fact、text 時）。
 -- created_op 是建立身分：讓這條事實生效的那筆 remember 的操作 id。
 -- created_sig 是那筆寫入的內容指紋（registry.mjs 的 contentSig）：同一個 id 再被寫入時用來判斷是不是同一筆內容。
--- created_v 是那筆寫入的格式版本（1、2）。版本 2 的事實寫入者核對過時間，整份清單覆寫不得讓它變成開始晚於結束（timepoints.mjs 的 applyList）。
 CREATE TABLE IF NOT EXISTS facts(
   id TEXT PRIMARY KEY, space TEXT, subject_id TEXT, predicate TEXT,
   object_entity TEXT, object_text TEXT, object_fact TEXT,
   valid_from TEXT, valid_to TEXT, audience TEXT, source_episode TEXT,
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
-  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT, created_v INTEGER);
+  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT);
 -- 紀錄。created_op、created_sig 同 facts：建立身分與內容指紋。
 CREATE TABLE IF NOT EXISTS episodes(
   id TEXT PRIMARY KEY, space TEXT, at TEXT, source TEXT, audience TEXT,
@@ -93,7 +92,9 @@ CREATE INDEX IF NOT EXISTS facts_object ON facts(object_kind, object_ref);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
-CREATE INDEX IF NOT EXISTS conflicts_ref ON conflicts(ref_kind, ref_id, space);
+CREATE INDEX IF NOT EXISTS conflicts_ref ON conflicts(ref_kind, ref_id, space, id);
+-- 只含還沒生效的寫入（待決定、或作者選了保留先到者）：heldWrite 走這個，已解決的紀錄再多也不必掃（條件要跟 registry.mjs 的查詢逐字相同）
+CREATE INDEX IF NOT EXISTS conflicts_ref_live ON conflicts(ref_kind, ref_id, space, id) WHERE status = 'pending' OR resolution = 'keep_first';
 CREATE INDEX IF NOT EXISTS time_points_space_id ON time_points(space, id);
 CREATE INDEX IF NOT EXISTS tp_alias_node ON tp_alias(node);
 CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
@@ -109,7 +110,7 @@ CREATE TABLE IF NOT EXISTS vectors(
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 // 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental、units、unit_fields、unit_alias（敘事單位）、
-// facts 的 subject_kind、object_kind、object_ref、created_op（引用種類）、created_sig、created_v，episodes 的 created_op、created_sig，conflicts 的 ref_kind、ref_id。
+// facts 的 subject_kind、object_kind、object_ref、created_op（引用種類）、created_sig，episodes 的 created_op、created_sig，conflicts 的 ref_kind、ref_id。
 export const SCHEMA_VERSION = 4;
 // 結構指紋：建表文字原文的雜湊（不做任何正規化，改一個字就不同）。同一個格式版本的開發期間還會陸續加表加欄
 // （版本號在發布前只升一次），庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的。
@@ -128,7 +129,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 舊快取裡照舊語意算出來的結果不會留著。只改結構（建表文字）不必動它，結構指紋自己會觸發重建。
 // 2：版本 1 同 id 的寫入相撞改留衝突紀錄、全文索引跟著先到者；版本 1 的取代與失效加空間條件；
 //    引用被擱置的紀錄或事實（sourceEpisode、invalidate 的目標與 by）連鎖擱置；版本 2 的時間欄位核對擺放。
-export const REPLAY_REV = 2;
+// 3：版本 1 同 id 內容相同的重送照舊跑取代；版本 2 的整份清單覆寫保護所有事實與敘事單位（版本 1 照舊）；插入、移動的錨點
+//    有被擱置的同 id 插入就連鎖擱置；同 id 的合併、別名內容不同留衝突；用 id 指向被擱置合併的撤銷、選定連鎖擱置。
+export const REPLAY_REV = 3;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

@@ -394,9 +394,9 @@ test('版本 1 同 id 的事實、紀錄、別名相撞：資料表留先到者�
   const text = (kind, id) => db.prepare('SELECT text FROM fts WHERE kind = ? AND ref_id = ?').get(kind, id).text;
   assert.deepEqual([text('fact', 'x'), text('episode', 'ep'), text('alias', 'al')], ['住在 城東', '甲說先到的話', '先到的阿甲']);
   assert.deepEqual(db.prepare('SELECT object_text FROM facts').all().map((f) => f.object_text), ['城東']);
-  // 內容不同的後到者都留下衝突紀錄（事實、紀錄；別名不會被引用，照舊無聲忽略，待裁定）
+  // 內容不同的後到者都留下衝突紀錄（事實、紀錄、別名）
   assert.deepEqual(db.prepare('SELECT kind, held_op FROM conflicts ORDER BY id').all().map((c) => [c.kind, c.held_op]),
-    [['fact_clash', ops[4].id], ['episode_clash', ops[6].id]]);
+    [['fact_clash', ops[4].id], ['episode_clash', ops[6].id], ['alias_clash', ops[8].id]]);
   db.close();
   // 一筆一筆補套
   const inc = openDb(':memory:');
@@ -407,29 +407,48 @@ test('版本 1 同 id 的事實、紀錄、別名相撞：資料表留先到者�
 });
 
 // ---- 性質測試找到的：還沒用過增量操作的空間，整份清單覆寫不檢查順序 ----
-test('整份清單覆寫（還沒用過增量操作）會讓版本 2 的事實變成開始晚於結束：擱置成 time_list_overwrite；版本 1 的事實照舊（舊語意）', (t) => {
+// 新版 Store 寫的整份覆寫一律是版本 2：換序讓任何事實或敘事單位從不倒置變成倒置就整筆擱置；版本 1（舊程式寫的）照舊語意。
+const ORDER = ['t0', 't2', 't1', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10']; // t2 換到 t1 前面
+const list2 = (k, dev = 'B') => mkOp('set_chapters', { chapters: ORDER }, k, { dev, v: 2 });
+const list1 = (k, dev = 'B') => mkOp('set_chapters', { chapters: ORDER }, k, { dev });
+const chaptersOf = (d) => JSON.parse(d.spaces.find((x) => x.id === 's1').chapters_json);
+const SPANS = {
+  '版本 1 建立的事實（t1 到 t2）': () => [v1('f', 10, { objectText: '城裡', validFrom: 't1', validTo: 't2' }, 'A')],
+  '版本 1 建立、再被版本 2 的失效設了結束（t1 到 t2）': () => {
+    const f = v1('f', 10, { objectText: '城裡', validFrom: 't1' }, 'A');
+    return [f, inv2({ factId: 'f', factGen: f.id, at: 't2', atGen: seedNode(2) }, 11, 'A')];
+  },
+  '版本 2 的事實（t1 到 t2）': () => [rf('f', 10, { validFrom: 't1', validFromGen: seedNode(1), validTo: 't2', validToGen: seedNode(2) }, 'A')],
+  '版本 2 的敘事單位（timeFrom t1、timeTo t2）': () => {
+    const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+    return [w, mkOp('create_unit', { unitId: 'c1', parent: 'w', parentGen: w.id, kind: '章', title: '第一章', ord: 'g', timeFrom: 't1', timeTo: 't2' }, 10, { v: 2 })];
+  },
+};
+for (const [name, make] of Object.entries(SPANS)) {
+  test(`整份清單覆寫（版本 2）讓${name}倒置：擱置成 time_list_overwrite；版本 1 的覆寫照舊生效`, () => {
+    const spans = make();
+    const flip = list2(20);
+    const r = assertEveryArrival(baseOps(), [...spans, flip]);
+    assert.deepEqual(conflicts(r.d), [[flip.id, 'time_list_overwrite', 'pending']]);
+    assert.deepEqual(chaptersOf(r.d), Array.from({ length: 11 }, (_, i) => `t${i}`));
+    // 版本 1（舊程式寫的）：照舊語意
+    const old = assertThreeWay([...baseOps(), ...spans, list1(20)]);
+    assert.deepEqual([old.conflicts, chaptersOf(old)], [[], ORDER]);
+  });
+}
+
+test('整份清單覆寫：不影響區間的換序照舊生效；本來就倒置的舊資料不擋；Store 一律寫版本 2，會倒置就拒絕、不寫操作', (t) => {
   quiet(t);
-  const order = ['t0', 't1', 't5', 't2', 't3', 't4', 't6', 't7', 't8', 't9', 't10'];
-  // 另一台並行寫了 f（t2 到 t5），這台沒看過就把 t5 換到 t2 前面
-  const f = rf('f', 10, { validFrom: 't2', validFromGen: seedNode(2), validTo: 't5', validToGen: seedNode(5) }, 'A');
-  const flip = mkOp('set_chapters', { chapters: order }, 11, { dev: 'B' });
-  const r = assertEveryArrival(baseOps(), [f, flip]);
-  assert.deepEqual(conflicts(r.d), [[flip.id, 'time_list_overwrite', 'pending']]);
-  assert.deepEqual(JSON.parse(r.d.spaces.find((s) => s.id === 's1').chapters_json), Array.from({ length: 11 }, (_, i) => `t${i}`));
-  assertNoDangling([...baseOps(), f, flip]);
-  // 對照：不影響任何事實的換序照舊生效
-  const harmless = mkOp('set_chapters', { chapters: ['t0', 't2', 't1', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'] }, 11, { dev: 'B' });
-  assert.deepEqual(assertThreeWay([...baseOps(), f, harmless]).conflicts, []);
-  // 版本 1 的事實（舊程式寫的）：照舊語意，覆寫生效、事實變成倒置（fixtures/v3-lists 有同樣的情況）
-  const old = v1('g', 10, { objectText: '山上', validFrom: 't2', validTo: 't5' }, 'A');
-  const d = assertThreeWay([...baseOps(), old, flip]);
-  assert.deepEqual([d.conflicts, JSON.parse(d.spaces.find((s) => s.id === 's1').chapters_json)], [[], order]);
-  // Store 寫入端：會讓版本 2 的事實倒置就拒絕，不寫操作
-  const s = storeWith([...baseOps(), f]);
+  const f = v1('f', 10, { objectText: '城裡', validFrom: 't3', validTo: 't5' }, 'A');
+  assert.deepEqual(assertThreeWay([...baseOps(), f, list2(20)]).conflicts, []);
+  const bad = v1('g', 10, { objectText: '山上', validFrom: 't2', validTo: 't1' }, 'A'); // 舊程式寫下、本來就倒置
+  assert.deepEqual(assertThreeWay([...baseOps(), bad, list2(20)]).conflicts, []);
+  const s = storeWith([...baseOps(), v1('h', 10, { objectText: '海邊', validFrom: 't1', validTo: 't2' }, 'A')]);
   const n = lines(s);
-  assert.throws(() => s.setChapters('s1', order), /時間先後會矛盾/);
+  assert.throws(() => s.setChapters('s1', ORDER), /時間先後會矛盾/);
   assert.equal(lines(s), n);
-  s.setChapters('s1', ['t0', 't2', 't1', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10']);
+  const [op] = emitted(s, () => s.setChapters('s1', [...ORDER.slice(0, 1), 't1', 't2', ...ORDER.slice(3), 't11']));
+  assert.equal(op.v, 2);
   s.close();
 });
 
@@ -456,7 +475,71 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
 });
 
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
-test('重播語意版本：7a 之後是 2', async () => {
+test('重播語意版本：7a 第二輪之後是 3', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 2);
+  assert.equal(REPLAY_REV, 3);
+});
+
+// ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----
+test('插入的錨點 id 有一筆插入被擱置（同 id 相撞）：依賴它的插入、移動連鎖擱置，不接到先到者的那個點上（六種排列）', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const xB = ins('x', 't5', 21, 'B');
+  const yB = ins('y', 'x', 22, 'B');
+  const r = assertEveryArrival(baseOps(), [xA, xB, yB]);
+  assert.equal(r.count, 6);
+  assert.deepEqual(conflicts(r.d), sortRows([[xB.id, 'time_point_clash', 'pending'], [yB.id, 'time_point_ref_held', 'pending']]));
+  assert.equal(chaptersOf(r.d).includes('y'), false);
+  const mv = mvp('t7', 'x', seedNode(7), 22, 'B');
+  const m = assertEveryArrival(baseOps(), [xA, xB, mv]);
+  assert.deepEqual(conflicts(m.d), sortRows([[xB.id, 'time_point_clash', 'pending'], [mv.id, 'time_point_ref_held', 'pending']]));
+  // 作者對 xB 選保留先到者之後，依賴它的照樣擱置；選改採後到者（xB 生效）之後，y 改採後到者就接在 B 的 x 後面
+  const keep = pick(xB.id, 'keep_first', later());
+  assert.deepEqual(conflicts(assertThreeWay([...baseOps(), xA, xB, keep, yB])).map((c) => [c[0], c[2]]),
+    sortRows([[xB.id, 'resolved'], [yB.id, 'pending']]));
+  const take = pick(xB.id, 'take_second', later());
+  const takeY = pick(yB.id, 'take_second', later(1));
+  const d = assertThreeWay([...baseOps(), xA, xB, yB, take, takeY]);
+  const ch = chaptersOf(d);
+  assert.deepEqual([ch.indexOf('x'), ch.indexOf('y')], [ch.indexOf('t5') + 1, ch.indexOf('t5') + 2]);
+  // 對照：沒有相撞，照常插入
+  assert.deepEqual(assertEveryArrival(baseOps(), [xA, ins('y', 'x', 22, 'B')]).d.conflicts, []);
+});
+
+// ---- 第二輪 3(b)：同 id 的合併 ----
+test('兩台用同一個合併 id 寫了內容不同的合併：後到的擱置成 merge_clash，e1 的 merged_into 跟 merges 表一致；用 id 撤銷它的跟著擱置', () => {
+  const mA = mkOp('merge', { mergeId: 'm', fromId: 'e1', toId: 'e2', reason: '同一人' }, 20, { dev: 'A' });
+  const mB = mkOp('merge', { mergeId: 'm', fromId: 'e3', toId: 'e4', reason: '同一人' }, 21, { dev: 'B' });
+  const un = mkOp('unmerge', { mergeId: 'm' }, 22, { dev: 'B' });
+  const r = assertEveryArrival(baseOps(), [mA, mB]);
+  assert.deepEqual(conflicts(r.d), [[mB.id, 'merge_clash', 'pending']]);
+  assert.deepEqual(r.d.merges.map((m) => [m.id, m.from_id, m.to_id, m.status]), [['m', 'e1', 'e2', 'active']]);
+  const ent = (d, id) => d.entities.find((e) => e.id === id);
+  assert.deepEqual([ent(r.d, 'e1').merged_into, ent(r.d, 'e3').merged_into], ['e2', null]);
+  const u = assertEveryArrival(baseOps(), [mA, mB, un]);
+  assert.deepEqual(conflicts(u.d), sortRows([[mB.id, 'merge_clash', 'pending'], [un.id, 'merge_ref_held', 'pending']]));
+  assert.equal(ent(u.d, 'e1').merged_into, 'e2');
+  // 對照：同一筆內容重送不留衝突；沒有相撞時撤銷照常
+  const same = { ...mA, id: 'm-resend', hlc: later() };
+  assert.deepEqual(assertThreeWay([...baseOps(), mA, same]).conflicts, []);
+  const plain = assertEveryArrival(baseOps(), [mA, un]).d;
+  assert.deepEqual([plain.conflicts, ent(plain, 'e1').merged_into], [[], null]);
+});
+
+// ---- 第二輪 6：同 id 的別名 ----
+test('兩台用同一個別名 id 寫了內容不同的別名：後到的擱置成 alias_clash（不靜默丟掉），資料表與全文索引都是先到者', () => {
+  const a = mkOp('add_alias', { aliasId: 'a', entityId: 'e1', alias: '阿甲' }, 20, { dev: 'A' });
+  const b = mkOp('add_alias', { aliasId: 'a', entityId: 'e2', alias: '阿乙' }, 21, { dev: 'B' });
+  const r = assertEveryArrival(baseOps(), [a, b]);
+  assert.deepEqual(conflicts(r.d), [[b.id, 'alias_clash', 'pending']]);
+  assert.deepEqual(r.d.aliases.map((x) => [x.id, x.entity_id, x.alias]), [['a', 'e1', '阿甲']]);
+  assertNoDangling([...baseOps(), a, b]);
+  assert.deepEqual(assertThreeWay([...baseOps(), a, { ...a, id: 'a-resend', hlc: later() }]).conflicts, []);
+});
+
+test('全文索引一致的斷言真的會查實體：刪掉實體的索引列就不過', () => {
+  const db = replayed(baseOps());
+  assertFtsConsistent(db);
+  db.prepare("DELETE FROM fts WHERE kind = 'entity' AND ref_id = 'e1'").run();
+  assert.throws(() => assertFtsConsistent(db), /不一致/);
+  db.close();
 });

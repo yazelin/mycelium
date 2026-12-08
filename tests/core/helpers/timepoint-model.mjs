@@ -162,6 +162,17 @@ function applyList(st, op, items) {
     if (sp?.axis === 'chapter') {
       const keep = new Set(points.map((p) => p.id));
       if (order(sp).some((id) => !keep.has(id) && refs(st, space, id) > 0)) return hold(st, op, 'time_list_overwrite');
+      // 版本 2 的整份覆寫：換序讓事實從不倒置變成倒置就擱置（版本 1 照舊語意）。這個模型沒有敘事單位。
+      if (op.v === 2) {
+        const was = new Map(order(sp).map((id, i) => [id, i]));
+        const now = new Map(points.map((p, i) => [p.id, i]));
+        const blank = (v) => v == null || v === '';
+        for (const f of st.facts.values()) {
+          if (f.space !== space || blank(f.from) || blank(f.to)) continue;
+          const inv = (m) => m.has(f.from) && m.has(f.to) && m.get(f.from) > m.get(f.to);
+          if (inv(now) && !inv(was)) return hold(st, op, 'time_list_overwrite');
+        }
+      }
     }
     if (!sp) { sp = { name: null, kind: null, axis: null, inc: false, raw: null, nodes: new Map() }; st.spaces.set(space, sp); }
     const cur = order(sp);
@@ -205,12 +216,19 @@ function chapterSpace(st, op) {
 const pid = (d) => (typeof d?.id === 'string' && d.id !== '' ? d.id : skip('id 不合法'));
 function finish(sp) { sp.raw = order(sp); sp.inc = true; return 'applied'; }
 
+// 錨點 id 有一筆插入被擱置（還在待決定，或作者選了保留先到者）：依賴它的插入、移動跟著擱置（Task 7 前置）。
+// 回那筆衝突的 id（有好幾筆時取 id 最小的，跟實作的 ORDER BY id 一致）或 null。
+const anchorHeld = (st, space, id) => [...st.conflicts.entries()].filter(([, c]) => c.space === space && c.op.type === 'insert_time_point'
+  && c.op.data?.id === id && (c.status === 'pending' || c.resolution === 'keep_first')).map(([k]) => k).sort()[0] ?? null;
+
 // 把 n 移到 after 之後；回傳 'held' 或 undefined。
 function relocate(st, op, sp, n, after) {
   let parent = null;
   if (after != null) {
     const a = live(sp, after);
     if (!a) return hold(st, op, 'time_point_violation');
+    const ah = anchorHeld(st, op.space ?? null, after);
+    if (ah) return hold(st, op, 'time_point_ref_held', ah);
     parent = a.node;
   }
   const { id, label, labelHlc } = n;
@@ -248,6 +266,8 @@ function insert(st, op, retry) {
   if (after != null) {
     const a = live(sp, after);
     if (!a) return hold(st, op, 'time_point_violation');
+    const ah = anchorHeld(st, op.space ?? null, after);
+    if (ah) return hold(st, op, 'time_point_ref_held', ah);
     parent = a.node;
   }
   addNode(sp, op, 0, { id, label, labelHlc: op.hlc, parent, afterId: after }, 'insert');

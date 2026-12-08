@@ -41,15 +41,22 @@ export const HELD_TARGET = {
   remember: (d) => ['fact', d.factId],
   create_unit: (d) => ['unit', d.unitId],
   log_episode: (d) => ['episode', d.episodeId],
+  insert_time_point: (d) => ['time_point', d.id],
+  merge: (d) => ['merge', d.mergeId],
+  add_alias: (d) => ['alias', d.aliasId],
 };
 
 // 這個 id 的對象有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
 // 改採後到者而生效的不算。any：不看狀態，只要有過被擱置的寫入就算（對象不存在時用來分辨「從來沒有」與「被擱置」）。
-// 走索引 conflicts_ref，成本跟衝突總數無關。
+// 成本：一次索引查找，跟衝突總數、同 id 已累積的衝突數、已解決的紀錄數都無關（tests 有量測腳本，見 7a 報告）。
 export function heldWrite(db, space, kind, id, { any = false } = {}) {
   if (typeof id !== 'string' || id === '') return null;
-  const row = db.prepare(`SELECT id FROM conflicts WHERE ref_kind = ? AND ref_id = ? AND space IS ?
-    ${any ? '' : "AND (status = 'pending' OR resolution = 'keep_first')"} ORDER BY id LIMIT 1`).get(kind, id, nul(space));
+  // 走索引 conflicts_ref／conflicts_ref_live（ref_kind, ref_id, space, id）：等值比對後依 id 取第一筆，不排序、不掃已解決的紀錄。
+  // 空間是空值時 = 比不到，分開寫。
+  const sp = space == null ? 'space IS NULL' : 'space = ?';
+  const live = any ? '' : "AND (status = 'pending' OR resolution = 'keep_first')";
+  const sql = `SELECT id FROM conflicts WHERE ref_kind = ? AND ref_id = ? AND ${sp} ${live} ORDER BY id LIMIT 1`;
+  const row = (space == null ? db.prepare(sql).get(kind, id) : db.prepare(sql).get(kind, id, space));
   return row ? row.id : null;
 }
 

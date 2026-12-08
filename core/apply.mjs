@@ -27,7 +27,7 @@ export function assertDbNotNewer(db) {
   if (v > SCHEMA_VERSION) throw new NewerDbError(v, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
 }
 import { nameKey } from './names.mjs';
-import { nul, RESOLVERS, holdOp, DECLINED, contentSig } from './registry.mjs';
+import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
@@ -143,7 +143,13 @@ function addAlias(db, op) {
   const platform = nul(d.platform);
   const audience = d.audience ?? 'public';
   checkAudience(audience);
-  // 同一個別名 id 已經有一列：保留先到者（照舊），全文索引也不動（以前會換成後到者的文字，跟資料表對不上）
+  // 同一個別名 id 已經有一列：內容（空間、實體、別名、平台、是否帳號、可見範圍）相同就是同一筆（照舊，不做事）；
+  // 不同就擱置成 alias_clash（以前後到者被無聲丟掉）。資料表與全文索引都留先到者。
+  const cur = db.prepare('SELECT space, entity_id, alias, platform, is_handle, audience FROM aliases WHERE id = ?').get(nul(d.aliasId));
+  if (cur && (cur.space !== nul(op.space) || cur.entity_id !== nul(d.entityId) || cur.alias !== nul(d.alias) || cur.platform !== platform
+    || cur.is_handle !== handle || cur.audience !== audience)) {
+    return holdOp(db, op, 'alias_clash', d.aliasId, `別名 ${d.aliasId} 已經存在（另一筆操作寫入的，內容不同），這筆沒有寫入`);
+  }
   const fresh = db.prepare(`INSERT OR IGNORE INTO aliases(id, space, entity_id, alias, alias_key, platform, is_handle, conflict, audience)
     VALUES (?,?,?,?,?,?,?,0,?)`).run(nul(d.aliasId), nul(op.space), nul(d.entityId), nul(d.alias), key, platform, handle, audience).changes > 0;
   if (handle) {
@@ -212,7 +218,9 @@ function remember(db, op, opts = {}) {
   checkAudience(d.audience);
   const obj = legacyObject(d);
   const dup = sameIdV1(db, op, 'facts', d.factId, 'fact_clash', '事實');
-  if (dup !== undefined) return dup === 'same' ? undefined : dup;
+  if (dup === 'held') return dup;
+  // 內容相同（同一筆重送）：照 task6-done 的語意，只是 INSERT OR IGNORE 不寫入、全文索引不動；引用檢查與取代照樣做
+  const fresh = dup === undefined;
   const targets = [d.objectFact, ...(Array.isArray(d.supersedes) ? d.supersedes : [])];
   for (const id of targets) {
     const c = heldFactWrite(db, op.space, id);
@@ -225,10 +233,10 @@ function remember(db, op, opts = {}) {
     && !db.prepare('SELECT 1 AS x FROM episodes WHERE id = ? AND space IS ?').get(d.sourceEpisode, nul(op.space))) {
     console.warn(`事實的來源紀錄不存在，照舊寫入：${d.sourceEpisode}（${op.id}）`);
   }
-  db.prepare(`INSERT OR IGNORE INTO facts(id, space, subject_id, predicate, object_entity, object_text,
+  if (fresh) db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, created_v)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?,1)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?)`)
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
       d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op));
@@ -237,7 +245,7 @@ function remember(db, op, opts = {}) {
     db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space IS ? AND (valid_to IS NULL OR valid_to = '')`)
       .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
   }
-  ftsSet(db, 'fact', d.factId, op.space,
+  if (fresh) ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
   return undefined;
 }
@@ -319,8 +327,8 @@ function rememberV2(db, op, opts = {}) {
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, created_v)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,2)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
       d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op));
@@ -396,9 +404,15 @@ function recomputeMerge(db, fromId) {
   }
 }
 
+// 同一個合併 id 已經有一筆真的合併（不是 unmerge 先到留下的墓碑）：空間、from、to、reason 都相同就是同一筆（照舊補欄位）；
+// 不同就擱置成 merge_clash（以前會靜默覆寫 merges 那一列，被覆寫的 from 卻還留著 merged_into）。
 function merge(db, op) {
   const d = op.data;
-  const row = db.prepare('SELECT status FROM merges WHERE id = ?').get(nul(d.mergeId));
+  const row = db.prepare('SELECT status, space, from_id, to_id, reason FROM merges WHERE id = ?').get(nul(d.mergeId));
+  if (row && row.from_id != null
+    && (row.space !== nul(op.space) || row.from_id !== nul(d.fromId) || row.to_id !== nul(d.toId) || row.reason !== nul(d.reason))) {
+    return holdOp(db, op, 'merge_clash', d.mergeId, `合併 ${d.mergeId} 已經存在（另一筆操作寫入的，內容不同），這筆沒有寫入`);
+  }
   if (row) {
     // 先到的 unmerge 留下的墓碑：補欄位，狀態維持 undone
     db.prepare('UPDATE merges SET space = ?, from_id = ?, to_id = ?, reason = ?, hlc = ? WHERE id = ?')
@@ -412,6 +426,8 @@ function merge(db, op) {
 
 function unmerge(db, op) {
   const d = op.data;
+  const held = heldWrite(db, op.space, 'merge', d.mergeId);
+  if (held !== null) return holdOp(db, op, 'merge_ref_held', held, `合併 ${d.mergeId} 有一筆寫入被擱置，認不出指的是哪一筆，這筆撤銷跟著擱置`);
   const row = db.prepare('SELECT from_id FROM merges WHERE id = ?').get(nul(d.mergeId));
   if (!row) {
     db.prepare(`INSERT INTO merges(id, space, status, hlc) VALUES (?,?,'undone',?)`).run(nul(d.mergeId), nul(op.space), nul(op.hlc));
@@ -422,6 +438,8 @@ function unmerge(db, op) {
 }
 
 function resolveMerge(db, op) {
+  const held = heldWrite(db, op.space, 'merge', op.data?.keepMergeId);
+  if (held !== null) return holdOp(db, op, 'merge_ref_held', held, `合併 ${op.data.keepMergeId} 有一筆寫入被擱置，認不出指的是哪一筆，這筆跟著擱置`);
   const keep = db.prepare('SELECT from_id, to_id FROM merges WHERE id = ?').get(nul(op.data.keepMergeId));
   if (!keep || keep.from_id == null) return; // 依排序約定，保留的合併必先於此操作存在；缺少時略過
   db.prepare(`UPDATE merges SET status = 'undone' WHERE from_id = ? AND id != ? AND status != 'undone'`)

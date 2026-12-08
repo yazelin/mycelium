@@ -233,6 +233,11 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
+// Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
+// tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
+export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+  'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'close'];
+export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
@@ -297,10 +302,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
 
   // strict：這筆操作若在套用層被擱置成衝突，就當成寫入失敗（回滾、不寫進操作檔、丟錯）。
   // 自己寫出的操作不該一寫就變成待決定衝突；各方法的寫入前檢查會先給好懂的錯誤，這裡是最後一道。
-  const emit = (type, space, data, { strict = false } = {}) => locked(() => {
+  const emit = (type, space, data, { strict = false, v2 = false } = {}) => locked(() => {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
-    // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。
-    if (opVersion(type, data) === 2) op.v = 2;
+    // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。v2：呼叫端要求一律寫版本 2（套用層靠版本分辨新舊語意）。
+    if (v2 || opVersion(type, data) === 2) op.v = 2;
     // 寫入端的不變條件：建立身分與擺放欄位（名稱以 Gen 結尾，以及 fromNode、fromPlaced）只有版本 2 的套用層會核對，
     // 帶了卻寫成版本 1 等於沒有保護。
     const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
@@ -428,9 +433,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       } else {
         checkChaptersKept(db, space, ids);
         const inv = newlyInverted(db, space, currentIds(db, sp), ids);
-        if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`);
+        if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`); // 套用層也會擱置（strict），這裡先給清楚的說明
       }
-      emit('set_chapters', space, { chapters: items }, { strict: true });
+      // 一律寫版本 2：套用層對版本 2 的整份覆寫檢查換序會不會讓事實、敘事單位倒置（版本 1 是舊程式寫的，照舊語意）
+      emit('set_chapters', space, { chapters: items }, { strict: true, v2: true });
     },
 
     // 依清單順序列出時間點。

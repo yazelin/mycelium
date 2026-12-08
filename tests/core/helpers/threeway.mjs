@@ -119,8 +119,9 @@ export function assertFtsConsistent(db, where = '') {
   for (const f of db.prepare('SELECT id, space, predicate, object_text FROM facts').all()) want.set(`fact|${f.id}`, [f.space, join(f.predicate, f.object_text)]);
   for (const e of db.prepare('SELECT id, space, body FROM episodes').all()) want.set(`episode|${e.id}`, [e.space, e.body]);
   for (const a of db.prepare('SELECT id, space, alias FROM aliases').all()) want.set(`alias|${a.id}`, [a.space, a.alias]);
+  for (const e of db.prepare('SELECT id, space, name, summary FROM entities').all()) want.set(`entity|${e.id}`, [e.space, join(e.name, e.summary)]);
   const got = new Map();
-  for (const r of db.prepare("SELECT kind, ref_id, space, text FROM fts WHERE kind IN ('fact', 'episode', 'alias')").all()) {
+  for (const r of db.prepare("SELECT kind, ref_id, space, text FROM fts WHERE kind IN ('fact', 'episode', 'alias', 'entity')").all()) {
     const key = `${r.kind}|${r.ref_id}`;
     assert.ok(!got.has(key), `${where}全文索引裡 ${key} 不只一列`);
     got.set(key, [r.space, r.text]);

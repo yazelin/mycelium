@@ -32,7 +32,7 @@
 // 新節點是錨點底下最晚建立的那個時（依排序重播時一定是），新清單直接由舊清單接上一項算出，不必整棵走訪。
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
-import { nul, holdOp, V2_TYPES, V2_WHEN } from './registry.mjs';
+import { nul, holdOp, heldWrite, V2_TYPES, V2_WHEN } from './registry.mjs';
 
 for (const t of ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point']) V2_TYPES.add(t);
 // 清單裡出現 { id, label } 物件的 set_chapters、create_space 要寫成版本 2：舊程式會把物件原樣寫進章節清單，之後比不出先後。
@@ -323,18 +323,25 @@ export function seedList(db, op, items) {
   writeCache(db, space, regular ? points.map((p) => p.id) : items);
 }
 
-// 從 oldIds 的順序換成 newIds 的順序之後，有沒有版本 2 寫入的事實從「開始不晚於結束」變成「開始晚於結束」。回說明或 null。
-// 只看版本 2 的事實（facts.created_v = 2）：舊程式允許整份覆寫把版本 1 的事實排成倒置（fixtures/v3-lists 就有），這部分照舊。
+// 從 oldIds 的順序換成 newIds 的順序之後，有沒有區間從「開始不晚於結束」變成「開始晚於結束」。回說明或 null。
+// 區間有兩種：事實的 valid_from／valid_to、敘事單位的 time_from／time_to（跟 ORDER_CHECKS 涵蓋的相同；ORDER_CHECKS 加項時這裡也要加，
+// timepoints 的測試會核對兩邊數量）。本來就倒置的不算（較早的程式寫入不檢查時間）。
+export const LIST_INTERVALS = [
+  ['facts', 'valid_from', 'valid_to', '事實'],
+  ['units', 'time_from', 'time_to', '敘事單位'],
+];
 export function newlyInverted(db, space, oldIds, newIds) {
   const was = new Map(oldIds.map((id, i) => [id, i]));
   const now = new Map(newIds.map((id, i) => [id, i]));
-  const rows = all(db, `SELECT id, valid_from, valid_to FROM facts WHERE space = ? AND created_v = 2 AND valid_from != '' AND valid_to != '' ORDER BY id`, space);
-  for (const f of rows) {
-    const [a, b] = [now.get(f.valid_from), now.get(f.valid_to)];
-    if (a === undefined || b === undefined || a <= b) continue;
-    const [x, y] = [was.get(f.valid_from), was.get(f.valid_to)];
-    if (x !== undefined && y !== undefined && x > y) continue; // 本來就倒置
-    return `新清單會讓事實 ${f.id} 的開始（${f.valid_from}）晚於結束（${f.valid_to}）`;
+  for (const [table, from, to, noun] of LIST_INTERVALS) {
+    const rows = all(db, `SELECT id, ${from} AS a, ${to} AS b FROM ${table} WHERE space = ? AND ${from} != '' AND ${to} != '' ORDER BY id`, space);
+    for (const f of rows) {
+      const [a, b] = [now.get(f.a), now.get(f.b)];
+      if (a === undefined || b === undefined || a <= b) continue;
+      const [x, y] = [was.get(f.a), was.get(f.b)];
+      if (x !== undefined && y !== undefined && x > y) continue; // 本來就倒置
+      return `新清單會讓${noun} ${f.id} 的開始（${f.a}）晚於結束（${f.b}）`;
+    }
   }
   return null;
 }
@@ -351,9 +358,9 @@ export function applyList(db, op, items) {
       const keep = new Set(points.map((p) => p.id));
       const gone = currentIds(db, sp).filter((id) => !keep.has(id) && pointRefs(db, space, id) > 0);
       if (gone.length) return holdOp(db, op, 'time_list_overwrite', null, `新清單少了已被引用的時間點：${gone.join('、')}`);
-      // 換序會讓版本 2 寫入、原本不倒置的事實變成開始晚於結束：擱置（Task 7 前置，性質測試找到的：另一台並行寫了事實，
-      // 這台沒看過就整份覆寫）。版本 1 的事實、本來就倒置的不算（舊語意，見 newlyInverted）。
-      const inv = newlyInverted(db, sp.id, currentIds(db, sp), points.map((p) => p.id));
+      // 版本 2 的整份覆寫（新版 Store 寫的）：換序會讓任何事實或敘事單位從不倒置變成倒置，整筆擱置（Task 7 前置：另一台並行寫了
+      // 區間，這台沒看過就整份覆寫）。版本 1 的覆寫照舊語意（舊程式允許，fixtures/v3-lists 有這種情況）。
+      const inv = isV2(op) ? newlyInverted(db, sp.id, currentIds(db, sp), points.map((p) => p.id)) : null;
       if (inv) return holdOp(db, op, 'time_list_overwrite', null, inv);
     }
     if (!sp) run(db, 'INSERT INTO spaces(id) VALUES (?)', space);
@@ -415,6 +422,8 @@ function relocate(db, op, sp, node, after) {
   if (after != null) {
     anchor = liveNode(db, sp.id, after);
     if (!anchor) return holdOp(db, op, 'time_point_violation', null, `移動的錨點不存在：${after}`);
+    const held = anchorHeld(db, sp.id, after);
+    if (held) return holdOp(db, op, 'time_point_ref_held', held, `移動的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   }
   const ids = currentIds(db, sp).filter((x) => x !== node.id);
   db.exec('SAVEPOINT tp_move');
@@ -434,6 +443,10 @@ function relocate(db, op, sp, node, after) {
   if (bad) return holdOp(db, op, 'time_point_violation', null, bad);
   return next;
 }
+
+// 錨點只認 id：這個 id 有一筆插入被擱置（還在待決定，或已決定不採用；例如兩台各插了同 id、位置不同的點），
+// 分不出寫的人看到的是哪一個，依賴它的插入、移動跟著擱置（比照 heldFactWrite、pendingCreate）。回那筆衝突的 id 或 null。
+const anchorHeld = (db, space, id) => heldWrite(db, space, 'time_point', id);
 
 function insertTimePoint(db, op, opts = {}) {
   const d = op.data ?? {};
@@ -466,6 +479,8 @@ function insertTimePoint(db, op, opts = {}) {
   if (after != null) {
     anchor = liveNode(db, sp.id, after);
     if (!anchor) return holdOp(db, op, 'time_point_violation', null, `插入的錨點不存在：${after}`);
+    const held = anchorHeld(db, sp.id, after);
+    if (held) return holdOp(db, op, 'time_point_ref_held', held, `插入的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   }
   const next = placeNode(db, op, sp.id, { id, label, labelHlc: op.hlc, anchor, afterId: after, idx: 0, via: 'insert' }, currentIds(db, sp));
   return finish(db, sp, next);
