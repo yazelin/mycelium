@@ -75,6 +75,7 @@ export function replayOp(db, op) {
   try {
     applyOp(db, op);
   } catch (e) {
+    if (e instanceof NewerDbError) throw e; // 庫比程式新：不略過、不記 applied
     if (e instanceof UnsupportedOpError) {
       const where = opSource(op);
       throw where && !e.where ? new UnsupportedOpError(op, e.reason, where) : e;
@@ -90,6 +91,9 @@ export function replayOp(db, op) {
 // 同時讓混合時鐘觀察所有操作的 hlc。回傳 {applied, rebuilt}。
 export function catchUp({ db, oplog, hlc }) {
   if (!hlc) throw new Error('catchUp 需要混合時鐘 hlc');
+  // 獨立呼叫也要自己檢查：庫比程式新就不補套、不重建
+  const dbVer = db.prepare('PRAGMA user_version').get().user_version;
+  if (dbVer > SCHEMA_VERSION) throw new NewerDbError(dbVer, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
   const all = validOps(oplog.readAll());
   assertAllSupported(all);
   for (const op of all) hlc.observe(op.hlc);
@@ -162,6 +166,9 @@ function checkChaptersKept(db, space, chapters) {
   if (gone.length) throw new Error(`這些章節已被事實或紀錄用到，不能移除：${gone.join('、')}`);
 }
 
+const WRITERS = ['createSpace', 'setChapters', 'upsertEntity', 'addAlias', 'logEpisode', 'remember',
+  'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge'];
+
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
   const oplog = new OpLog({ dir: opsDir, device, deviceName, autoCommit });
@@ -183,8 +190,20 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   // 遇過看不懂的操作後，這個 Store 進入黏著狀態：之後所有讀寫入口都丟同一個錯，直到升級後重新 openStore。
   // 入口只看這個旗標，不重讀操作檔。
   let upgradeError = null;
-  const markUnsupported = (e) => { if (e instanceof UnsupportedOpError) upgradeError ??= e; };
+  // 「需要升級」共用一個黏著狀態：看不懂的操作（UnsupportedOpError）與庫比程式新（NewerDbError）。
+  const markUnsupported = (e) => { if (e instanceof UnsupportedOpError || e instanceof NewerDbError) upgradeError ??= e; };
   const guard = () => { if (upgradeError) throw upgradeError; };
+  // 讀一次 user_version（微秒級）：庫被別的程序升級到較新格式後，這個 Store 的讀寫一律拒絕並進入黏著狀態。
+  // 寫入走 locked（取得操作鎖之後、refresh 之前），查詢與其他讀取走最外層的包裝。
+  const verStmt = db.prepare('PRAGMA user_version');
+  const checkDb = () => {
+    guard();
+    const v = verStmt.get().user_version;
+    if (v > SCHEMA_VERSION) {
+      upgradeError = new NewerDbError(v, SCHEMA_VERSION, dbPath);
+      throw upgradeError;
+    }
+  };
 
   // 輕量 catchUp：操作檔大小有變（別的程序或 sync 寫過）才整個讀回、補套並讓時鐘觀察新的 hlc。
   const refresh = () => {
@@ -202,8 +221,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   let depth = 0;
   // refresh 也要在會還原 depth 的 try/finally 裡：refresh 丟錯時 depth 不能卡在 1，否則下一次寫入會跳過 refresh。
   const locked = (fn) => oplog.withLock(() => {
-    guard();
     const top = depth === 0;
+    if (top) checkDb(); else guard();
     depth++;
     try {
       if (top) refresh();
@@ -445,8 +464,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
   };
   // 會先讀狀態再寫入的方法整個包在鎖內，驗證與寫入之間不會被別的程序插隊。
-  for (const k of ['createSpace', 'setChapters', 'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-    'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge']) {
+  for (const k of WRITERS) {
     const f = store[k];
     store[k] = (...args) => locked(() => f.apply(store, args));
   }
@@ -454,7 +472,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   // 所有讀寫入口先看黏著狀態（close、locked、resolve、markUnsupported 例外）。
   for (const [k, f] of Object.entries(store)) {
     if (typeof f !== 'function' || ['close', 'locked', 'resolve', 'markUnsupported'].includes(k)) continue;
-    store[k] = (...args) => { guard(); return f.apply(store, args); };
+    // 寫入方法已在 locked 裡 checkDb，這裡只看黏著狀態；其餘（查詢、listSpaces 等）每次讀版本。
+    const check = WRITERS.includes(k) || k === '_emit' ? guard : checkDb;
+    store[k] = (...args) => { check(); return f.apply(store, args); };
   }
   return store;
 }
