@@ -5,35 +5,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openStore } from '../../core/store.mjs';
 import { OP_VERSION } from '../../core/apply.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { oldCore as loadOld } from './helpers/old-core.mjs';
 
 const OLD = 'f045fce';
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-
-// 把 OLD 的 core/ 寫進暫存資料夾，回傳它的 store.mjs、apply.mjs；拿不到就回 null
-let oldCache;
-async function oldCore() {
-  if (oldCache !== undefined) return oldCache;
-  try {
-    const git = (...a) => execFileSync('git', a, { cwd: REPO, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const dir = path.join(mkTmp('oldcore-'), 'core');
-    fs.mkdirSync(dir);
-    for (const f of git('ls-tree', '--name-only', `${OLD}:core`).split('\n').filter(Boolean)) {
-      fs.writeFileSync(path.join(dir, f), git('show', `${OLD}:core/${f}`));
-    }
-    const store = await import(pathToFileURL(path.join(dir, 'store.mjs')).href);
-    const apply = await import(pathToFileURL(path.join(dir, 'apply.mjs')).href);
-    oldCache = { ...store, ...apply };
-  } catch {
-    oldCache = null;
-  }
-  return oldCache;
-}
+const oldCore = () => loadOld(OLD);
 
 const mkdirs = () => {
   const root = mkTmp('mixed-');
