@@ -135,7 +135,7 @@ test('Store 實際寫出的操作：每個欄位都登記過；登記了身分�
     const kind = op.type === 'create_space' ? op.data.kind : kindOf[op.space];
     seenTypes[kind].add(op.type);
     const d = op.data;
-    const known = new Set([...Object.keys(e.creates), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]);
+    const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'gap' && k !== 'open'), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]);
     if (op.type === 'create_space') known.delete('space');
     for (const k of Object.keys(d)) assert.ok(known.has(k), `${op.type} 寫出了盤點表沒登記的欄位：${k}（${JSON.stringify(d)}）`);
     // 版本
@@ -159,4 +159,24 @@ test('Store 實際寫出的操作：每個欄位都登記過；登記了身分�
       assert.ok(seenTypes[kind].has(type), `${type} 在 ${kind} 空間沒被跑到`);
     }
   }
+});
+
+// 盤點表裡不可以留著沒補的缺口（gap）。已知但這一輪不補、等主控裁定的（open）要列在這裡，新增一條就得回來改這份清單。
+test('盤點表沒有未補的缺口；待裁定的項目跟這份清單一致', () => {
+  const gaps = [];
+  const open = [];
+  for (const [type, e] of Object.entries(INVENTORY)) {
+    for (const [f, r] of [...Object.entries(e.refs), ['（建立）', e.creates]]) {
+      if (r.gap) gaps.push(`${type}.${f}`);
+      if (r.open) open.push(`${type}.${f}`);
+    }
+  }
+  assert.deepEqual(gaps, [], `還有沒補的缺口：${gaps.join('、')}`);
+  assert.deepEqual(open.sort(), [
+    'add_alias.entityId', 'add_alias.（建立）',
+    'create_space.chapters',
+    'create_unit.timeFrom', 'create_unit.timeTo', 'update_unit.value',
+    'invalidate.at', 'log_episode.at', 'remember.validFrom', 'remember.validTo',
+    'resolve_merge.keepMergeId', 'update_time_point.id',
+  ].sort());
 });

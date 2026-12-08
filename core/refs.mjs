@@ -50,63 +50,70 @@
 //     Task 7 的 supersede、correct 要引用事實時用 refFact（帶 facts.created_op 當身分）。
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
-import { nul, V2_FIELDS, TIME_REF_OPS, DECLINED } from './registry.mjs';
+import { nul, V2_FIELDS, TIME_REF_OPS, DECLINED, heldWrite } from './registry.mjs';
 import { refUnit } from './units.mjs';
 import { refPoint, pointNode } from './timepoints.mjs';
 
-// 建立身分欄位也算：帶了就一定是版本 2（版本 1 的套用層不看這些欄位，寫成版本 1 等於沒有保護）
-V2_FIELDS.remember = ['subjectKind', 'object', 'subjectGen', 'objectGen', 'supersedesGen'];
-TIME_REF_OPS.add('remember'); // 版本 2 的 remember：validFrom、validTo、客體是時間點
+// 身分與擺放欄位也算：帶了就一定是版本 2（版本 1 的套用層不看這些欄位，寫成版本 1 等於沒有保護）。
+//   subjectGen、objectGen、supersedesGen：主體、客體、被取代的事實的建立身分。
+//   validFromGen、validToGen：起訖時間點寫入當下所在的節點（章節軸的空間才有）。
+//   sourceEpisodeGen：來源紀錄的建立身分（episodes.created_op）。
+V2_FIELDS.remember = ['subjectKind', 'object', 'subjectGen', 'objectGen', 'supersedesGen', 'validFromGen', 'validToGen', 'sourceEpisodeGen'];
+// 版本 2 的 log_episode：at 帶節點（atGen）。版本 2 的 invalidate：目標與 by 帶建立身分（factGen、byGen）、at 帶節點（atGen）。
+V2_FIELDS.log_episode = ['atGen'];
+V2_FIELDS.invalidate = ['factGen', 'atGen', 'byGen'];
+// 會引用時間點的版本 2 操作：remember（validFrom、validTo、客體是時間點）、log_episode（at）、invalidate（at）
+for (const t of ['remember', 'log_episode', 'invalidate']) TIME_REF_OPS.add(t);
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
-const all = (db, sql, ...p) => db.prepare(sql).all(...p);
 
-// 被擱置的 remember 會用到的衝突種類。
+// 被擱置的 remember、invalidate 會用到的衝突種類（說明用；查「某條事實的寫入有沒有生效」走 conflicts 的 ref_kind、ref_id，不看種類）。
 export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash', 'fact_kind_unknown', DECLINED];
 
-function isRememberOf(conflict, factId) {
-  const held = JSON.parse(conflict.held_json);
-  return held.type === 'remember' && held.data?.factId === factId;
-}
+// 這個 id 的事實（紀錄）有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
+// 給不帶建立身分的引用用（版本 1 的 objectFact、supersedes、sourceEpisode、invalidate 的目標與 by）：只認 id 分不出指的是哪一筆寫入，
+// 只要這個 id 有寫入沒生效就跟著擱置，不讓引用懸空或接到別台同 id 的對象上。改採後到者而生效的不算。
+export const heldFactWrite = (db, space, factId) => heldWrite(db, space, 'fact', factId);
+export const heldEpisodeWrite = (db, space, episodeId) => heldWrite(db, space, 'episode', episodeId);
 
-// 這個 id 的事實有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
-// 給不帶建立身分的引用用（版本 1 的 objectFact、supersedes）：只認 id 分不出指的是哪一筆寫入，
-// 只要這個 id 有寫入沒生效就跟著擱置，不讓引用懸空或接到別台同 id 的事實上。改採後到者而生效的不算。
-export function heldFactWrite(db, space, factId) {
-  const placeholders = FACT_CONFLICTS.map(() => '?').join(',');
-  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ? AND kind IN (${placeholders})
-    AND (status = 'pending' OR resolution = 'keep_first') ORDER BY id`, nul(space), ...FACT_CONFLICTS);
-  for (const c of rows) if (isRememberOf(c, factId)) return c.id;
-  return null;
-}
-
-// 用 id 與建立身分（facts.created_op）找操作指的那條事實。回 { f }，或 { why: [種類, 對象, 說明] }（要擱置）；
-// 從來沒有這條事實、或它確實在別的空間，丟錯（引用的對象不存在，整筆略過）。
-// 給所有會引用事實的版本 2 操作共用（Task 7 的 supersede、correct 也用它）。
-export function refFact(db, sp, factId, gen, what) {
-  const f = get(db, 'SELECT * FROM facts WHERE id = ?', factId);
+// 用 id 與建立身分（created_op）找操作指的那條事實或那筆紀錄。回 { f }，或 { why: [種類, 對象, 說明] }（要擱置）；
+// 從來沒有、或它確實在別的空間，丟錯（引用的對象不存在，整筆略過並警告）。
+function refCreated(db, sp, table, kind, id, gen, what, noun) {
+  const f = get(db, `SELECT * FROM ${table} WHERE id = ?`, id);
   if (f && typeof gen === 'string' && gen === f.created_op) {
-    if (f.space !== sp.id) throw new Error(`${what}不在這個空間：${factId}`);
+    if (f.space !== sp.id) throw new Error(`${what}不在這個空間：${id}`);
     return { f };
   }
-  // 寫的人看到的是一筆被擱置的建立（還在待決定，或已經決定不建立）
+  // 寫的人看到的是一筆被擱置的寫入（還在待決定，或已經決定不寫入）
   if (typeof gen === 'string') {
-    const c = get(db, 'SELECT id, held_json FROM conflicts WHERE id = ?', gen);
-    if (c && isRememberOf(c, factId)) {
-      return { why: ['fact_ref_held', c.id, `${what} ${factId} 指的是被擱置的那筆事實（還在待決定，或已經決定不寫入），這筆跟著擱置`] };
-    }
+    const c = get(db, 'SELECT id FROM conflicts WHERE id = ? AND ref_kind = ? AND ref_id = ?', gen, kind, id);
+    if (c) return { why: ['fact_ref_held', c.id, `${what} ${id} 指的是被擱置的那筆${noun}（還在待決定，或已經決定不寫入），這筆跟著擱置`] };
   }
   if (f) {
     return { why: ['fact_ref_held', f.created_op, typeof gen === 'string'
-      ? `${what} ${factId}：這筆操作寫入時看到的不是目前生效的那條事實（同一個 id 被寫入過不只一次）`
-      : `${what} ${factId}：這筆操作沒帶建立身分，認不出指的是哪一次寫入的事實`] };
+      ? `${what} ${id}：這筆操作寫入時看到的不是目前生效的那${noun === '事實' ? '條' : '筆'}${noun}（同一個 id 被寫入過不只一次）`
+      : `${what} ${id}：這筆操作沒帶建立身分，認不出指的是哪一次寫入的${noun}`] };
   }
-  const placeholders = FACT_CONFLICTS.map(() => '?').join(',');
-  for (const c of all(db, `SELECT id, held_json FROM conflicts WHERE space IS ? AND kind IN (${placeholders}) ORDER BY id`, nul(sp.id), ...FACT_CONFLICTS)) {
-    if (isRememberOf(c, factId)) return { why: ['fact_ref_held', c.id, `${what} ${factId} 的寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`] };
-  }
-  throw new Error(`找不到事實：${factId}（${what}）`);
+  const c = heldWrite(db, sp.id, kind, id, { any: true });
+  if (c !== null) return { why: ['fact_ref_held', c, `${what} ${id} 的寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`] };
+  throw new Error(`找不到${noun}：${id}（${what}）`);
 }
+
+// 給所有會引用事實的版本 2 操作共用（remember 的客體與 supersedes、invalidate 的目標與 by；Task 7 的 supersede、correct 也用它）。
+export const refFact = (db, sp, factId, gen, what) => refCreated(db, sp, 'facts', 'fact', factId, gen, what, '事實');
+// 來源紀錄（remember 的 sourceEpisode）。
+export const refEpisode = (db, sp, episodeId, gen, what) => refCreated(db, sp, 'episodes', 'episode', episodeId, gen, what, '紀錄');
+
+// 起訖這類「用 id 引用單一時間點」的欄位：章節軸的空間裡比對節點（寫入當下它所在的節點）。
+// 回 null，或 [衝突種類, 對象, 說明]：不在清單 → kinds.missing；被重新擺放過、或沒帶節點 → kinds.moved（改採後到者時跳過）。
+// 日期軸的空間沒有時間點，不查。
+export function pointWhy(db, sp, id, node, what, opts, kinds) {
+  if (id == null || id === '' || sp.time_axis !== 'chapter') return null;
+  const bad = refPoint(db, sp, id, node, opts);
+  return bad ? [bad.problem === 'missing' ? kinds.missing : kinds.moved, bad.against, `${what}：${bad.detail}`] : null;
+}
+
+const FACT_TIME = { missing: 'fact_time_missing', moved: 'fact_time_moved' };
 
 export const REF_KINDS = {
   entity: {
@@ -143,8 +150,8 @@ export const REF_KINDS = {
     asSubject: false,
     gen: (db, space, id) => pointNode(db, space, id),
     check: (db, sp, id, gen, what, opts) => {
-      const bad = refPoint(db, sp, id, gen, opts);
-      return bad ? [bad.problem === 'missing' ? 'fact_time_missing' : 'fact_time_moved', bad.against, `${what}：${bad.detail}`] : null;
+      if (sp.time_axis !== 'chapter') throw new Error(`空間 ${sp.id} 不是章節軸，不能引用時間點`);
+      return pointWhy(db, sp, id, gen, what, opts, FACT_TIME);
     },
   },
   fact: {

@@ -52,7 +52,7 @@ test('holdOp：id 與 held_op 等於操作 id，記下 against、detail、space�
   const rows = db.prepare('SELECT * FROM conflicts').all();
   assert.equal(rows.length, 1);
   assert.deepEqual({ ...rows[0] }, { id: held.id, space: 's1', kind: 'demo_kind', held_op: held.id, held_json: JSON.stringify(held),
-    against: 'op-A-0002', detail: '說明', status: 'pending', resolution: null, hlc: held.hlc });
+    against: 'op-A-0002', detail: '說明', status: 'pending', resolution: null, hlc: held.hlc, ref_kind: null, ref_id: null });
 });
 
 test('預設的 take_second：重新套用被擱置的操作，成功才 resolved', () => {
@@ -157,7 +157,7 @@ test('Review Focus 1 對照：版本號沒變、表都在時 applied 說已處�
   const { cfg } = oldProgramSkipped(t, 4);
   const db = new DatabaseSync(cfg.dbPath);
   db.exec(`CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT,
-    against TEXT, detail TEXT, status TEXT, resolution TEXT, hlc TEXT)`);
+    against TEXT, detail TEXT, status TEXT, resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT)`);
   db.close();
   const s = openStore(cfg);
   assert.deepEqual(s.listConflicts('s1'), []);

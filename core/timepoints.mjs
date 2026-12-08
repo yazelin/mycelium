@@ -323,6 +323,22 @@ export function seedList(db, op, items) {
   writeCache(db, space, regular ? points.map((p) => p.id) : items);
 }
 
+// 從 oldIds 的順序換成 newIds 的順序之後，有沒有版本 2 寫入的事實從「開始不晚於結束」變成「開始晚於結束」。回說明或 null。
+// 只看版本 2 的事實（facts.created_v = 2）：舊程式允許整份覆寫把版本 1 的事實排成倒置（fixtures/v3-lists 就有），這部分照舊。
+export function newlyInverted(db, space, oldIds, newIds) {
+  const was = new Map(oldIds.map((id, i) => [id, i]));
+  const now = new Map(newIds.map((id, i) => [id, i]));
+  const rows = all(db, `SELECT id, valid_from, valid_to FROM facts WHERE space = ? AND created_v = 2 AND valid_from != '' AND valid_to != '' ORDER BY id`, space);
+  for (const f of rows) {
+    const [a, b] = [now.get(f.valid_from), now.get(f.valid_to)];
+    if (a === undefined || b === undefined || a <= b) continue;
+    const [x, y] = [was.get(f.valid_from), was.get(f.valid_to)];
+    if (x !== undefined && y !== undefined && x > y) continue; // 本來就倒置
+    return `新清單會讓事實 ${f.id} 的開始（${f.valid_from}）晚於結束（${f.valid_to}）`;
+  }
+  return null;
+}
+
 // set_chapters 與帶 chapters 的 create_space 共用。回傳 'held' 表示被擱置。
 //   沒用過增量操作：照舊整份覆寫；例外是章節軸的空間裡，新清單少了已被引用的點，擱置（設計 5.1）。
 //   用過增量操作：新清單要包含現有全部的點而且相對順序不變，多出來的每個點插在清單裡它前一項之後；否則擱置。
@@ -335,6 +351,10 @@ export function applyList(db, op, items) {
       const keep = new Set(points.map((p) => p.id));
       const gone = currentIds(db, sp).filter((id) => !keep.has(id) && pointRefs(db, space, id) > 0);
       if (gone.length) return holdOp(db, op, 'time_list_overwrite', null, `新清單少了已被引用的時間點：${gone.join('、')}`);
+      // 換序會讓版本 2 寫入、原本不倒置的事實變成開始晚於結束：擱置（Task 7 前置，性質測試找到的：另一台並行寫了事實，
+      // 這台沒看過就整份覆寫）。版本 1 的事實、本來就倒置的不算（舊語意，見 newlyInverted）。
+      const inv = newlyInverted(db, sp.id, currentIds(db, sp), points.map((p) => p.id));
+      if (inv) return holdOp(db, op, 'time_list_overwrite', null, inv);
     }
     if (!sp) run(db, 'INSERT INTO spaces(id) VALUES (?)', space);
     seedList(db, op, items);

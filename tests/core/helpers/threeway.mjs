@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../../../core/sqlite.mjs';
-import { openStore, rebuildAll, TABLES } from '../../../core/store.mjs';
+import { openStore, rebuildAll, catchUp, TABLES } from '../../../core/store.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -92,4 +92,38 @@ export function assertThreeWay(ops, opts) {
   assert.deepEqual(r.reopened, r.sorted, '重開之後與整份排序重播不同');
   assert.deepEqual(r.rebuilt, r.sorted, '整份重建與整份排序重播不同');
   return r.sorted;
+}
+
+// 到達排列：base 先到，tail 的每一種到達順序都一筆一筆補套，每一種的結果都要跟整份依排序重播相同。
+export function assertEveryArrival(base, tail) {
+  const mem = openDb(':memory:'); rebuildAll(mem, [...base, ...tail]);
+  const want = dumpDb(mem); mem.close();
+  const perms = (xs) => (xs.length <= 1 ? [xs] : xs.flatMap((x, i) => perms(xs.filter((_, j) => j !== i)).map((p) => [x, ...p])));
+  const all = perms(tail);
+  for (const order of all) {
+    const db = openDb(':memory:');
+    const have = base.slice();
+    rebuildAll(db, have);
+    for (const op of order) { have.push(op); catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } }); }
+    assert.deepEqual(dumpDb(db), want, `到達順序 ${order.map((o) => o.id).join('、')}`);
+    db.close();
+  }
+  return { d: want, count: all.length };
+}
+
+// 全文索引跟資料表逐列一致：每條事實、每筆紀錄、每個別名、每個實體在 fts 恰好一列，文字是那一列現在的內容；
+// fts 裡沒有資料表沒有的列。（同 id 的寫入相撞時，資料表留先到者，索引也要是先到者的文字。）
+export function assertFtsConsistent(db, where = '') {
+  const join = (...xs) => xs.filter((x) => x != null && x !== '').join(' ');
+  const want = new Map();
+  for (const f of db.prepare('SELECT id, space, predicate, object_text FROM facts').all()) want.set(`fact|${f.id}`, [f.space, join(f.predicate, f.object_text)]);
+  for (const e of db.prepare('SELECT id, space, body FROM episodes').all()) want.set(`episode|${e.id}`, [e.space, e.body]);
+  for (const a of db.prepare('SELECT id, space, alias FROM aliases').all()) want.set(`alias|${a.id}`, [a.space, a.alias]);
+  const got = new Map();
+  for (const r of db.prepare("SELECT kind, ref_id, space, text FROM fts WHERE kind IN ('fact', 'episode', 'alias')").all()) {
+    const key = `${r.kind}|${r.ref_id}`;
+    assert.ok(!got.has(key), `${where}全文索引裡 ${key} 不只一列`);
+    got.set(key, [r.space, r.text]);
+  }
+  assert.deepEqual([...got].sort(), [...want].sort(), `${where}全文索引跟資料表不一致`);
 }

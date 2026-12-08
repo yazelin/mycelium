@@ -43,23 +43,28 @@ CREATE TABLE IF NOT EXISTS aliases(
 -- object_kind 是客體的種類（entity、unit、time_point、fact、text，或之後登記的種類；不設 CHECK），object_ref 是它的 id（text 沒有）。
 -- object_entity、object_text、object_fact 是舊欄位，繼續填值（種類是 entity、fact、text 時）。
 -- created_op 是建立身分：讓這條事實生效的那筆 remember 的操作 id。
+-- created_sig 是那筆寫入的內容指紋（registry.mjs 的 contentSig）：同一個 id 再被寫入時用來判斷是不是同一筆內容。
+-- created_v 是那筆寫入的格式版本（1、2）。版本 2 的事實寫入者核對過時間，整份清單覆寫不得讓它變成開始晚於結束（timepoints.mjs 的 applyList）。
 CREATE TABLE IF NOT EXISTS facts(
   id TEXT PRIMARY KEY, space TEXT, subject_id TEXT, predicate TEXT,
   object_entity TEXT, object_text TEXT, object_fact TEXT,
   valid_from TEXT, valid_to TEXT, audience TEXT, source_episode TEXT,
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
-  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT);
+  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT, created_v INTEGER);
+-- 紀錄。created_op、created_sig 同 facts：建立身分與內容指紋。
 CREATE TABLE IF NOT EXISTS episodes(
   id TEXT PRIMARY KEY, space TEXT, at TEXT, source TEXT, audience TEXT,
-  body TEXT, entity_ids_json TEXT, hlc TEXT);
+  body TEXT, entity_ids_json TEXT, hlc TEXT, created_op TEXT, created_sig TEXT);
 CREATE TABLE IF NOT EXISTS merges(
   id TEXT PRIMARY KEY, space TEXT, from_id TEXT, to_id TEXT, reason TEXT,
   status TEXT CHECK(status IN ('active','undone','pending')), hlc TEXT);
 CREATE TABLE IF NOT EXISTS overwrites(
   id TEXT PRIMARY KEY, entity_id TEXT, field TEXT, old_value TEXT, new_value TEXT, hlc TEXT);
+-- ref_kind、ref_id：被擱置的操作原本要建立的對象（fact、unit、episode 與它的 id；不建立對象的操作是空值）。
+-- 引用那個對象的操作靠它查「上游有沒有生效」（registry.mjs 的 heldWrite）。
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
-  status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
+  status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT);
 -- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；created_op 是建立身分（讓它生效的那筆建立操作的 id）；
 -- placed_op 是目前這個位置是哪一筆操作擺的（建立操作或移動操作的 id）。見 units.mjs。
 -- created_ord 是那筆建立寫的排序鍵（ord 之後會被移動改掉）。
@@ -88,6 +93,7 @@ CREATE INDEX IF NOT EXISTS facts_object ON facts(object_kind, object_ref);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
+CREATE INDEX IF NOT EXISTS conflicts_ref ON conflicts(ref_kind, ref_id, space);
 CREATE INDEX IF NOT EXISTS time_points_space_id ON time_points(space, id);
 CREATE INDEX IF NOT EXISTS tp_alias_node ON tp_alias(node);
 CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
@@ -103,7 +109,7 @@ CREATE TABLE IF NOT EXISTS vectors(
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 // 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental、units、unit_fields、unit_alias（敘事單位）、
-// facts 的 subject_kind、object_kind、object_ref、created_op（引用種類）。
+// facts 的 subject_kind、object_kind、object_ref、created_op（引用種類）、created_sig、created_v，episodes 的 created_op、created_sig，conflicts 的 ref_kind、ref_id。
 export const SCHEMA_VERSION = 4;
 // 結構指紋：建表文字原文的雜湊（不做任何正規化，改一個字就不同）。同一個格式版本的開發期間還會陸續加表加欄
 // （版本號在發布前只升一次），庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的。
@@ -120,7 +126,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 重播語意版本。資料庫是從操作紀錄重播出來的快取：套用層的語意有任何改動（同一份操作紀錄重播出來的結果會不同），
 // 這個數字就加一。庫檔記著建它時的數字（meta 的 replay_rev）；開啟時不同、或庫檔沒記過，就清空衍生表重播（向量保留），
 // 舊快取裡照舊語意算出來的結果不會留著。只改結構（建表文字）不必動它，結構指紋自己會觸發重建。
-export const REPLAY_REV = 1;
+// 2：版本 1 同 id 的寫入相撞改留衝突紀錄、全文索引跟著先到者；版本 1 的取代與失效加空間條件；
+//    引用被擱置的紀錄或事實（sourceEpisode、invalidate 的目標與 by）連鎖擱置；版本 2 的時間欄位核對擺放。
+export const REPLAY_REV = 2;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

@@ -27,10 +27,10 @@ export function assertDbNotNewer(db) {
   if (v > SCHEMA_VERSION) throw new NewerDbError(v, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
 }
 import { nameKey } from './names.mjs';
-import { nul, RESOLVERS, holdOp, DECLINED } from './registry.mjs';
+import { nul, RESOLVERS, holdOp, DECLINED, contentSig } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
-import { REF_KINDS, checkRef, refFact, heldFactWrite, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
+import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -143,8 +143,9 @@ function addAlias(db, op) {
   const platform = nul(d.platform);
   const audience = d.audience ?? 'public';
   checkAudience(audience);
-  db.prepare(`INSERT OR IGNORE INTO aliases(id, space, entity_id, alias, alias_key, platform, is_handle, conflict, audience)
-    VALUES (?,?,?,?,?,?,?,0,?)`).run(nul(d.aliasId), nul(op.space), nul(d.entityId), nul(d.alias), key, platform, handle, audience);
+  // 同一個別名 id 已經有一列：保留先到者（照舊），全文索引也不動（以前會換成後到者的文字，跟資料表對不上）
+  const fresh = db.prepare(`INSERT OR IGNORE INTO aliases(id, space, entity_id, alias, alias_key, platform, is_handle, conflict, audience)
+    VALUES (?,?,?,?,?,?,?,0,?)`).run(nul(d.aliasId), nul(op.space), nul(d.entityId), nul(d.alias), key, platform, handle, audience).changes > 0;
   if (handle) {
     const others = db.prepare(`SELECT id FROM aliases WHERE space = ? AND platform IS ? AND is_handle = 1
       AND alias_key = ? AND entity_id != ?`).all(nul(op.space), platform, key, nul(d.entityId));
@@ -154,24 +155,55 @@ function addAlias(db, op) {
       for (const o of others) mark.run(o.id);
     }
   }
-  ftsSet(db, 'alias', d.aliasId, op.space, d.alias);
+  if (fresh) ftsSet(db, 'alias', d.aliasId, op.space, d.alias);
 }
 
 // ---- 事件與事實 ----
-function logEpisode(db, op) {
-  const d = op.data;
-  checkAudience(d.audience);
-  db.prepare(`INSERT OR IGNORE INTO episodes(id, space, at, source, audience, body, entity_ids_json, hlc)
-    VALUES (?,?,?,?,?,?,?,?)`)
-    .run(nul(d.episodeId), nul(op.space), nul(d.at), nul(d.source), d.audience, nul(d.body),
-      JSON.stringify(d.entityIds ?? []), nul(op.hlc));
-  ftsSet(db, 'episode', d.episodeId, op.space, d.body);
+// 同一個 id 已經有一列（事實、紀錄共用）：版本 1 的操作內容指紋相同就是同一筆（不做事）；不同就擱置成 clash，
+// 不再靜默忽略（以前後到者無聲消失、全文索引卻換成它的文字，它帶的取代還照樣生效）。回 undefined 表示沒有這個 id。
+function sameIdV1(db, op, table, id, kind, noun) {
+  const cur = db.prepare(`SELECT created_op, created_sig FROM ${table} WHERE id = ?`).get(nul(id));
+  if (!cur) return undefined;
+  if (cur.created_sig === contentSig(op)) return 'same';
+  return hold(db, op, kind, cur.created_op, `${noun} ${id} 已經存在（另一筆操作寫入的，內容不同），這筆沒有寫入`);
 }
 
-// 版本 1（不帶 v）的 remember：語意照舊，不檢查引用與時間（加了會改變舊操作的重播結果）。
-// 唯一的例外：它引用的事實（objectFact、supersedes 的每個目標）有寫入正被擱置或已被決定不採用時，整筆跟著擱置成 fact_ref_held。
-// 這只在衝突紀錄裡有那條事實的寫入時才發生（衝突紀錄只有版本 2 的操作會產生），沒有衝突的歷史重播結果不變。
-// 引用的事實從來不存在的，照舊不管。
+// 版本 1（不帶 v）的 log_episode：語意照舊，不檢查時間。同 id 內容不同的第二筆擱置成 episode_clash。
+// 版本 2（Store 在小說空間的章節軸寫出）：at 帶寫入當下所在的節點（atGen），套用時比對擺放：
+//   點不在清單 → episode_time_missing；被移動過、移除後同 id 重新插入、沒帶節點 → episode_time_moved（改採後到者時放行）。
+//   同一個 id 已經有紀錄 → episode_clash（不比內容，只能保留先到者）。
+// 紀錄被擱置時，用 sourceEpisode 引用它的事實連鎖擱置（registry.mjs 的 HELD_TARGET、heldWrite）。
+function logEpisode(db, op, opts = {}) {
+  const d = op.data ?? {};
+  checkAudience(d.audience);
+  if (op.v === 2) {
+    const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+    if (!sp) throw new Error(`找不到空間：${op.space}`);
+    if (typeof d.episodeId !== 'string' || d.episodeId === '') throw new Error(`紀錄的 id 要是非空字串：${JSON.stringify(d.episodeId)}`);
+    if (d.at != null && typeof d.at !== 'string') throw new Error(`紀錄的時間要是字串：${JSON.stringify(d.at)}`);
+    const cur = db.prepare('SELECT created_op FROM episodes WHERE id = ?').get(d.episodeId);
+    if (cur) return hold(db, op, 'episode_clash', cur.created_op, `紀錄 ${d.episodeId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
+    const why = pointWhy(db, sp, d.at, d.atGen, `紀錄 ${d.episodeId} 的時間`, opts, { missing: 'episode_time_missing', moved: 'episode_time_moved' });
+    if (why) return hold(db, op, ...why);
+  } else {
+    const dup = sameIdV1(db, op, 'episodes', d.episodeId, 'episode_clash', '紀錄');
+    if (dup !== undefined) return dup === 'same' ? undefined : dup;
+  }
+  db.prepare(`INSERT OR IGNORE INTO episodes(id, space, at, source, audience, body, entity_ids_json, hlc, created_op, created_sig)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(nul(d.episodeId), nul(op.space), nul(d.at), nul(d.source), d.audience, nul(d.body),
+      JSON.stringify(d.entityIds ?? []), nul(op.hlc), String(op.id), contentSig(op));
+  ftsSet(db, 'episode', d.episodeId, op.space, d.body);
+  return undefined;
+}
+
+// 版本 1（不帶 v）的 remember：語意照舊，不檢查引用存不存在、不檢查時間（加了會改變舊操作的重播結果）。例外只有兩種，
+// 都要先有衝突紀錄或同 id 相撞才會發生，沒有這些情況的歷史重播結果不變：
+//   1. 同一個事實 id 已經有另一筆內容不同的寫入：這筆擱置成 fact_clash（內容相同就是同一筆，不做事）。
+//   2. 它引用的事實（objectFact、supersedes 的每個目標）或紀錄（sourceEpisode）有寫入正被擱置、已被決定不採用（含上面那種相撞）：
+//      整筆跟著擱置成 fact_ref_held。版本 1 不帶身分，分不出指的是哪一筆，所以目標現在存在也一樣擱置；
+//      改採後到者時照樣檢查。要改那條事實，用新版的 Store 重寫（它會帶建立身分）。
+// 引用的對象從來不存在的，照舊寫入。取代只改同一個空間的事實。
 // 新欄位由舊欄位推出：主體一律是實體；客體的種類依 objectEntity、objectFact、objectText 的順序取第一個非空的。
 // 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
 function remember(db, op, opts = {}) {
@@ -179,25 +211,30 @@ function remember(db, op, opts = {}) {
   const d = op.data;
   checkAudience(d.audience);
   const obj = legacyObject(d);
+  const dup = sameIdV1(db, op, 'facts', d.factId, 'fact_clash', '事實');
+  if (dup !== undefined) return dup === 'same' ? undefined : dup;
   const targets = [d.objectFact, ...(Array.isArray(d.supersedes) ? d.supersedes : [])];
   for (const id of targets) {
-    const c = typeof id === 'string' && id !== '' ? heldFactWrite(db, op.space, id) : null;
+    const c = heldFactWrite(db, op.space, id);
     if (c !== null) return hold(db, op, 'fact_ref_held', c, `引用的事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
   }
+  const ce = heldEpisodeWrite(db, op.space, d.sourceEpisode);
+  if (ce !== null) return hold(db, op, 'fact_ref_held', ce, `來源紀錄 ${d.sourceEpisode} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
   db.prepare(`INSERT OR IGNORE INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, created_v)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?,1)`)
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id));
-  // 被取代的舊事實依約定已存在；若不存在，UPDATE 不影響任何列，略過是安全的。
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op));
+  // 被取代的舊事實依約定已存在；若不存在（或在別的空間），UPDATE 不影響任何列，略過是安全的。
   for (const oldId of d.supersedes ?? []) {
-    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND (valid_to IS NULL OR valid_to = '')`)
-      .run(nul(d.validFrom), nul(d.factId), nul(oldId));
+    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space IS ? AND (valid_to IS NULL OR valid_to = '')`)
+      .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
   }
   ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
+  return undefined;
 }
 
 // 用 validFrom 取代舊事實 old（還沒失效的才會被改）之後，old 會不會變成開始晚於結束。回說明或 null。
@@ -252,9 +289,18 @@ function rememberV2(db, op, opts = {}) {
     why ??= r.why ?? null;
     if (r.f) olds.push(r.f);
   });
+  // 來源紀錄：帶建立身分（sourceEpisodeGen），用 refEpisode 核對。它的寫入被擱置、身分對不上或沒帶：擱置；從來不存在：丟錯。
+  if (!blank(d.sourceEpisode)) {
+    if (typeof d.sourceEpisode !== 'string') throw new Error(`sourceEpisode 要是紀錄的 id：${JSON.stringify(d.sourceEpisode)}`);
+    why ??= refEpisode(db, sp, d.sourceEpisode, d.sourceEpisodeGen, '來源紀錄').why ?? null;
+  }
   // 時間：引用的點要在清單裡、開始不晚於結束（另一台可能並行移除或移動了時間點）
   const tp = unitTimeProblem(db, sp, blank(d.validFrom) ? null : d.validFrom, blank(d.validTo) ? null : d.validTo);
   if (tp) why ??= [tp.problem === 'missing' ? 'fact_time_missing' : 'fact_time_inverted', null, `事實 ${d.factId}：${tp.detail}`];
+  // 起訖的擺放：帶寫入當下所在的節點（validFromGen、validToGen）。點被移動過、移除後同 id 重新插入、或沒帶節點：擱置。
+  for (const [v, node, what] of [[d.validFrom, d.validFromGen, '開始的時間點'], [d.validTo, d.validToGen, '結束的時間點']]) {
+    why ??= pointWhy(db, sp, v, node, `事實 ${d.factId} ${what}`, opts, { missing: 'fact_time_missing', moved: 'fact_time_moved' });
+  }
   // 取代會改舊事實的結束點：改完之後舊事實不能變成開始晚於結束（這筆的 validFrom 早於舊事實的 valid_from）
   for (const old of olds) {
     const bad = supersedeProblem(db, sp, old, d.validFrom);
@@ -268,26 +314,64 @@ function rememberV2(db, op, opts = {}) {
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, created_v)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,2)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id));
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op));
   for (const oldId of d.supersedes ?? []) {
-    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND (valid_to IS NULL OR valid_to = '')`)
-      .run(nul(d.validFrom), d.factId, oldId);
+    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
+      .run(nul(d.validFrom), d.factId, oldId, sp.id);
   }
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
   return undefined;
 }
 
-function invalidate(db, op) {
-  const d = op.data;
-  const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ?').get(nul(d.factId));
-  if (!f) return; // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
-  if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) return;
+// 版本 1（不帶 v）的 invalidate：語意照舊（事實不存在就略過；已經有較早的結束就不改）。兩處收緊：
+//   - 目標或 by 指的事實有寫入正被擱置、已被決定不採用：這筆失效跟著擱置成 fact_ref_held（不讓目標失效、不留懸空的 superseded_by，
+//     也不再無聲略過）。只在有那種衝突紀錄時才發生。
+//   - 只改同一個空間的事實。
+// 版本 2（Store 在小說空間寫出）：{ factId, factGen, at, atGen?, by?, byGen? }
+//   目標與 by 都用 refFact 核對建立身分：對不上、沒帶、或它的寫入被擱置 → fact_ref_held；從來不存在或在別的空間 → 丟錯（略過並警告）。
+//   at 比對擺放（章節軸）：不在清單 → fact_time_missing；被重新擺放過 → fact_time_moved（改採後到者時放行）。
+//   改完之後事實會變成開始晚於結束 → fact_time_inverted（對象欄是那條事實）。已經有較早的結束就照舊不改。
+function invalidate(db, op, opts = {}) {
+  const d = op.data ?? {};
+  if (op.v === 2) return invalidateV2(db, op, opts);
+  for (const id of [d.factId, d.by]) {
+    const c = heldFactWrite(db, op.space, id);
+    if (c !== null) return hold(db, op, 'fact_ref_held', c, `事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆失效跟著擱置`);
+  }
+  const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ? AND space IS ?').get(nul(d.factId), nul(op.space));
+  if (!f) return undefined; // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
+  if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) return undefined;
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?')
     .run(nul(d.at), nul(d.by), nul(d.factId));
+  return undefined;
+}
+
+function invalidateV2(db, op, opts) {
+  const d = op.data ?? {};
+  const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  for (const [k, v] of [['factId', d.factId], ['at', d.at]]) {
+    if (typeof v !== 'string' || v === '') throw new Error(`invalidate 的 ${k} 要是非空字串：${JSON.stringify(v)}`);
+  }
+  if (d.by != null && (typeof d.by !== 'string' || d.by === '')) throw new Error(`invalidate 的 by 要是事實的 id：${JSON.stringify(d.by)}`);
+  const target = refFact(db, sp, d.factId, d.factGen, '要失效的事實');
+  let why = target.why ?? null;
+  if (d.by != null) why ??= refFact(db, sp, d.by, d.byGen, '取代它的事實').why ?? null;
+  why ??= pointWhy(db, sp, d.at, d.atGen, `事實 ${d.factId} 失效的時間點`, opts, { missing: 'fact_time_missing', moved: 'fact_time_moved' });
+  if (why) return hold(db, op, ...why);
+  const f = target.f;
+  const blank = (v) => v == null || v === '';
+  if (!blank(f.valid_to) && cmpAt(db, sp.id, f.valid_to, d.at) <= 0) return undefined;
+  const tp = unitTimeProblem(db, sp, blank(f.valid_from) ? null : f.valid_from, d.at);
+  if (tp?.problem === 'inverted') {
+    return hold(db, op, 'fact_time_inverted', f.id, `失效之後事實 ${f.id} 會變成開始（${f.valid_from}）晚於結束（${d.at}）`);
+  }
+  db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?').run(d.at, nul(d.by), f.id);
+  return undefined;
 }
 
 // ---- 合併 ----

@@ -60,7 +60,7 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { createHash } from 'node:crypto';
-import { nul, holdOp, V2_TYPES, TIME_REF_OPS, DECLINED } from './registry.mjs';
+import { nul, holdOp, heldWrite, V2_TYPES, TIME_REF_OPS } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
 
@@ -253,19 +253,9 @@ export function hold(db, op, kind, against = null, detail = null) {
   return 'held';
 }
 
-function isCreateOf(conflict, unitId) {
-  const held = JSON.parse(conflict.held_json);
-  return held.type === 'create_unit' && held.data?.unitId === unitId;
-}
-
 // 沒帶建立身分的操作、單位又不存在時：建立它的那筆操作被擱置過（還在待決定，或作者已經決定不建立），回那筆衝突的 id（呼叫端跟著擱置）；
-// 否則回 null（呼叫端丟錯）。只在「引用的單位不存在」這條少見的路上才掃衝突紀錄。
-function pendingCreate(db, space, unitId) {
-  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ?
-    AND kind IN ('unit_clash', 'unit_time_inverted', 'unit_time_missing', 'unit_ref_held', ?) ORDER BY id`, nul(space), DECLINED);
-  for (const c of rows) if (isCreateOf(c, unitId)) return c.id;
-  return null;
-}
+// 否則回 null（呼叫端丟錯）。走 conflicts 的 ref_kind、ref_id 索引。
+const pendingCreate = (db, space, unitId) => heldWrite(db, space, 'unit', unitId, { any: true });
 
 const conflictKind = (db, op) => get(db, "SELECT kind FROM conflicts WHERE id = ? AND status = 'pending'", op.id)?.kind ?? null;
 
@@ -286,8 +276,8 @@ export function refUnit(db, sp, unitId, gen, what) {
   }
   // 寫的人看到的是一筆被擱置的建立（還在待決定，或已經決定不建立）
   if (typeof gen === 'string') {
-    const c = get(db, 'SELECT id, held_json FROM conflicts WHERE id = ?', gen);
-    if (c && isCreateOf(c, unitId)) {
+    const c = get(db, "SELECT id FROM conflicts WHERE id = ? AND ref_kind = 'unit' AND ref_id = ?", gen, unitId);
+    if (c) {
       return { why: ['unit_ref_held', c.id, `${what} ${unitId} 指的是被擱置的那筆建立（還在待決定，或已經決定不建立），這筆跟著擱置`] };
     }
   }

@@ -601,12 +601,14 @@ test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、app
     db.close();
     return r;
   };
+  let v1Count = 0;
   const build = (withV) => {
     const c = mkdirs();
     fs.mkdirSync(c.opsDir, { recursive: true });
     for (const f of src) {
       const lines = fs.readFileSync(path.join(cfg.opsDir, f), 'utf8').split('\n').filter(Boolean)
-        .map((l) => { const o = JSON.parse(l); if (withV) o.v = 1; else assert.equal('v' in o, false); return JSON.stringify(o); });
+        // 小說空間裡帶故事時間的 remember 現在由 Store 寫成版本 2（已經帶 v），不動它；其餘沒有 v 的才補上 v: 1
+        .map((l) => { const o = JSON.parse(l); if (!('v' in o)) { v1Count++; if (withV) o.v = 1; } return JSON.stringify(o); });
       fs.writeFileSync(path.join(c.opsDir, f), lines.join('\n') + '\n');
     }
     const x = openStore(c); // 沒有資料庫：整份重建
@@ -616,7 +618,7 @@ test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、app
   const plain = build(false);
   const withV = build(true);
   const a = dump(plain);
-  assert.ok(a.applied.length >= 4 && a.facts.length === 1);
+  assert.ok(a.applied.length >= 4 && a.facts.length === 1 && v1Count >= 6);
   assert.deepEqual(dump(withV), a);
 });
 

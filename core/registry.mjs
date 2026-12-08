@@ -1,5 +1,7 @@
 // 新操作類型共用的登記處與待決定衝突的工具。不匯入 apply.mjs，避免循環匯入。
 
+import { createHash } from 'node:crypto';
+
 export const nul = (v) => (v === undefined ? null : v);
 
 // 版本 2 的操作類型：Store 寫出時帶 v: 2，OP_VERSION 較低的舊程式遇到會停下。後面的任務往裡加。
@@ -23,11 +25,39 @@ export function opVersion(type, data) {
 
 // 把後到的操作擱置成待決定衝突：兩邊資料都留著，這筆操作的效果不套用。
 // id 與 held_op 都是操作的 id，所以同一筆操作重播多次只會有一列。處理函式一律 return holdOp(...)。
+// 衝突紀錄另外記下被擱置的操作原本要建立的對象（ref_kind、ref_id），有索引：查「這個 id 有沒有寫入沒生效」不必逐筆解析 held_json。
 export function holdOp(db, op, kind, against = null, detail = null) {
-  db.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, resolution, hlc)
-    VALUES (?,?,?,?,?,?,?,'pending',NULL,?)`)
-    .run(op.id, nul(op.space), kind, op.id, JSON.stringify(op), nul(against), nul(detail), nul(op.hlc));
+  const [refKind, refId] = HELD_TARGET[op.type]?.(op.data ?? {}) ?? [null, null];
+  db.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, resolution, hlc, ref_kind, ref_id)
+    VALUES (?,?,?,?,?,?,?,'pending',NULL,?,?,?)`)
+    .run(op.id, nul(op.space), kind, op.id, JSON.stringify(op), nul(against), nul(detail), nul(op.hlc),
+      typeof refId === 'string' ? refKind : null, typeof refId === 'string' ? refId : null);
   return 'held';
+}
+
+// 會建立「之後能被別的操作用 id 引用」的對象的操作類型：type → (data) => [對象種類, id]。
+// 這種操作被擱置時，引用那個對象的操作要跟著擱置（連鎖擱置），所以新增這類操作時要往裡加。
+export const HELD_TARGET = {
+  remember: (d) => ['fact', d.factId],
+  create_unit: (d) => ['unit', d.unitId],
+  log_episode: (d) => ['episode', d.episodeId],
+};
+
+// 這個 id 的對象有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
+// 改採後到者而生效的不算。any：不看狀態，只要有過被擱置的寫入就算（對象不存在時用來分辨「從來沒有」與「被擱置」）。
+// 走索引 conflicts_ref，成本跟衝突總數無關。
+export function heldWrite(db, space, kind, id, { any = false } = {}) {
+  if (typeof id !== 'string' || id === '') return null;
+  const row = db.prepare(`SELECT id FROM conflicts WHERE ref_kind = ? AND ref_id = ? AND space IS ?
+    ${any ? '' : "AND (status = 'pending' OR resolution = 'keep_first')"} ORDER BY id LIMIT 1`).get(kind, id, nul(space));
+  return row ? row.id : null;
+}
+
+// 一筆建立操作的內容指紋：空間、格式版本、data（鍵排序後）的雜湊。同一個 id 被寫入兩次時，用來分辨是不是同一筆內容。
+// 存雜湊不存原文：這一欄會跟著資料列出現在查詢結果裡，原文會把來源紀錄、被取代事實的 id 帶出可見範圍。
+export function contentSig(op) {
+  const d = op.data ?? {};
+  return createHash('sha256').update(JSON.stringify([nul(op.space), op.v ?? 1, Object.keys(d).sort().map((k) => [k, d[k]])])).digest('hex').slice(0, 32);
 }
 
 // 作者對一筆被擱置的操作選了保留先到者（keep_first），就是決定「這筆操作不採用」，之後怎麼重播都有效（見 apply.mjs 的 declinedOps）。

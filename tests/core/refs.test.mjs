@@ -10,7 +10,7 @@ import { opVersion, TIME_REF_OPS, V2_FIELDS } from '../../core/registry.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { REF_KINDS } from '../../core/query.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
-import { mkOp, baseOps, assertThreeWay, dumpDb } from './helpers/threeway.mjs';
+import { mkOp, baseOps, assertThreeWay, assertEveryArrival, dumpDb } from './helpers/threeway.mjs';
 
 const mkdirs = () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'refs-'));
@@ -47,8 +47,15 @@ const cu = (unitId, parent, kind, ord, k, extra = {}, dev = 'A', space = 's1') =
   return op;
 };
 // 版本 2 的 remember。主體預設是實體 e1；extra 蓋掉或補上欄位。
-const rf = (factId, k, extra = {}, dev = 'A', space = 's1') => mkOp('remember',
-  { factId, subjectId: 'e1', predicate: '相關', audience: 'public', author: '測', ...extra }, k, { dev, v: 2, space });
+// 起訖時間點預設帶基底清單裡的節點（寫的人看到的是還沒被動過的清單）；要測沒帶或帶別的節點就在 extra 明寫（null 表示不帶）。
+const rf = (factId, k, extra = {}, dev = 'A', space = 's1') => {
+  const data = { factId, subjectId: 'e1', predicate: '相關', audience: 'public', author: '測', ...extra };
+  for (const [f, g] of [['validFrom', 'validFromGen'], ['validTo', 'validToGen']]) {
+    if (data[g] === null) delete data[g];
+    else if (data[g] === undefined && /^t\d+$/.test(data[f] ?? '')) data[g] = seedNode(Number(data[f].slice(1)));
+  }
+  return mkOp('remember', data, k, { dev, v: 2, space });
+};
 // 版本 1 的 remember（不帶 v）
 const v1 = (factId, k, extra = {}, dev = 'A') => mkOp('remember',
   { factId, subjectId: 'e1', predicate: '住在', audience: 'public', author: '測', ...extra }, k, { dev });
@@ -58,23 +65,6 @@ const mvp = (id, after, fromNode, k, dev = 'A') => mkOp('move_time_point', { id,
 const ins = (id, after, k, dev = 'A') => mkOp('insert_time_point', { id, label: id, after }, k, { dev, v: 2 });
 // 一部作品 w、兩章 c1 與 c2
 const tree = () => [...baseOps(), cu('w', null, 'work', 'a', 10), cu('c1', 'w', '章', 'g', 11), cu('c2', 'w', '章', 'n', 12)];
-
-// 到達排列：base 先到，tail 的每一種到達順序都一筆一筆補套，每一種的結果都要跟整份依排序重播相同。
-function assertEveryArrival(base, tail) {
-  const mem = openDb(':memory:'); rebuildAll(mem, [...base, ...tail]);
-  const want = dumpDb(mem); mem.close();
-  const perms = (xs) => (xs.length <= 1 ? [xs] : xs.flatMap((x, i) => perms(xs.filter((_, j) => j !== i)).map((p) => [x, ...p])));
-  const all = perms(tail);
-  for (const order of all) {
-    const db = openDb(':memory:');
-    const have = base.slice();
-    rebuildAll(db, have);
-    for (const op of order) { have.push(op); catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } }); }
-    assert.deepEqual(dumpDb(db), want, `到達順序 ${order.map((o) => o.id).join('、')}`);
-    db.close();
-  }
-  return { d: want, count: all.length };
-}
 
 // ---- 計畫指定的測試 ----
 test('主體是敘事單位、客體是事實（揭露）：能寫、getUnit 讀得到、文字用單位標題', () => {
@@ -228,12 +218,17 @@ test('版本 1 的 remember 重播後 object_kind 由舊欄位推出', () => {
 test('只用舊欄位寫入，操作不帶 v', () => {
   const { s, 甲, c1 } = story();
   const 乙 = s.upsertEntity('s1', { type: 'person', name: '乙某' }).entityId;
-  const f = s.remember('s1', { subjectId: 甲, predicate: '認識', objectEntity: 乙, validFrom: 't1', validTo: 't4', audience: 'public',
-    confidence: 0.5, author: 't' }).factId;
+  const f = s.remember('s1', { subjectId: 甲, predicate: '認識', objectEntity: 乙, audience: 'public', confidence: 0.5, author: 't' }).factId;
   let op = lastOp(s);
   assert.equal('v' in op, false);
-  assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: f, subjectId: 甲, predicate: '認識', validFrom: 't1', audience: 'public', author: 't',
-    objectEntity: 乙, validTo: 't4', confidence: 0.5 }));
+  assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: f, subjectId: 甲, predicate: '認識', audience: 'public', author: 't',
+    objectEntity: 乙, confidence: 0.5 }));
+  // 帶故事時間（章節軸）：版本 2，起訖各帶寫入當下所在的節點，客體換成 object
+  s.remember('s1', { subjectId: 甲, predicate: '認識', objectEntity: 乙, validFrom: 't1', validTo: 't4', audience: 'public', author: 't' });
+  op = lastOp(s);
+  const node = (id) => s.db.prepare("SELECT node FROM time_points WHERE space = 's1' AND id = ? AND vacated = 0").get(id).node;
+  assert.deepEqual([op.v, op.data.object, op.data.validFromGen, op.data.validToGen, 'objectEntity' in op.data],
+    [2, { kind: 'entity', id: 乙 }, node('t1'), node('t4'), false]);
   // 引用另一條事實：小說空間一律寫版本 2、帶那條事實的建立身分（舊欄位也是）
   s.remember('s1', { subjectId: 甲, predicate: '知道', objectFact: f, audience: 'public', author: 't' });
   op = lastOp(s);
@@ -609,8 +604,13 @@ test('取代不得讓舊事實變成開始晚於結束：Store 寫入時直接�
   const mv = mvp('t5', 't8', seedNode(5), 19, 'A'); // t5 移到 t8 之後
   const o6 = rf('f0', 20, { object: { kind: 'text', text: '城裡' }, validFrom: 't5' }, 'B');
   const n7 = rf('f1', 21, { object: { kind: 'text', text: '山上' }, validFrom: 't7', supersedes: ['f0'], supersedesGen: [o6.id] }, 'B');
-  const r = assertEveryArrival(baseOps(), [mv, o6, n7]);
-  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[n7.id, 'fact_time_inverted', 'f0']]);
+  // B 沒看過那次移動：f0 的開始（帶的是移動前的節點）先被擱置成 fact_time_moved，取代它的 f1 連鎖擱置
+  let r = assertEveryArrival(baseOps(), [mv, o6, n7]);
+  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[o6.id, 'fact_time_moved', mv.id], [n7.id, 'fact_ref_held', o6.id]]);
+  assert.deepEqual(r.d.facts, []);
+  // 作者對兩筆都選改採後到者：f0 生效（從移動後的 t5 起）；f1 的取代會讓 f0 倒置，改擱置成 fact_time_inverted
+  r = assertEveryArrival(baseOps(), [mv, o6, n7, pick(o6.id, 'take_second', 30), pick(n7.id, 'take_second', 31)]);
+  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[o6.id, 'fact_time_moved', 'resolved', mv.id], [n7.id, 'fact_time_inverted', 'pending', 'f0']]);
   assert.deepEqual(fact(r.d, 'f0').valid_to, null);
   // 已經失效的舊事實不會被改，不算倒置
   const ended = rf('f0', 20, { object: { kind: 'text', text: '城裡' }, validFrom: 't5', validTo: 't6' });
@@ -774,6 +774,8 @@ test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版�
     const f3 = b.remember('s1', { subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: f2 }, audience: 'public', author: 't' }).factId;
     const f3old = b.remember('s1', { subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: 'f2old' }, audience: 'public', author: 't' }).factId;
     assert.equal(b.getEntity('s1', 'e1', { audiences: ['public'] }).activeFacts.length, 3); // f2old、f4old、f2 都查得到（f1 被 f4old 取代了）
+    // 撤回之前 search 查得到（跟下面撤回之後查不到的斷言成對）
+    assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }).filter((h) => h.kind === 'fact').map((h) => h.id).sort(), ['f2old', f2].sort());
     written = b.oplog.readAll().sort((x, y) => (x.hlc < y.hlc ? -1 : 1)).slice(n);
     ids = { f2, f3, f3old };
     assert.deepEqual(written.map((o) => o.v), [2, 2, 2]);
@@ -808,7 +810,8 @@ test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版�
     fs.writeFileSync(path.join(cfgB.opsDir, 'from-a.jsonl'), JSON.stringify(decision) + '\n');
     const b = openStore(cfgB);
     for (const e of ['e1', 'e2']) assert.deepEqual(b.getEntity('s1', e, { audiences: ['public'] }).activeFacts, []);
-    assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }).facts ?? [], []);
+    // search 回傳的是陣列（每筆有 kind、id）：撤回之後一筆都不該有（對照：撤回之前查得到 f2，見上面）
+    assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }), []);
     assert.deepEqual(b.listConflicts('s1', { status: 'pending' }).map((c) => c.conflictId).sort(), heldIds);
     assert.equal(b.db.prepare("SELECT COUNT(*) AS n FROM facts f WHERE f.object_kind = 'fact' AND NOT EXISTS (SELECT 1 FROM facts g WHERE g.id = f.object_ref)").get().n, 0);
     b.close();
@@ -927,6 +930,8 @@ test('時間引用的入口清單：每一種版本 2 操作引用的點被另�
       ['validFrom', rf('f1', 21, { object: { kind: 'text', text: '城裡' }, validFrom: 't3' }, 'B')],
       ['validTo', rf('f1', 21, { object: { kind: 'text', text: '城裡' }, validTo: 't3' }, 'B')],
       ['客體', tpFact('f1', 't3', seedNode(3), 21)]]],
+    log_episode: () => [baseOps(), [['at', mkOp('log_episode', { episodeId: 'ep1', at: 't3', atGen: seedNode(3), source: '對話', audience: 'public', body: '甲說了一段話' }, 21, { dev: 'B', v: 2 })]]],
+    invalidate: () => { const f = rf('f1', 15, { object: { kind: 'text', text: '城裡' } }); return [[...baseOps(), f], [['at', mkOp('invalidate', { factId: 'f1', factGen: f.id, at: 't3', atGen: seedNode(3) }, 21, { dev: 'B', v: 2 })]]]; },
   };
   assert.deepEqual(Object.keys(CASES).sort(), [...TIME_REF_OPS].sort());
   for (const [type, make] of Object.entries(CASES)) {

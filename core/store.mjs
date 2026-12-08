@@ -8,8 +8,8 @@ import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 import { REF_KINDS, knownKind } from './refs.mjs';
-import { opVersion } from './registry.mjs';
-import { currentIds, pointRefs, orderViolation } from './timepoints.mjs';
+import { opVersion, heldWrite } from './registry.mjs';
+import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED } from './units.mjs';
@@ -427,6 +427,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         }
       } else {
         checkChaptersKept(db, space, ids);
+        const inv = newlyInverted(db, space, currentIds(db, sp), ids);
+        if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`);
       }
       emit('set_chapters', space, { chapters: items }, { strict: true });
     },
@@ -658,7 +660,13 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const episodeId = ulid();
       const data = { episodeId, at, source, audience, body };
       if (entityIds != null) data.entityIds = entityIds;
-      emit('log_episode', space, data);
+      // 小說空間的章節軸：帶上 at 寫入當下所在的節點（操作寫成版本 2），套用層用來確認這個點沒被另一台移除或重新擺放
+      const sp = get('SELECT kind, time_axis FROM spaces WHERE id = ?', space ?? null);
+      if (sp?.kind === 'story' && sp.time_axis === 'chapter' && at != null && at !== '') {
+        const node = pointNode(db, space, at);
+        if (node != null) data.atGen = node;
+      }
+      emit('log_episode', space, data, { strict: true });
       return episodeId;
     },
 
@@ -694,20 +702,34 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       let obj = object != null ? refArg(object, 'object') : null;
       let subjId = sub ? sub.id : subjectId;
       const hasOld = Array.isArray(supersedes) && supersedes.length > 0;
-      const refsFact = objectFact != null && objectFact !== '';
-      const sp = sub || obj || hasOld || refsFact ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
+      const filled = (v) => v != null && v !== '';
+      const refsFact = filled(objectFact);
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if ((sub || obj) && !sp) throw new Error(`找不到空間：${space}`);
-      // 寫成版本 2 的條件：主體不是實體、客體用 object 給，或在小說空間取代舊事實、引用另一條事實（含舊欄位 objectFact；
-      // 版本 2 才帶得了那條事實的建立身分）。社交空間一律不寫版本 2。
-      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || ((hasOld || refsFact) && sp?.kind === 'story');
-      if (v2 && sp.kind !== 'story') {
+      const story = sp?.kind === 'story';
+      // 來源紀錄要在這個空間（所有空間都查；以前不查，facts 會留下指向不存在紀錄的值）
+      const srcEp = filled(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space ?? null) : null;
+      if (filled(sourceEpisode) && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
+      // 帶故事時間（章節軸才有時間點可核對）
+      const timed = sp?.time_axis === 'chapter' && (filled(validFrom) || filled(validTo));
+      // 這次用 id 引用的事實或紀錄，同一個 id 有寫入被擱置過（例如兩台用舊格式寫了同 id、內容不同的事實）：只憑 id 認不出是哪一筆，
+      // 不帶建立身分的操作會被套用層擱置，所以不論哪種空間都改寫版本 2、帶上建立身分。Store 自己產生的 id 不會相撞，正常情況走不到。
+      const ambiguous = [objectFact, obj?.kind === 'fact' ? obj.id : null, ...(hasOld ? supersedes : [])].some((id) => heldWrite(db, space, 'fact', id) !== null)
+        || heldWrite(db, space, 'episode', sourceEpisode) !== null;
+      // 寫成版本 2 的條件：主體不是實體、客體用 object 給；或在小說空間取代舊事實、引用另一條事實（含舊欄位 objectFact）、
+      // 帶故事時間、帶來源紀錄（版本 2 才帶得了建立身分與時間點的擺放，套用層才會核對）；或上面那種認不出對象的情況。
+      // 其餘的社交空間寫入維持版本 1，欄位跟以前相同。
+      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || (story && (hasOld || refsFact || timed || srcEp != null)) || ambiguous;
+      if (v2 && !story) {
         const plain = (!sub || sub.kind === 'entity') && ['entity', 'fact', 'text'].includes(obj?.kind ?? 'text');
         if (!plain) throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);
-        if (obj?.kind === 'entity') objectEntity = obj.id;
-        else if (obj?.kind === 'fact') objectFact = obj.id;
-        else if (obj) objectText = obj.text;
-        obj = null;
-        v2 = false;
+        if (!ambiguous) {
+          if (obj?.kind === 'entity') objectEntity = obj.id;
+          else if (obj?.kind === 'fact') objectFact = obj.id;
+          else if (obj) objectText = obj.text;
+          obj = null;
+          v2 = false;
+        }
       }
       checkTime(db, space, validFrom, validTo);
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
@@ -743,6 +765,14 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
           if (og != null) data.objectGen = og;
         }
         if (oldFacts.length) data.supersedesGen = oldFacts.map((f) => f.created_op);
+        // 起訖時間點寫入當下所在的節點（章節軸）、來源紀錄的建立身分
+        if (sp.time_axis === 'chapter') {
+          for (const [k, v] of [['validFromGen', validFrom], ['validToGen', validTo]]) {
+            const node = filled(v) ? pointNode(db, space, v) : null;
+            if (node != null) data[k] = node;
+          }
+        }
+        if (srcEp != null) data.sourceEpisodeGen = srcEp.created_op;
       }
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。
@@ -763,7 +793,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         .filter((f) => !(supersedes ?? []).includes(f.id))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
           object: f.object_entity ?? f.object_text ?? f.object_fact ?? f.object_ref ?? null }));
-      emit('remember', space, data, { strict: v2 });
+      emit('remember', space, data, { strict: true });
       return { factId, sameKindActive };
     },
 
@@ -773,8 +803,26 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkTime(db, space, at);
       checkWidth(space, audience, factId);
       const data = { factId, at };
-      if (by != null) data.by = by;
-      emit('invalidate', space, data);
+      // by（取代它的事實）要在這個空間（所有空間都查；以前不查，superseded_by 會指向不存在的事實）
+      const byFact = by != null ? get('SELECT created_op FROM facts WHERE id = ? AND space = ?', by, space ?? null) : null;
+      if (by != null) {
+        if (!byFact) throw new Error(`找不到事實：${by}`);
+        data.by = by;
+      }
+      // 小說空間一律寫版本 2：帶目標與 by 的建立身分、at 寫入當下所在的節點，套用層逐一核對。
+      // 社交空間維持版本 1；例外是目標或 by 的 id 有寫入被擱置過（只憑 id 認不出是哪一筆，見 remember）。
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+      const f = get('SELECT * FROM facts WHERE id = ? AND space = ?', factId, space ?? null);
+      if (sp.kind === 'story' || [factId, by].some((id) => heldWrite(db, space, 'fact', id) !== null)) {
+        if (typeof at !== 'string' || at === '') throw new Error('失效要給時間（at）');
+        const bad = f.valid_from == null || f.valid_from === '' ? null : unitTimeProblem(db, sp, f.valid_from, at);
+        if (bad?.problem === 'inverted') throw new Error(`這樣失效之後時間先後會矛盾：事實 ${factId} 的開始（${f.valid_from}）會晚於結束（${at}）`);
+        data.factGen = f.created_op;
+        const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;
+        if (node != null) data.atGen = node;
+        if (byFact) data.byGen = byFact.created_op;
+      }
+      emit('invalidate', space, data, { strict: true });
     },
 
     mergeEntities(space, fromId, toId, reason) {
