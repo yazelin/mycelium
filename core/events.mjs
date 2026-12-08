@@ -203,6 +203,12 @@ RESOLVERS.double_supersede = (db, row, choice) => {
 // 版本 1 生效中的終止已經在 facts.valid_to 裡被算到。
 REF_COUNTERS.push((db, space, id) => get(db,
   "SELECT COUNT(*) AS n FROM fact_events WHERE space = ? AND at = ? AND src = 'v2' AND status IN ('active', 'held')", space, id).n);
+// 第二輪 I2：涉及版本 2 事件的事實（任何狀態的版本 2 事件以它為對象），own_valid_to 也算引用：快取被取代蓋過之後，
+// 原本的結束點不在 valid_to 裡，沒有這條就能被移除，留下指向不存在時間點的 own_valid_to（決議撤下取代時快取要退回它）。
+// 只有版本 1 事件的事實不算：版本 1 重播的結果跟 7a 相同。
+REF_COUNTERS.push((db, space, id) => get(db,
+  `SELECT COUNT(*) AS n FROM facts WHERE space = ? AND own_valid_to = ?
+     AND EXISTS (SELECT 1 FROM fact_events v WHERE v.fact_id = facts.id AND v.src = 'v2')`, space, id).n);
 
 // 換成新的排名之後，事件的先後會不會出問題（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）：
 //   生效中的事件（active、route 為空的 end／supersede）排到事實的開始之前；或某條事實「最早的終止」換成另一筆（主線快取會跟事件不一致）。

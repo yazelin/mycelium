@@ -49,11 +49,15 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
   for (const f of d.facts) {
     if (skip.has(f.space)) continue;
     if (skipV1Only && !v2.has(f.id)) continue;
+    const rank = rankIn(spaces.get(f.space));
+    // 涉及版本 2 事件的事實：own_valid_to 要在清單裡（第二輪 I2，章節軸）
+    if (rank != null && v2.has(f.id) && !blank(f.own_valid_to) && !rank.has(f.own_valid_to)) {
+      out.push(`${f.id}：own_valid_to 是 ${f.own_valid_to}，不在清單裡`);
+    }
     // 每條事實最多一筆生效的取代（不論有沒有時間；第二輪 I1）
     const sups = d.fact_events.filter((e) => e.fact_id === f.id && e.status === 'active' && blank(e.route) && e.kind === 'supersede');
     // 例外：全是版本 1 的事件時（舊程式允許沒有時間的取代之後再被取代），不算
     if (sups.length > 1 && sups.some((e) => e.src === 'v2')) out.push(`${f.id}：有兩筆以上生效的取代（${sups.map((e) => e.id).join('、')}）`);
-    const rank = rankIn(spaces.get(f.space));
     const want = expectedCache(f, d.fact_events, rank);
     const have = blank(f.valid_to) ? null : f.valid_to;
     if (have !== want.at) out.push(`${f.id}：valid_to 是 ${have}，事件算出來是 ${want.at}`);

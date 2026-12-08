@@ -607,3 +607,40 @@ test('第二輪 I1：Store.supersede 遇到沒有時間的生效取代，拒絕�
   assert.throws(() => s.supersede('s1', f, { ...W, at: 't6', objectText: '船上' }), { message: new RegExp(`^這條事實已經被 ${g} 取代，請改取代那一條$`) });
   s.close();
 });
+
+// ---- 第二輪 I2：涉及版本 2 事件的事實，own_valid_to 也算時間點的引用 ----
+test('第二輪 I2：快取被取代蓋過的 own_valid_to 指的點不能移除（移除、版本 2 整份清單、Store）；只有版本 1 事件的照 7a', (t) => {
+  quiet(t);
+  const g8 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't0', validTo: 't8', audience: 'public' }, 10);
+  const base = [...baseOps(), g8, sup('fa', '山上', 't4', 20)];
+  let d = assertThreeWay(base);
+  assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').own_valid_to], ['t4', 't8']);
+  const rm = mkOp('remove_time_point', { id: 't8', fromNode: seedNode('t8') }, 30, { dev: 'B', v: 2 });
+  d = assertThreeWay([...base, rm]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_point_violation', 'pending']]);
+  assert.ok(JSON.parse(d.spaces[0].chapters_json).includes('t8'));
+  assert.deepEqual(cacheProblems(d), []);
+  const list = mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't9', 't10'] }, 30, { dev: 'B', v: 2 });
+  d = assertThreeWay([...base, list]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_list_overwrite', 'pending']]);
+  // 只有版本 1 事件：版本 1 的失效蓋過 own_valid_to，版本 1 的整份清單照舊能拿掉 t8
+  const v1list = mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't9', 't10'] }, 30);
+  d = assertThreeWay([...baseOps(), g8, inv('t4', 20), v1list]);
+  assert.equal(d.conflicts.length, 0);
+  // Store
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't0', validTo: 't8' }).factId;
+  s.supersede('s1', f, { ...W, at: 't4', objectText: '山上' });
+  assert.throws(() => s.removeTimePoint('s1', 't8'), /已被引用/);
+  assert.throws(() => s.setChapters('s1', ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't9', 't10']), /t8/);
+  s.close();
+});
+
+test('第二輪 I2：cacheProblems 抓得到涉及版本 2 事件的事實，own_valid_to 指向不在清單的時間點', () => {
+  const g8 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't0', validTo: 't8', audience: 'public' }, 10);
+  const d = assertThreeWay([...baseOps(), g8, sup('fa', '山上', 't4', 20)]);
+  assert.deepEqual(cacheProblems(d), []);
+  const bad = JSON.parse(JSON.stringify(d));
+  bad.spaces[0].chapters_json = JSON.stringify(JSON.parse(bad.spaces[0].chapters_json).filter((c) => c !== 't8'));
+  assert.ok(cacheProblems(bad).some((p) => /own_valid_to.+t8.+不在清單/.test(p)), JSON.stringify(cacheProblems(bad)));
+});

@@ -34,7 +34,8 @@ const seedNode = (t) => `op-A-0001:${t.slice(1)}`;
 const T = Array.from({ length: 11 }, (_, i) => `t${i}`);
 
 function gen(r) {
-  const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't1', audience: 'public' }, 10);
+  const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't1', ...(r.int(2) ? { validTo: T[6 + r.int(5)] } : {}),
+    audience: 'public' }, 10);
   const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', object: { kind: 'text', text: '鑰匙' }, audience: 'public',
     validFrom: 't1', validFromGen: seedNode('t1') }, 11, { v: 2 });
   const ops = [...baseOps(), f0, g0];
@@ -72,6 +73,11 @@ function gen(r) {
       made.set(id, op.id);
     } else if (roll < 90 && sups.length) {
       op = mkOp('resolve_conflict', { conflictId: r.pick(sups), choice: r.pick(['take_second', 'keep_both', 'keep_first']) }, k, { dev, v: 2 });
+    } else if (r.int(3) === 0) {
+      // 第二輪 I2：移除時間點（被引用的要擱置；涉及版本 2 事件的 own_valid_to 也算引用）
+      const id = T[1 + r.int(10)];
+      op = mkOp('remove_time_point', { id, fromNode: seedNode(id) }, k, { dev, v: 2 });
+      moved = true;
     } else {
       const id = T[1 + r.int(10)];
       op = mkOp('move_time_point', { id, after: r.pick([null, ...T.filter((x) => x !== id)]), fromNode: seedNode(id) }, k, { dev, v: 2 });
