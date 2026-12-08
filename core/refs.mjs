@@ -73,7 +73,13 @@ export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_mi
 // 這個 id 的事實（紀錄）有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
 // 給不帶建立身分的引用用（版本 1 的 objectFact、supersedes、sourceEpisode、invalidate 的目標與 by）：只認 id 分不出指的是哪一筆寫入，
 // 只要這個 id 有寫入沒生效就跟著擱置，不讓引用懸空或接到別台同 id 的對象上。改採後到者而生效的不算。
-export const heldFactWrite = (db, space, factId) => heldWrite(db, space, 'fact', factId);
+// 7b：事實的資料列在、但 status 不是 active（supersede 被擱置的新事實、決議時被撤下的先到者）也算，回 held_by（讓它不生效的那筆衝突）。
+export const heldFactWrite = (db, space, factId) => heldWrite(db, space, 'fact', factId) ?? heldFactRow(db, space, factId);
+function heldFactRow(db, space, factId) {
+  if (typeof factId !== 'string' || factId === '') return null;
+  const f = get(db, 'SELECT status, held_by, created_op FROM facts WHERE id = ? AND space IS ?', factId, nul(space));
+  return f && f.status != null && f.status !== 'active' ? (f.held_by ?? f.created_op) : null;
+}
 export const heldEpisodeWrite = (db, space, episodeId) => heldWrite(db, space, 'episode', episodeId);
 
 // 用 id 與建立身分（created_op）找操作指的那條事實或那筆紀錄。回 { f }，或 { why: [種類, 對象, 說明] }（要擱置）；
@@ -82,6 +88,10 @@ function refCreated(db, sp, table, kind, id, gen, what, noun) {
   const f = get(db, `SELECT * FROM ${table} WHERE id = ?`, id);
   if (f && typeof gen === 'string' && gen === f.created_op) {
     if (f.space !== sp.id) throw new Error(`${what}不在這個空間：${id}`);
+    // 7b：身分對得上、但這條事實現在不生效（supersede 被擱置的新事實、決議時被撤下的先到者）：跟著擱置，against 是讓它不生效的那筆衝突
+    if (table === 'facts' && f.status != null && f.status !== 'active') {
+      return { why: ['fact_ref_held', f.held_by ?? f.created_op, `${what} ${id} 目前沒有生效（${f.status}，衝突 ${f.held_by ?? f.created_op}），這筆跟著擱置`] };
+    }
     return { f };
   }
   // 寫的人看到的是一筆被擱置的寫入（還在待決定，或已經決定不寫入）
@@ -170,8 +180,8 @@ export const knownKind = (kind) => typeof kind === 'string' && Object.hasOwn(REF
 // 引用種類是可以往上加的（較新版的程式會多登記幾種）：不認得的種類不可以當成資料有誤略過並記成已處理
 // （升級之後這條事實補不回來），套用層把整筆擱置成 fact_kind_unknown。
 export function unknownRefKind(op) {
-  if (op?.type !== 'remember' || !(op.v >= 2)) return null;
-  const d = op.data;
+  if (!(op?.type === 'remember' || op?.type === 'supersede') || !(op.v >= 2)) return null;
+  const d = op.type === 'supersede' ? op.data?.fact : op.data; // supersede 的新事實（7b）
   if (d === null || typeof d !== 'object') return null;
   if (typeof d.subjectKind === 'string' && !knownKind(d.subjectKind)) return d.subjectKind;
   const k = d.object !== null && typeof d.object === 'object' ? d.object.kind : undefined;

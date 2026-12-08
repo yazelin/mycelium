@@ -933,6 +933,13 @@ test('時間引用的入口清單：每一種版本 2 操作引用的點被另�
       ['客體', tpFact('f1', 't3', seedNode(3), 21)]]],
     log_episode: () => [baseOps(), [['at', mkOp('log_episode', { episodeId: 'ep1', at: 't3', atGen: seedNode(3), source: '對話', audience: 'public', body: '甲說了一段話' }, 21, { dev: 'B', v: 2 })]]],
     invalidate: () => { const f = rf('f1', 15, { object: { kind: 'text', text: '城裡' } }); return [[...baseOps(), f], [['at', mkOp('invalidate', { factId: 'f1', factGen: f.id, at: 't3', atGen: seedNode(3) }, 21, { dev: 'B', v: 2 })]]]; },
+    // 7b：supersede 的 at、新事實的 validTo
+    supersede: () => {
+      const f = rf('f1', 15, { object: { kind: 'text', text: '城裡' } });
+      const sup = (at, extra) => mkOp('supersede', { oldFactId: 'f1', oldFactGen: f.id, at, atGen: seedNode(Number(at.slice(1))), route: null,
+        fact: { factId: 'f2', subjectId: 'e1', predicate: '相關', object: { kind: 'text', text: '山上' }, audience: 'public', ...extra } }, 21, { dev: 'B', v: 2 });
+      return [[...baseOps(), f], [['at', sup('t3')], ['新事實的 validTo', sup('t2', { validTo: 't3', validToGen: seedNode(3) })]]];
+    },
   };
   assert.deepEqual(Object.keys(CASES).sort(), [...TIME_REF_OPS].sort());
   for (const [type, make] of Object.entries(CASES)) {

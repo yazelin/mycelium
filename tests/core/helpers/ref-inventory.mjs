@@ -208,6 +208,20 @@ export const INVENTORY = {
     },
     plain: [],
   },
+  // 7b：版本 2 的取代（計畫 Task 7「7b 設計補充」）。新事實 fact 的形狀同 remember 的 data，裡面的引用（主體、客體、validTo、sourceEpisode）
+  // 跟版本 2 的 remember 一樣帶身分、由 factV2Check 核對（Store 寫入時一律帶；ref-inventory.test 另外核對巢狀的身分欄位）。
+  supersede: {
+    writers: ['supersede'], tools: [],
+    v: { story: 2, social: 2 },
+    creates: { fact: '新事實：同 id 已存在擱置成 fact_clash；被擱置（任何種類）時衝突表登記它的 id（HELD_TARGET），之後只憑 id 的引用連鎖擱置；被 double_supersede 擱置時資料列在、status = held，帶身分的引用由 refFact 擋下' },
+    refs: {
+      oldFactId: { to: 'fact', gen: 'oldFactGen', genIn: ['story', 'social'], check: 'refFact：核對建立身分、status = held 也擋；at 要嚴格晚於它的開始；已被取代或在 at 已不成立就擱置成 double_supersede',
+        held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；at 被並行移到它的開始之前：fact_time_inverted；從來不存在、在別的空間：略過並警告' },
+      at: { to: 'time_point', gen: 'atGen', check: 'pointWhy：在清單裡、比對擺放（日期軸比字串）', held: '不適用',
+        gone: '不在：fact_time_missing；被移動、同 id 重新插入、沒帶節點：fact_time_moved（改採後到者放行）' },
+    },
+    plain: ['route'],
+  },
   merge: {
     writers: ['mergeEntities'], tools: ['merge_entities'],
     v: { story: 1, social: 1 },

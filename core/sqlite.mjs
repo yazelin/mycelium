@@ -151,7 +151,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 6：版本 1 的整份清單拿掉的點也記移除（標來源），新格式的引用、新格式的重插受保護，純版本 1 照舊；
 //    本空間已有同 id 事實時，仍認得別的空間被擱置的同 id 建立（cross_space_ref）。
 // 7：cross_space_ref 由「別的空間有同 id 的寫入被擱置」造成時，衝突紀錄的 against 指向那筆衝突（以前是 null）。
-export const REPLAY_REV = 7;
+// 8：事件表（7b）：版本 1、2 的取代與失效加寫事件；版本 2 的 supersede；refFact 與只憑 id 的引用擋 status = held 的事實；
+//    時間點的引用計數與先後檢查加入事件。
+export const REPLAY_REV = 8;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

@@ -31,7 +31,8 @@ import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './regis
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
-import { addEvent } from './events.mjs';
+import { addEvent, refreshCache, supersedeBlocker, rankFor, cmpAt as cmpAtRank } from './events.mjs';
+import { ROUTE_CLOSED } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -310,6 +311,7 @@ export function supersedeProblem(db, sp, old, validFrom) {
 // 版本 2 的 remember（設計 5.10，欄位與衝突種類見 refs.mjs）。
 // 先做會丟錯的檢查（格式、從來不存在的引用），再判斷要不要擱置；被擱置的操作之後重試時不該才發現資料有誤。
 // opts.retry：作者對被擱置的這筆選了改採後到者，只跳過「時間點被重新擺放過」那項比對，其餘照查。
+// 新事實的檢查與寫入抽成 factV2Check、insertFactV2，7b 的 supersede 共用（新事實的 validFrom 是 supersede 的 at）。
 function rememberV2(db, op, opts = {}) {
   const d = op.data ?? {};
   checkAudience(d.audience);
@@ -321,6 +323,24 @@ function rememberV2(db, op, opts = {}) {
   // 錯字則留在待決定清單，作者選保留先到者結案。改採後到者時種類還是不認得就維持待決定。
   const unknown = unknownRefKind(op);
   if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
+  const chk = factV2Check(db, sp, d, opts);
+  // 同一個 id 已經有事實：只能保留先到者（不比內容、不合併）
+  const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
+  if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
+  if (chk.why) return hold(db, op, ...chk.why);
+
+  insertFactV2(db, sp, d, op, chk);
+  (d.supersedes ?? []).forEach((oldId, i) => {
+    const r = db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
+      .run(nul(d.validFrom), d.factId, oldId, sp.id);
+    addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
+      status: r.changes > 0 ? 'active' : 'ignored', op });
+  });
+  return undefined;
+}
+
+// 版本 2 的新事實：格式有誤丟錯；回 { why, obj, subjectKind }（why 是第一個要擱置的理由，或 null）。
+function factV2Check(db, sp, d, opts) {
   const subjectKind = d.subjectKind ?? 'entity';
   if (typeof subjectKind !== 'string') throw new Error(`subjectKind 要是字串：${JSON.stringify(subjectKind)}`);
   if (!REF_KINDS[subjectKind].asSubject) throw new Error(`這種引用不能當主體：${subjectKind}`);
@@ -367,27 +387,78 @@ function rememberV2(db, op, opts = {}) {
     const bad = supersedeProblem(db, sp, old, d.validFrom);
     if (bad) why ??= ['fact_time_inverted', old.id, bad];
   }
-  // 同一個 id 已經有事實：只能保留先到者（不比內容、不合併）
-  const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
-  if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
-  if (why) return hold(db, op, ...why);
+  return { why, obj, subjectKind };
+}
 
+function insertFactV2(db, sp, d, op, { obj, subjectKind }, { status = 'active', heldBy = null } = {}) {
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo));
-  (d.supersedes ?? []).forEach((oldId, i) => {
-    const r = db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
-      .run(nul(d.validFrom), d.factId, oldId, sp.id);
-    addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
-      status: r.changes > 0 ? 'active' : 'ignored', op });
-  });
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo),
+      status, nul(heldBy));
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
+}
+
+// 版本 2 的 supersede（Task 7b，計畫 Task 7「7b 設計補充」第 2、3 點）：
+//   data = { oldFactId, oldFactGen, at, atGen?, route, fact }；fact 的形狀同 remember 的 data（含 factId），新事實的開始就是 at。
+// 依序：格式丟錯 → 舊事實（refFact：身分、被擱置、status = held）與新事實的引用核對、at 嚴格晚於舊事實的開始 → fact_clash → 其他擱置 →
+//   建立新事實 → 舊事實已被取代或在 at 已不成立（supersedeBlocker）：新事實與事件 held，擱置成 double_supersede →
+//   否則事件 active、refreshCache。被擱置在建立新事實之前的，不寫事實也不寫事件。
+function supersede(db, op, opts = {}) {
+  const d = op.data ?? {};
+  const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  const blank = (v) => v == null || v === '';
+  for (const [k, v] of [['oldFactId', d.oldFactId], ['at', d.at]]) {
+    if (typeof v !== 'string' || v === '') throw new Error(`supersede 的 ${k} 要是非空字串：${JSON.stringify(v)}`);
+  }
+  if (!blank(d.route)) throw new Error(ROUTE_CLOSED);
+  const nf = d.fact;
+  if (nf === null || typeof nf !== 'object' || Array.isArray(nf)) throw new Error(`supersede 的 fact 要是物件：${JSON.stringify(nf)}`);
+  if (nf.validFrom !== undefined || nf.supersedes !== undefined || nf.supersedesGen !== undefined) {
+    throw new Error('supersede 的新事實不能另給 validFrom 或 supersedes（新事實的開始就是 at）');
+  }
+  checkAudience(nf.audience);
+  if (typeof nf.factId !== 'string' || nf.factId === '') throw new Error(`事實的 id 要是非空字串：${JSON.stringify(nf.factId)}`);
+  const unknown = unknownRefKind(op);
+  if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
+  const fd = { ...nf, validFrom: d.at, validFromGen: d.atGen };
+  const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要取代的事實');
+  if (old.f && old.f.valid_from === d.at) throw new Error(`取代的時間點跟事實 ${old.f.id} 的開始相同：同一時間點的改寫是更正，請用 correct`);
+  const chk = factV2Check(db, sp, fd, opts);
+  let why = old.why ?? null;
+  why ??= chk.why;
+  if (old.f && !blank(old.f.valid_from)) {
+    const c = cmpAtOf(db, sp, old.f.valid_from, d.at);
+    if (c === null || c >= 0) {
+      why ??= ['fact_time_inverted', old.f.id, `取代的時間點 ${d.at} 不晚於事實 ${old.f.id} 的開始（${old.f.valid_from}）${c === null ? '，或比不出先後' : ''}`];
+    }
+  }
+  const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(nf.factId);
+  if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${nf.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
+  if (why) return hold(db, op, ...why);
+
+  const event = (status) => addEvent(db, { id: op.id, space: sp.id, factId: old.f.id, kind: 'supersede', at: d.at, byFact: nf.factId, status, op });
+  const blocker = supersedeBlocker(db, old.f, d.at);
+  if (blocker !== null) {
+    insertFactV2(db, sp, fd, op, chk, { status: 'held', heldBy: op.id });
+    event('held');
+    return hold(db, op, 'double_supersede', blocker === 'own' ? old.f.id : blocker,
+      `事實 ${old.f.id} 已經被取代，或在 ${d.at} 已經不成立（${blocker === 'own' ? '它自帶的結束' : `事件 ${blocker}`}）；這筆取代擱置，新事實 ${nf.factId} 不生效`);
+  }
+  insertFactV2(db, sp, fd, op, chk);
+  event('active');
+  refreshCache(db, old.f.id);
   return undefined;
+}
+
+// 章節軸比排名、日期軸比字串；章節軸有一端不在清單裡回 null。
+function cmpAtOf(db, sp, a, b) {
+  return cmpAtRank(rankFor(db, sp.id), a, b);
 }
 
 // 版本 1（不帶 v）的 invalidate：語意照舊（事實不存在就略過；已經有較早的結束就不改）。兩處收緊：
@@ -561,6 +632,7 @@ export const HANDLERS = {
   log_episode: logEpisode,
   remember,
   invalidate,
+  supersede,
   merge,
   unmerge,
   resolve_merge: resolveMerge,

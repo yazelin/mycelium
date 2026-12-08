@@ -11,6 +11,7 @@ import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
+import { rankFor, cmpAt, activeTerms, endedAt } from './events.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED } from './units.mjs';
 
@@ -232,11 +233,11 @@ function checkChaptersKept(db, space, chapters) {
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
+  'invalidate', 'supersede', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
 export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
-  'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'close'];
+  'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
 // Store 入口拒絕時給作者的做法（第五輪 Minor）。鍵是套用層會擱置成的衝突種類。
@@ -248,6 +249,7 @@ const ENTRY_ADVICE = {
     + '改在做重插的那台裝置上寫這筆（那台排在重插之後寫的照常套用），或改用另一個 id 的時間點（insert_time_point 插一個新的點再引用它）',
   time_list_overwrite: '新的清單會讓現有事實或敘事單位的時間倒置，或少了已被引用的點。先改那些事實或單位的時間，或改用 insert_time_point、move_time_point 逐項調整',
   time_point_violation: '引用的時間點不在清單裡，或已被移動。先用 list_time_points 確認現在的清單再重新寫入',
+  double_supersede: '這條事實已經被取代，或在這個時間點已經不成立。用 list_events 看它的事件；要接著改，取代取代它的那條事實',
   default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
 };
 // 連鎖擱置類：對象名稱、已結案時的替代做法
@@ -451,6 +453,32 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // 增量模式下新點補在清單裡前一項之後，結果的順序近似 ids；最後以套用層的實際結果為準。
     const inv = newlyInverted(db, sp.id, cur, ids);
     if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`);
+  };
+
+  // 整理引用並在寫入前檢查：種類要登記過、對象要在這個空間（remember、supersede 共用）
+  const refArgIn = (space, r, what) => {
+    if (r === null || typeof r !== 'object' || Array.isArray(r) || typeof r.kind !== 'string') {
+      throw new Error(`${what} 要是 { kind, id }：${JSON.stringify(r)}`);
+    }
+    if (what === 'object' && r.kind === 'text') {
+      if (typeof r.text !== 'string') throw new Error(`object 的 text 要是字串：${JSON.stringify(r)}`);
+      return { kind: 'text', text: r.text };
+    }
+    if (!knownKind(r.kind)) throw new Error(`未知的引用種類：${r.kind}`);
+    if (typeof r.id !== 'string' || r.id === '') throw new Error(`${what} 的 id 要是非空字串：${JSON.stringify(r)}`);
+    if (what === 'subject' && !REF_KINDS[r.kind].asSubject) throw new Error(`這種引用不能當主體：${r.kind}`);
+    if (!REF_KINDS[r.kind].exists(db, space, r.id)) throw new Error(`找不到引用的對象，或它不在這個空間：${r.kind} ${r.id}`);
+    return { kind: r.kind, id: r.id };
+  };
+  // 7b：引用的事實在、但目前沒有生效（supersede 被擱置的新事實、決議時被撤下的先到者）：寫入前拒絕（套用層也會擱置）
+  const assertFactLive = (space, ids, what) => {
+    for (const id of ids) {
+      if (typeof id !== 'string' || id === '') continue;
+      const f = get('SELECT status, held_by FROM facts WHERE id = ? AND space IS ?', id, space ?? null);
+      if (f && f.status != null && f.status !== 'active') {
+        throw new Error(`${what}的事實 ${id} 目前沒有生效（${f.status}${f.held_by ? `，衝突 ${f.held_by}` : ''}），不能引用；先用 list_conflicts 處理那筆衝突，或改引用別的事實`);
+      }
+    }
   };
 
   const store = {
@@ -746,21 +774,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (object != null && [objectEntity, objectText, objectFact].some((v) => v != null)) {
         throw new Error('object 與 objectEntity、objectText、objectFact 擇一，不能同時給');
       }
-      // 整理引用並在寫入前檢查：種類要登記過、對象要在這個空間
-      const refArg = (r, what) => {
-        if (r === null || typeof r !== 'object' || Array.isArray(r) || typeof r.kind !== 'string') {
-          throw new Error(`${what} 要是 { kind, id }：${JSON.stringify(r)}`);
-        }
-        if (what === 'object' && r.kind === 'text') {
-          if (typeof r.text !== 'string') throw new Error(`object 的 text 要是字串：${JSON.stringify(r)}`);
-          return { kind: 'text', text: r.text };
-        }
-        if (!knownKind(r.kind)) throw new Error(`未知的引用種類：${r.kind}`);
-        if (typeof r.id !== 'string' || r.id === '') throw new Error(`${what} 的 id 要是非空字串：${JSON.stringify(r)}`);
-        if (what === 'subject' && !REF_KINDS[r.kind].asSubject) throw new Error(`這種引用不能當主體：${r.kind}`);
-        if (!REF_KINDS[r.kind].exists(db, space, r.id)) throw new Error(`找不到引用的對象，或它不在這個空間：${r.kind} ${r.id}`);
-        return { kind: r.kind, id: r.id };
-      };
+      const refArg = (r, what) => refArgIn(space, r, what);
       const sub = subject != null ? refArg(subject, 'subject') : null;
       let obj = object != null ? refArg(object, 'object') : null;
       let subjId = sub ? sub.id : subjectId;
@@ -795,6 +809,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         }
       }
       checkTime(db, space, validFrom, validTo);
+      assertFactLive(space, [objectFact, obj?.kind === 'fact' ? obj.id : null], '客體');
+      assertFactLive(space, supersedes ?? [], '要取代');
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
       // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
       const oldFacts = (supersedes ?? []).map((oldId) => get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space));
@@ -865,6 +881,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkAudience(audience);
       checkTime(db, space, at);
       checkWidth(space, audience, factId);
+      assertFactLive(space, [factId], '要失效');
+      assertFactLive(space, [by], '取代它');
       const data = { factId, at };
       // by（取代它的事實）要在這個空間（所有空間都查；以前不查，superseded_by 會指向不存在的事實）
       const byFact = by != null ? get('SELECT created_op FROM facts WHERE id = ? AND space = ?', by, space ?? null) : null;
@@ -886,6 +904,79 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         if (byFact) data.byGen = byFact.created_op;
       }
       emit('invalidate', space, data, { strict: true });
+    },
+
+    // 版本 2 的取代（Task 7b）：舊事實從 at 起由新事實取代。新事實沒給的主體、謂語沿用舊事實；其餘欄位同 remember
+    // （客體擇一：objectEntity、objectText、objectFact、object；validTo、sourceEpisode、confidence、author）。
+    // 寫入前拒絕：可見範圍較私下（同 remember 的 supersedes）、at 跟舊事實的開始相同（請用 correct）、at 不晚於舊事實的開始、
+    // 舊事實已被取代（請改取代取代它的那條）、舊事實在 at 已經不成立、route 非空。操作帶舊事實的建立身分與 at 的節點（套用層核對）。
+    supersede(space, oldFactId, { at, audience, predicate, subjectId, subject, objectEntity, objectText, objectFact, object,
+      validTo, sourceEpisode, confidence, author, route } = {}) {
+      checkAudience(audience);
+      if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+      if (!sp) throw new Error(`找不到空間：${space}`);
+      const old = get('SELECT * FROM facts WHERE id = ? AND space = ?', oldFactId ?? null, space);
+      if (!old) throw new Error(`找不到事實：${oldFactId}`);
+      assertFactLive(space, [oldFactId], '要取代');
+      checkWidth(space, audience, oldFactId);
+      if (typeof at !== 'string' || at === '') throw new Error('取代要給時間（at）');
+      checkTime(db, space, at, validTo);
+      if (old.valid_from === at) throw new Error('同一時間點的改寫是更正，請用 correct');
+      const rank = rankFor(db, space);
+      if (old.valid_from != null && old.valid_from !== '' && !(cmpAt(rank, old.valid_from, at) < 0)) {
+        throw new Error(`取代的時間點（${at}）要晚於事實的開始（${old.valid_from}）`);
+      }
+      const prev = activeTerms(db, old.id).find((e) => e.kind === 'supersede');
+      if (prev) throw new Error(`這條事實已經被 ${prev.by_fact} 取代，請改取代那一條`);
+      if (endedAt(db, old, at, rank) !== null) throw new Error(`這條事實在 ${at} 已經不成立`);
+      if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
+      const sub = subject != null ? refArgIn(space, subject, 'subject')
+        : subjectId != null ? { kind: 'entity', id: subjectId } : { kind: old.subject_kind ?? 'entity', id: old.subject_id };
+      const given = [['entity', objectEntity], ['fact', objectFact], ['text', objectText]].filter(([, v]) => v != null);
+      if (object != null && given.length) throw new Error('object 與 objectEntity、objectText、objectFact 擇一，不能同時給');
+      if (given.length > 1) throw new Error('客體只能給一個（objectEntity、objectText、objectFact、object 擇一）');
+      const obj = object != null ? refArgIn(space, object, 'object')
+        : given.length ? refArgIn(space, given[0][0] === 'text' ? { kind: 'text', text: given[0][1] } : { kind: given[0][0], id: given[0][1] }, 'object') : null;
+      if (sp.kind !== 'story' && obj && !['entity', 'fact', 'text'].includes(obj.kind)) {
+        throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);
+      }
+      if (sp.kind !== 'story' && sub.kind !== 'entity') throw new Error(`敘事單位只能用在小說空間（${space} 是 ${sp.kind}）`);
+      assertFactLive(space, [obj?.kind === 'fact' ? obj.id : null], '客體');
+      const bad = unitTimeProblem(db, sp, at, validTo == null || validTo === '' ? null : validTo);
+      if (bad) throw new Error(`事實的時間範圍不對：${bad.detail}`);
+      const srcEp = sourceEpisode != null && sourceEpisode !== '' ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space) : null;
+      if (sourceEpisode != null && sourceEpisode !== '' && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
+      const factId = ulid();
+      const fact = { factId, subjectId: sub.id, predicate: predicate ?? old.predicate, audience };
+      if (sub.kind !== 'entity') fact.subjectKind = sub.kind;
+      const sg = REF_KINDS[sub.kind].gen?.(db, space, sub.id);
+      if (sg != null) fact.subjectGen = sg;
+      if (obj) {
+        fact.object = obj;
+        const og = obj.kind === 'text' ? null : REF_KINDS[obj.kind].gen?.(db, space, obj.id);
+        if (og != null) fact.objectGen = og;
+      }
+      if (validTo != null && validTo !== '') {
+        fact.validTo = validTo;
+        const node = sp.time_axis === 'chapter' ? pointNode(db, space, validTo) : null;
+        if (node != null) fact.validToGen = node;
+      }
+      if (srcEp) { fact.sourceEpisode = sourceEpisode; fact.sourceEpisodeGen = srcEp.created_op; }
+      if (confidence != null) fact.confidence = confidence;
+      if (author != null) fact.author = author;
+      const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };
+      const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;
+      if (node != null) data.atGen = node;
+      emit('supersede', space, data, { strict: true });
+      return { factId };
+    },
+
+    // 一條事實的事件（失效、取代；依寫入先後）。只列 id 與時間，不帶事實的內容。
+    listEvents(space, factId) {
+      if (!get('SELECT 1 AS x FROM spaces WHERE id = ?', space ?? null)) throw new Error(`找不到空間：${space}`);
+      return all_('SELECT * FROM fact_events WHERE space = ? AND fact_id = ? ORDER BY hlc, id', space, factId ?? null)
+        .map((e) => ({ eventId: e.id, kind: e.kind, at: e.at, byFact: e.by_fact, work: e.work, status: e.status, opId: e.op_id }));
     },
 
     mergeEntities(space, fromId, toId, reason) {

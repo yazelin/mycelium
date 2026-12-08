@@ -78,6 +78,11 @@ function exercise() {
   const f4 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '住在', objectText: '船上', validFrom: 't2' }).factId;
   call('invalidate', 'st', f3, 't2', f4);
   call('invalidate', 'st', f4, 't3');
+  // 7b：版本 2 的取代（主體是單位、客體是時間點、帶 validTo 與來源紀錄，巢狀的身分欄位都要帶）
+  const f5 = call('remember', 'st', { ...base, subjectId: 丙, predicate: '持有', objectText: '鑰匙', validFrom: 't0' }).factId;
+  call('supersede', 'st', f5, { ...base, at: 't1', objectText: '令牌', validTo: 't3', sourceEpisode: ep });
+  const f6 = call('remember', 'st', { ...base, subject: { kind: 'unit', id: c1 }, predicate: '預計收於', object: { kind: 'time_point', id: 't2' }, validFrom: 't0' }).factId;
+  call('supersede', 'st', f6, { ...base, at: 't2', object: { kind: 'time_point', id: 't3' } });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);
@@ -95,6 +100,7 @@ function exercise() {
   const g2 = call('remember', 'so', { ...sbase, subjectId: 丁, predicate: '住在', objectText: '城西', validFrom: '2026-02-01', validTo: '2026-12-31', supersedes: [g1] }).factId;
   const g3 = call('remember', 'so', { ...sbase, subjectId: 丁, predicate: '認識', objectEntity: 戊 }).factId;
   call('invalidate', 'so', g3, '2026-03-01', g2);
+  call('supersede', 'so', g2, { ...sbase, at: '2026-06-01', objectText: '城北' });
   const m2 = call('mergeEntities', 'so', 戊, 丁, '同一人');
   call('unmerge', 'so', m2);
   call('resolveMerge', 'so', m2);

@@ -42,6 +42,7 @@ export function checkOp(op, kind, axis = 'chapter') {
   // 版本 3（第五輪 I2）：盤點表 v3Fields 裡的欄位有值就要寫版本 3
   const want3 = (e.v3Fields ?? []).some((k) => d[k] !== undefined) ? 3 : want;
   if ((op.v ?? 1) !== want3) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want3}）：${JSON.stringify(op)}`);
+  if (op.type === 'supersede') checkSupersedeFact(op, axis);
   for (const [f, r] of Object.entries(e.refs)) {
     if (!r.gen || r.gap || r.socialOnly) continue;
     if (!(r.genIn ?? ['story']).includes(kind)) continue;
@@ -50,6 +51,23 @@ export function checkOp(op, kind, axis = 'chapter') {
     if (!(op.v >= 2)) throw new Error(`${op.type}.${f} 指向 ${r.to}，操作卻不是版本 2：${JSON.stringify(op)}`);
     if (d[r.gen] === undefined) throw new Error(`${op.type}.${f} 指向 ${r.to}，操作沒帶 ${r.gen}：${JSON.stringify(op)}`);
   }
+}
+
+// 7b：supersede 的新事實（data.fact）是 remember 形狀的巢狀物件，盤點表的欄位核對看不到裡面。這裡逐項核對：
+// 欄位只能是版本 2 remember 的欄位（不能另給 validFrom、supersedes）；指向單位、時間點、事實、紀錄的引用一定帶身分。
+const SUP_FACT_FIELDS = new Set(['factId', 'subjectId', 'subjectKind', 'subjectGen', 'predicate', 'object', 'objectGen', 'validTo', 'validToGen',
+  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author']);
+function checkSupersedeFact(op, axis) {
+  const f = op.data?.fact;
+  if (f === null || typeof f !== 'object') throw new Error(`supersede 沒帶新事實：${JSON.stringify(op)}`);
+  for (const k of Object.keys(f)) if (!SUP_FACT_FIELDS.has(k)) throw new Error(`supersede 的新事實寫出了沒登記的欄位：${k}（${JSON.stringify(f)}）`);
+  const need = [];
+  if (f.subjectKind != null && f.subjectKind !== 'entity') need.push('subjectGen');
+  const ok = f.object?.kind;
+  if (ok === 'unit' || ok === 'fact' || (ok === 'time_point' && axis === 'chapter')) need.push('objectGen');
+  if (!blank(f.validTo) && axis === 'chapter') need.push('validToGen');
+  if (!blank(f.sourceEpisode)) need.push('sourceEpisodeGen');
+  for (const k of need) if (f[k] === undefined) throw new Error(`supersede 的新事實沒帶 ${k}：${JSON.stringify(f)}`);
 }
 
 export const spaceKind = (k) => (k === 'story' ? 'story' : 'social');

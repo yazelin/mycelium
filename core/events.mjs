@@ -10,7 +10,13 @@
 // 事件的身分不寫在事件裡，由寫它的操作帶、套用時核對（refFact、pointWhy；版本 1 走 7a 的只憑 id 規則）。
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
-import { nul } from './registry.mjs';
+import { nul, V2_TYPES, HELD_TARGET, TIME_REF_OPS } from './registry.mjs';
+
+// 版本 2 的 supersede：新操作類型（Store 寫 v: 2；舊程式遇到不認得的類型會停下）。at、新事實的 validTo 引用時間點。
+V2_TYPES.add('supersede');
+TIME_REF_OPS.add('supersede');
+// supersede 被擱置（任何種類）時，衝突表記下它要建立的新事實 id：之後只憑 id 引用它的操作連鎖擱置（7b 設計補充第 4 點）。
+HELD_TARGET.supersede = (d) => ['fact', d.fact?.factId];
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
