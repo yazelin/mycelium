@@ -501,6 +501,34 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
 
 ### Task 7：事件表、主線快取、`supersede`
 
+**7a 之後的更新（2026-12-09，取代本節下文裡過時的指示；跟下文衝突時以這裡為準）**
+
+1. **版本 1 的 `remember`、`invalidate` 不再是 Task 6 時的樣子**，下文原本寫「UPDATE 一字不改」，改成「7a 之後現有的判斷、擱置與 UPDATE 都保留，不得移除或改寫」。這些判斷都排在 UPDATE 之前：
+   - 取代與失效只改同一個空間的事實。目標或 `by` 在別的空間，或別的空間有同 id 的事實被擱置，整筆擱置成 `cross_space_ref`。
+   - 目標、`by`、`sourceEpisode` 有一筆寫入被擱置，連鎖擱置成 `fact_ref_held`。
+   - 同 id 的事實已經存在：內容相同視為重送、照舊跑取代；內容不同擱置成 `fact_clash`。
+   - 時間點移除後同 id 重插過：沒帶世代資訊的 `validFrom`、`validTo`、`at` 擱置成 `time_point_reinserted`。
+
+   事件只在現有流程照舊執行到 UPDATE 之後才寫。被擱置的操作不寫事件（衝突紀錄已經留下）。下文寫的行號（「第 169–176 行」等）也已過時，改照函式名稱找（`apply.mjs` 的 `remember`、`invalidate`、`otherSpaceFact`、`crossHold`、`v1ReinsertWhy`）。
+2. **各類衝突的決議限制**。依 7a 第六輪實跑與程式核對；`take_second` 會帶 `retry` 重跑被擱置的操作，下表說明重跑時跳過哪些檢查。Task 7 新增的 `double_supersede` 等種類要在這張表登記，事件與快取的處理也要照這些限制：
+   - **只能保留先到者**（`take_second` 不套用，衝突維持 `pending`）：
+     - `unit_clash`、`merge_clash`、`alias_clash`、`fact_clash`、`episode_clash`：同 id 兩筆內容不同。
+     - `cross_space_ref`：版本 1 跨空間的相容例外。
+   - **改採後到者照套**（重跑時跳過造成擱置的那項比對）：
+     - `time_point_clash`、`time_point_reinserted`。
+     - 擺放比對不符的種類：時間點的移動、移除比對 `fromNode`；事實的時間點被重新擺放過；`move_unit` 比對 `fromParent`、`fromPlaced`。
+   - **連鎖擱置**（`time_point_ref_held`、`unit_ref_held`、`fact_ref_held`、`merge_ref_held`）：
+     - 重跑時照查上游，所以上游還在待決時 `take_second` 不套用。上游先改採後到者之後，這筆的 `take_second` 才會生效。
+     - 上游被選了保留先到者是永久的，這筆就永遠無法採用。Store 入口遇到這種情況會給改用別的對象或新 id 的做法。
+   - **其他種類**（`time_list_overwrite`、`*_time_inverted`、`*_time_missing`、時間點不在清單的 `time_point_violation`）：重跑時條件照查，條件已經消失才會套用。
+   - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
+3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
+   - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。
+   - [ ] `supersede` 建立的新事實登記進 `HELD_TARGET`，讓它被擱置時，引用它的操作會連鎖擱置。
+   - [ ] `refFact` 要攔下「已有資料列、但 `status = held`」的事實（Task 7 會把事實改成 `held`，不再只靠衝突表）。
+   - [ ] `take_second` 撤下先到者時（例如 `double_supersede` 把先到的事件改 `ignored`、新事實改 `held`），重新檢查已經引用先到者的操作，並留下紀錄；不能讓依賴靜默失效。
+   - [ ] 驗證事件表與主線快取：補三向一致、每種到達順序、決議後重播的測試，以及負控制。
+
 **Files:**
 - Create: `core/events.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`invalidate` 第 169–176 行、`HANDLERS`）、`core/store.mjs`（`TABLES`、`remember` 裡的 `sameKindActive` 查詢、新方法、鎖包裝清單）、`core/query.mjs`（`visibleFacts` 第 84–95 行、`renderObject`、`search` 第 203–245 行、`getUnit`）、`core/timepoints.mjs`、`core/mcp.mjs`
@@ -510,8 +538,8 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
 - Consumes：`holdOp`、`RESOLVERS`、`V2_TYPES`、`REF_COUNTERS`、`ORDER_CHECKS`、`cmpTime`。
 - 資料表：`fact_events(id TEXT PRIMARY KEY, space TEXT, fact_id TEXT, kind TEXT CHECK(kind IN ('end','supersede','correct')), route TEXT, at TEXT, by_fact TEXT, work TEXT, status TEXT CHECK(status IN ('active','ignored','held')), op_id TEXT, hlc TEXT)`，索引 `fact_events(fact_id)`、`fact_events(space, route, at)`。`facts` 加 `status TEXT DEFAULT 'active'`、`route TEXT`、`own_valid_to TEXT`。
 - **版本 1 的操作怎麼寫事件（照這裡做，相容快照靠它）**：
-  - `remember`：`own_valid_to = data.validTo`。對 `supersedes` 的每個舊事實，保留現有那句 UPDATE 一字不改，再加一筆 `supersede` 事件（`id = op.id + ':s' + 序號`、`at = validFrom`、`by_fact = factId`）；那句 UPDATE 有改到列，事件是 `active`，否則 `ignored`。
-  - `invalidate`：保留現有的判斷與 UPDATE 一字不改，再加一筆 `end` 事件（`id = op.id`）；有改到列是 `active`，提早返回的是 `ignored`。
+  - `remember`：`own_valid_to = data.validTo`。對 `supersedes` 的每個舊事實，保留 7a 之後現有的全部判斷、擱置與那句 UPDATE（見本節開頭「7a 之後的更新」第 1 點），只在那句 UPDATE 照舊執行之後再加一筆 `supersede` 事件（`id = op.id + ':s' + 序號`、`at = validFrom`、`by_fact = factId`）；那句 UPDATE 有改到列，事件是 `active`，否則 `ignored`。
+  - `invalidate`：保留 7a 之後現有的全部判斷、擱置與 UPDATE（同上），只在照舊執行到 UPDATE 之後再加一筆 `end` 事件（`id = op.id`）；有改到列是 `active`，提早返回的是 `ignored`。
   - 版本 1 的操作不呼叫 `refreshCache`。
 - **版本 2 的 `supersede` 操作**：`data = { oldFactId, at, route, fact }`，`fact` 的形狀等於 `remember` 的 `data`（含 `factId`），新事實的 `valid_from = at`。依序：
   1. 舊事實不存在、`route` 非空、舊事實有 `valid_from` 而 `at` 不嚴格晚於它：丟錯。
