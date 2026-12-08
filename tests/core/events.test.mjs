@@ -710,3 +710,14 @@ test('第二輪 I4：Store.remember（小說空間寫版本 2）取代已被取�
   assert.equal(s.oplog.readAll().length, n);
   s.close();
 });
+
+test('第二輪 I1：沒有時間的取代擋住後到者時的決議：keep_both 之後舊事實的 superseded_by 仍指向沒有時間的那筆；take_second 改指後到者', () => {
+  const undated = mkOp('remember', { factId: 'fa', subjectId: 'e1', predicate: '住在', objectText: '山上', audience: 'public', supersedes: ['f0'] }, 15);
+  let d = assertThreeWay([...baseOps(), f0, undated, sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', 'keep_both', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved']]);
+  assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').superseded_by, row(d, 'fa').valid_to, row(d, 'fa').superseded_by], [null, 'fa', 't4', 'fb']);
+  assert.deepEqual(cacheProblems(d), []);
+  d = assertThreeWay([...baseOps(), f0, undated, sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', 'take_second', 30)]);
+  assert.deepEqual([row(d, 'f0').valid_to, row(d, 'f0').superseded_by, row(d, 'fa').status], ['t4', 'fb', 'held']);
+  assert.deepEqual(cacheProblems(d), []);
+});
