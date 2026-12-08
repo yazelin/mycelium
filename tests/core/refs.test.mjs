@@ -816,6 +816,11 @@ test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版�
     const free = assertThreeWay([...base, ...written]);
     assert.deepEqual([factIds(free), free.conflicts], [['f1', 'f2old', 'f4old', ids.f2, ids.f3, ids.f3old].sort(), []]);
   } finally { delete REF_KINDS.demo; }
+  // 決議之後才寫的版本 1 引用（排在決議後面）：上游已經結案成不採用，一樣跟著擱置
+  const after = v1('f5old', 9000000, { predicate: '知道', objectFact: 'f1' }, 'B');
+  after.hlc = `${String(Date.now() + 60000).padStart(13, '0')}-0000-B`;
+  const d5 = assertThreeWay([...base, decision, after], { late: [after.id] });
+  assert.deepEqual([d5.facts, d5.conflicts.find((c) => c.id === after.id)?.kind, d5.conflicts.find((c) => c.id === after.id)?.against], [[], 'fact_ref_held', f1.id]);
   // 版本 1 引用的事實從來不存在：照舊寫入、不擱置（歷史語意不變）
   const d0 = assertThreeWay([...baseOps(), v1('g1', 20, { predicate: '知道', objectFact: '沒有這條' }), v1('g2', 21, { objectText: '城裡', validFrom: 't1', supersedes: ['也沒有'] })]);
   assert.deepEqual([factIds(d0), d0.conflicts], [['g1', 'g2'], []]);

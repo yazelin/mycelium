@@ -308,7 +308,8 @@ test('庫檔記的重播語意版本跟程式不同、或沒記過：開啟時�
   t.mock.method(console, 'warn', () => {});
   const want = (() => { const mem = openDb(':memory:'); rebuildAll(mem, [...baseOps(), mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 })]); const d = dumpDb(mem); mem.close(); return d; })();
   for (const how of ['不同', '沒記過']) {
-    const cfg = storeWithVector(how === '不同' ? 'replay_rev' : null);
+    // 不放 applied 的記號：那會讓補套自己觸發重建，就驗不到是重播語意版本觸發的
+    const cfg = storeWithVector(how === '不同' ? 'replay_rev' : null, { marker: false });
     // 舊快取：衍生表的內容跟現在重播的結果不一樣（照舊語意算的）
     const db = new DatabaseSync(cfg.dbPath);
     db.exec("UPDATE entities SET name = '舊語意算出來的' WHERE id = 'e1'; DELETE FROM entities WHERE id = 'e2'");
