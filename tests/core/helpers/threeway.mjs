@@ -1,0 +1,93 @@
+// 三向測試輔助：牽涉重播的測試都要證明「換序套用、重開、整份重建三者結果相同」。
+// 之後的任務重用：assertThreeWay(ops, { late })，ops 是一組操作，late 是晚到操作的 id。
+// 內容全是虛構的甲、乙、丙、丁。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openDb } from '../../../core/sqlite.mjs';
+import { openStore, rebuildAll, TABLES } from '../../../core/store.mjs';
+
+process.env.GIT_AUTHOR_NAME ??= '測試';
+process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
+process.env.GIT_COMMITTER_NAME ??= '測試';
+process.env.GIT_COMMITTER_EMAIL ??= 'test@example.com';
+
+// 手寫一筆操作：id 與 hlc 由序號 k 決定，不讀系統時鐘與亂數。v 有給才寫進去。
+export function mkOp(type, data, k, { dev = 'A', space = 's1', v } = {}) {
+  const op = {
+    id: `op-${dev}-${String(k).padStart(4, '0')}`,
+    dev,
+    hlc: `${String(1000 + k).padStart(13, '0')}-0000-${dev}`,
+    type,
+    space,
+    data,
+  };
+  if (v !== undefined) op.v = v;
+  return op;
+}
+
+// 基底：k = 1 建立故事空間 s1（章節軸、t0 到 t10），k = 2 到 5 建立甲乙丙丁四個實體 e1 到 e4。
+export function baseOps() {
+  const ops = [mkOp('create_space', { name: '示範故事', kind: 'story', timeAxis: 'chapter',
+    chapters: Array.from({ length: 11 }, (_, i) => `t${i}`) }, 1)];
+  ['甲', '乙', '丙', '丁'].forEach((name, i) => {
+    ops.push(mkOp('create_entity', { entityId: `e${i + 1}`, type: 'person', name }, i + 2));
+  });
+  return ops;
+}
+
+// 傾印資料表：TABLES 裡除了 applied、fts、fts_rows 的每張表，SELECT * 依主鍵排序。
+export function dumpDb(db) {
+  const out = {};
+  for (const t of TABLES) {
+    if (['applied', 'fts', 'fts_rows'].includes(t)) continue;
+    const pk = db.prepare(`PRAGMA table_info(${t})`).all().filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+    out[t] = db.prepare(`SELECT * FROM ${t} ORDER BY ${pk.length ? pk.join(', ') : 'rowid'}`).all().map((r) => ({ ...r }));
+  }
+  return out;
+}
+
+function writeOps(dir, name, ops) {
+  if (!ops.length) return;
+  fs.writeFileSync(path.join(dir, name), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+}
+
+// 同一組操作走四條路，各自傾印：
+//  sorted   記憶體資料庫整份依排序重播
+//  arrived  先寫入不在 late 的操作並開啟，再把 late 的操作當成同步晚到的另一個檔寫入並重開（可能觸發整份重建）
+//  reopened 關掉再開
+//  rebuilt  對同一個資料庫再整份重建
+export function threeWay(ops, { late = [] } = {}) {
+  const lateIds = new Set(late);
+  const mem = openDb(':memory:');
+  rebuildAll(mem, ops);
+  const sorted = dumpDb(mem);
+  mem.close();
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'threeway-'));
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  writeOps(cfg.opsDir, 'first.jsonl', ops.filter((o) => !lateIds.has(o.id)));
+  openStore(cfg).close();
+  writeOps(cfg.opsDir, 'late.jsonl', ops.filter((o) => lateIds.has(o.id)));
+  let s = openStore(cfg);
+  const arrived = dumpDb(s.db);
+  s.close();
+  s = openStore(cfg);
+  const reopened = dumpDb(s.db);
+  rebuildAll(s.db, s.oplog.readAll());
+  const rebuilt = dumpDb(s.db);
+  s.close();
+  fs.rmSync(root, { recursive: true, force: true });
+  return { sorted, arrived, reopened, rebuilt };
+}
+
+// 四份結果逐表逐筆相同；回傳 sorted 讓呼叫端再斷言內容。
+export function assertThreeWay(ops, opts) {
+  const r = threeWay(ops, opts);
+  assert.deepEqual(r.arrived, r.sorted, '換序套用（晚到）與整份排序重播不同');
+  assert.deepEqual(r.reopened, r.sorted, '重開之後與整份排序重播不同');
+  assert.deepEqual(r.rebuilt, r.sorted, '整份重建與整份排序重播不同');
+  return r.sorted;
+}

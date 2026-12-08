@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../../core/sqlite.mjs';
-import { applyOp, compareOps, UnsupportedOpError } from '../../core/apply.mjs';
+import { applyOp, compareOps, UnsupportedOpError, OP_VERSION } from '../../core/apply.mjs';
 
 let n = 0;
 const hl = (k) => `${String(1000 + k).padStart(13, '0')}-0000-A`;
@@ -132,7 +132,7 @@ test('未知類型與失敗時整體回滾', () => {
   const one = op('create_entity', { entityId: 'z', type: 'person', name: '甲' });
   const ce = () => one;
   assert.throws(() => applyOp(db, op('nope', {})), UnsupportedOpError);
-  assert.throws(() => applyOp(db, { ...ce(), v: 2 }), UnsupportedOpError);
+  assert.throws(() => applyOp(db, { ...ce(), v: OP_VERSION + 1 }), UnsupportedOpError);
   for (const v of [0, -1, '1', 1.5, null, {}, [1], 99]) {
     assert.throws(() => applyOp(db, { ...ce(), v }), (e) => e instanceof UnsupportedOpError && e.message.includes(JSON.stringify(v)), `v=${JSON.stringify(v)}`);
   }

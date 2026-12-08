@@ -7,9 +7,11 @@ import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpEr
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
+import { opVersion } from './registry.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
-const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'fts', 'fts_rows'];
+// 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
+export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -177,7 +179,7 @@ function checkChaptersKept(db, space, chapters) {
 }
 
 const WRITERS = ['createSpace', 'setChapters', 'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge'];
+  'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
@@ -242,6 +244,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
 
   const emit = (type, space, data) => locked(() => {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
+    // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。
+    if (opVersion(type, data) === 2) op.v = 2;
     db.exec('SAVEPOINT emit_op');
     try {
       applyOp(db, op);
@@ -467,6 +471,25 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       ...(status ? [space, status] : [space]));
       return rows.map((r) => ({ mergeId: r.id, fromId: r.from_id, fromName: r.from_name, toId: r.to_id,
         toName: r.to_name, reason: r.reason, status: r.status, hlc: r.hlc }));
+    },
+
+    // 列出待決定的衝突（可依 status 篩選：pending、resolved）。兩邊的資料都還在，由作者選。
+    listConflicts(space, { status } = {}) {
+      if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
+      const rows = all_(`SELECT * FROM conflicts WHERE space = ? ${status ? 'AND status = ?' : ''} ORDER BY hlc, id`,
+        ...(status ? [space ?? null, status] : [space ?? null]));
+      return rows.map((r) => ({ conflictId: r.id, kind: r.kind, heldOp: r.held_op, against: r.against,
+        detail: r.detail, status: r.status, resolution: r.resolution, hlc: r.hlc }));
+    },
+
+    // choice：keep_first（保留先到者）、take_second（改採後到者）、keep_both（兩者都留，只有部分種類支援）。
+    // 選了之後若衝突的條件仍成立（例如錨點還是不存在），衝突會維持 pending。
+    resolveConflict(space, conflictId, choice) {
+      if (!['keep_first', 'take_second', 'keep_both'].includes(choice)) throw new Error(`未知的衝突選擇：${choice}`);
+      const c = get('SELECT status FROM conflicts WHERE id = ? AND space = ?', conflictId ?? null, space ?? null);
+      if (!c) throw new Error(`找不到衝突：${conflictId}`);
+      if (c.status !== 'pending') throw new Error(`這筆衝突已經解決：${conflictId}`);
+      emit('resolve_conflict', space, { conflictId, choice });
     },
 
     close() {

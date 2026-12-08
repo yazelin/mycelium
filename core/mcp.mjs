@@ -77,6 +77,19 @@ const TOOLS = [
     run: (st, a) => { st.resolveMerge(a.space, a.keepMergeId); return { ok: true }; },
   },
   {
+    name: 'list_conflicts',
+    description: '列出待決定的衝突（兩台裝置各自合法、合併後違規的操作；後到者被擱置、兩邊資料都還在）。status 可給 pending 或 resolved；不給就全列。要給使用者看過再用 resolve_conflict 決定。',
+    inputSchema: obj({ space, status: { ...S, description: 'pending 或 resolved（可省）' } }, ['space']),
+    run: (st, a) => st.listConflicts(a.space, a),
+  },
+  {
+    name: 'resolve_conflict',
+    description: '決定一筆待決定衝突：keep_first 保留先到者；take_second 改採後到者；keep_both 兩者都留（只有部分種類支援）。選了之後衝突的條件若仍成立，會維持 pending。要由使用者確認後才呼叫。',
+    inputSchema: obj({ space, conflictId: S, choice: { type: 'string', enum: ['keep_first', 'take_second', 'keep_both'] } },
+      ['space', 'conflictId', 'choice']),
+    run: (st, a) => { st.resolveConflict(a.space, a.conflictId, a.choice); return { ok: true }; },
+  },
+  {
     name: 'set_chapters',
     description: '設定章節軸空間的章節清單（依故事順序，例如 ["序章","ch01","ch02"]）。章節軸的時間只能用清單裡的章節；已被事實或紀錄用到的章節不能移除。新增章節時給完整清單。',
     inputSchema: obj({ space, chapters: { type: 'array', items: S, description: '完整的章節清單，依順序' } }, ['space', 'chapters']),

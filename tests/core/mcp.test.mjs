@@ -41,8 +41,8 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'get_entity', 'invalidate', 'list_merges', 'list_spaces', 'log_episode', 'merge_entities',
-    'neighbors', 'recall', 'remember', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'upsert_entity']);
+  assert.deepEqual(names, ['add_alias', 'get_entity', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces', 'log_episode', 'merge_entities',
+    'neighbors', 'recall', 'remember', 'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -74,7 +74,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 16);
+  assert.equal(out[1].result.tools.length, 18);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -191,4 +191,19 @@ test('list_merges 列出待決定的合併，resolve_merge 選定後生效', asy
   assert.deepEqual(allM.map((m) => m.status).sort(), ['active', 'undone']);
   assert.equal(store.resolve(lin), bai);
   assert.equal(r[4].result.isError, true);
+});
+
+test('list_conflicts 沒有衝突時回空陣列；resolve_conflict 找不到衝突回 isError、不留操作', async () => {
+  const { out, store } = await session([
+    call(1, 'list_conflicts', { space: 'demo' }),
+    call(2, 'list_conflicts', { space: 'demo', status: 'pending' }),
+    call(3, 'resolve_conflict', { space: 'demo', conflictId: 'none', choice: 'keep_first' }),
+    call(4, 'resolve_conflict', { space: 'demo', conflictId: 'none', choice: 'maybe' }),
+  ]);
+  assert.deepEqual(JSON.parse(out[0].result.content[0].text), []);
+  assert.deepEqual(JSON.parse(out[1].result.content[0].text), []);
+  assert.equal(out[2].result.isError, true);
+  assert.match(out[2].result.content[0].text, /找不到衝突/);
+  assert.equal(out[3].result.isError, true);
+  assert.equal(store.oplog.readAll().some((o) => o.type === 'resolve_conflict'), false);
 });

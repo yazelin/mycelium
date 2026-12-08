@@ -27,6 +27,7 @@ export function assertDbNotNewer(db) {
   if (v > SCHEMA_VERSION) throw new NewerDbError(v, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
 }
 import { nameKey } from './names.mjs';
+import { nul, RESOLVERS } from './registry.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -43,8 +44,6 @@ export function compareOps(a, b) {
   }
   return 0;
 }
-
-const nul = (v) => (v === undefined ? null : v);
 
 // 每筆紀錄在 fts 裡只有一列，rowid 取自 fts_rows（kind、ref_id 有主鍵索引），改寫時用 rowid 刪舊列。
 function ftsSet(db, kind, refId, space, text) {
@@ -245,7 +244,35 @@ function resolveMerge(db, op) {
   db.prepare('UPDATE entities SET merged_into = ? WHERE id = ?').run(keep.to_id, keep.from_id);
 }
 
-const HANDLERS = {
+// ---- 待決定衝突 ----
+const CHOICES = ['keep_first', 'take_second', 'keep_both'];
+
+// 處理函式簽名 (db, op, opts)：opts.retry === true 表示作者選了改採後到者，
+// 只因並行才有的檢查（同名、from 不符）要跳過。回傳 'held' 表示這筆被擱置成衝突。
+function resolveConflict(db, op) {
+  const { conflictId, choice } = op.data ?? {};
+  if (!CHOICES.includes(choice)) throw new Error(`未知的衝突選擇：${choice}`);
+  const row = db.prepare('SELECT * FROM conflicts WHERE id = ?').get(nul(conflictId));
+  if (!row || row.status === 'resolved') {
+    // 更早的操作晚到、整份重建後被擱置的對象換了，原本的選擇就不生效；新的衝突會再出現在待決定清單
+    console.warn(`找不到待決定的衝突，這次選擇不生效：${conflictId}（${op.id}）`);
+    return;
+  }
+  let done;
+  if (choice === 'keep_first') {
+    done = true;
+  } else if (RESOLVERS[row.kind]) {
+    done = RESOLVERS[row.kind](db, row, choice, op);
+  } else if (choice === 'take_second') {
+    const held = JSON.parse(row.held_json);
+    done = HANDLERS[held.type](db, held, { retry: true }) !== 'held';
+  } else {
+    done = false; // keep_both 沒有專屬處理：維持待決定
+  }
+  if (done) db.prepare(`UPDATE conflicts SET status = 'resolved', resolution = ? WHERE id = ?`).run(choice, row.id);
+}
+
+export const HANDLERS = {
   create_space: createSpace,
   set_chapters: setChapters,
   create_entity: createEntity,
@@ -257,10 +284,11 @@ const HANDLERS = {
   merge,
   unmerge,
   resolve_merge: resolveMerge,
+  resolve_conflict: resolveConflict,
 };
 
 // 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。
-export const OP_VERSION = 1;
+export const OP_VERSION = 2;
 
 // 看得到操作但看不懂（格式版本高於程式支援，或類型不認得）：必須停下，不可略過、不可記成已處理。
 // 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。
@@ -292,7 +320,7 @@ export function assertSupported(op, where) {
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
 }
 
-export function applyOp(db, op) {
+export function applyOp(db, op, opts = {}) {
   assertSupported(op);
   const handler = HANDLERS[op.type];
   db.exec('SAVEPOINT apply_op');
@@ -302,7 +330,7 @@ export function applyOp(db, op) {
       db.exec('RELEASE apply_op');
       return;
     }
-    handler(db, op);
+    handler(db, op, opts);
     db.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run(nul(op.id), nul(op.hlc));
     db.exec('RELEASE apply_op');
   } catch (e) {

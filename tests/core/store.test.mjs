@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
-import { UnsupportedOpError } from '../../core/apply.mjs';
+import { UnsupportedOpError, OP_VERSION } from '../../core/apply.mjs';
 import { rebuild } from '../../core/sync.mjs';
 import { openDb } from '../../core/sqlite.mjs';
 
@@ -374,7 +374,7 @@ test('舊版資料庫（user_version 1、aliases 沒有 audience）：清空重�
   db.exec('PRAGMA user_version = 1');
   db.close();
   const s2 = openStore(cfg);
-  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 4);
   assert.equal(s2.db.prepare('SELECT audience FROM aliases WHERE entity_id=?').get(a).audience, `person:${a}`);
   assert.ok(s2.db.prepare('SELECT 1 FROM facts WHERE id=?').get(f.factId));
   s2.close();
@@ -491,7 +491,7 @@ test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢�
   s.close();
 });
 
-for (const [label, patch] of [['格式版本過高', { v: 2, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
+for (const [label, patch] of [['格式版本過高', { v: OP_VERSION + 1, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
   test(`看不懂的操作（${label}）：開啟失敗、沒記成已處理、拿掉後可開`, () => {
     const cfg = mkdirs();
     const s = openStore(cfg);

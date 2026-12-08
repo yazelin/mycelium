@@ -55,12 +55,14 @@ const WRITE_CALLS = (i) => ({
   mergeEntities: (s) => s.mergeEntities('demo', i.a, i.b, '再併'),
   unmerge: (s) => s.unmerge('demo', i.mergeId),
   resolveMerge: (s) => s.resolveMerge('demo', i.mergeId),
+  resolveConflict: (s) => s.resolveConflict('demo', 'none', 'keep_first'),
   _emit: (s) => s._emit('create_space', 's3', { name: '三', kind: 'story', timeAxis: 'chapter' }),
 });
 const READ_CALLS = (i) => ({
   listSpaces: (s) => s.listSpaces(),
   findByHandle: (s) => s.findByHandle('demo', null, 'x'),
   listMerges: (s) => s.listMerges('demo'),
+  listConflicts: (s) => s.listConflicts('demo'),
   recall: (s) => s.recall('demo', {}),
   getEntity: (s) => s.getEntity('demo', i.a, {}),
   search: (s) => s.search('demo', '林小雨', {}),

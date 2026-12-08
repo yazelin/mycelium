@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS merges(
   status TEXT CHECK(status IN ('active','undone','pending')), hlc TEXT);
 CREATE TABLE IF NOT EXISTS overwrites(
   id TEXT PRIMARY KEY, entity_id TEXT, field TEXT, old_value TEXT, new_value TEXT, hlc TEXT);
+CREATE TABLE IF NOT EXISTS conflicts(
+  id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
+  status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
 CREATE TABLE IF NOT EXISTS vectors(
   ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
@@ -55,12 +58,15 @@ CREATE INDEX IF NOT EXISTS facts_space_pred ON facts(space, predicate);
 CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
+CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
 `;
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-export const SCHEMA_VERSION = 3;
+// 格式 4：新增 conflicts（待決定衝突）。
+export const SCHEMA_VERSION = 4;
 const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
-const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied', 'vectors'];
+export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
+  'conflicts', 'applied', 'vectors'];
 
 // 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
 // 保證的範圍是「不修改邏輯資料與格式版本」：資料表內容與 user_version 一律不動。
@@ -97,7 +103,8 @@ export const _hooks = { beforeMigrate: null };
 // - 需要建表或遷移（舊庫、新庫）：「重讀版本＋（舊庫的）清表重建＋寫版本」在同一個 BEGIN IMMEDIATE 交易內，
 //   交易內重讀 user_version，較新就 ROLLBACK 並丟 NewerDbError。所以即使呼叫端沒拿操作鎖，也不會把剛被別的程序
 //   升級的庫清空或降版。
-export function openDb(path) {
+// 第二個參數 beforeCommit 只給測試用：升級交易提交前呼叫，丟錯就等於升級中途當機（交易回滾，庫檔回到升級前的樣子）。
+export function openDb(path, { beforeCommit } = {}) {
   const early = probeVersion(path);
   if (early > SCHEMA_VERSION) throw new NewerDbError(early, SCHEMA_VERSION, path);
   const db = new DatabaseSync(path);
@@ -129,7 +136,10 @@ export function openDb(path) {
       }
     }
     db.exec(SCHEMA);
-    if (ver !== SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    if (ver !== SCHEMA_VERSION) {
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      beforeCommit?.(db);
+    }
     db.exec('COMMIT');
     inTx = false;
     return db;
