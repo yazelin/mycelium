@@ -146,3 +146,35 @@ test('I-a：不分作品的更正照舊沿用終止，新事實自己再被取�
   s.close();
 });
 
+// ---- I-b：變寬檢查只看真正沿用的欄位 ----
+
+test('I-b（審查 n5_social）：社交空間 public 的 remember.supersedes 取代私下事實（主詞、謂詞明寫）照 7b 可以寫', () => {
+  const s = openStore(mkdirs());
+  s.createSpace({ id: 'so', name: '社交', kind: 'social', timeAxis: 'date' });
+  const 甲 = s.upsertEntity('so', { type: 'person', name: '甲某' }).entityId;
+  const 乙 = s.upsertEntity('so', { type: 'person', name: '乙某' }).entityId;
+  const old = s.remember('so', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: '2026-01-01', audience: `person:${乙}`, author: 't' }).factId;
+  const r = s.remember('so', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: '2026-06-01', supersedes: [old], audience: 'public', author: 't' });
+  assert.ok(r.factId);
+  s.close();
+});
+
+test('I-b：明寫的主詞、謂詞、受詞即使跟舊事實相同也不算沿用；沒給而沿用的仍擋（correct、supersede）', () => {
+  const { s, 甲, 乙 } = story();
+  const priv = `person:${乙}`;
+  const x = () => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: priv, author: 't' }).factId;
+  // supersede：主詞、謂詞都明寫 → 可以
+  const a = x();
+  assert.ok(s.supersede('s1', a, { at: 't6', subjectId: 甲, predicate: '住在', objectText: '山上', audience: 'public', author: 't' }).factId);
+  // supersede：沒給主詞（沿用）→ 擋
+  const b = x();
+  assert.throws(() => s.supersede('s1', b, { at: 't6', predicate: '住在', objectText: '山上', audience: 'public', author: 't' }), /比要改的事實.*寬/);
+  // correct：三項都明寫 → 可以
+  const c = x();
+  assert.ok(s.correct('s1', c, { fact: { subjectId: 甲, predicate: '住在', objectText: '村裡', canon: 'source', audience: 'public' }, reason: '改', audience: priv }).factId);
+  // correct：沒給受詞（沿用）→ 擋
+  const e = x();
+  assert.throws(() => s.correct('s1', e, { fact: { subjectId: 甲, predicate: '住在', canon: 'source', audience: 'public' }, reason: '改', audience: priv }), /比要改的事實.*寬/);
+  s.close();
+});
+

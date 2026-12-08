@@ -240,13 +240,13 @@ test('I1（審查 e3）：correct 的 audience 必填（Store、MCP 的必填清
   assert.ok(TOOLS.find((t) => t.name === 'correct').inputSchema.required.includes('audience'));
 });
 
-test('M4：supersede、remember.supersedes 用較寬的可見範圍改私下的事實（新事實沿用主詞與謂詞）一律拒絕', () => {
+test('M4（第四輪 I-b 改）：supersede 用較寬的可見範圍改私下的事實、新事實沿用主詞與謂詞時拒絕；remember.supersedes 全是明寫的，照 7b 可以', () => {
   const { s, 甲 } = story();
   const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
   assert.throws(() => s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'public', author: 't' }), /可見範圍.*寬/);
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '樹下', validFrom: 't5', supersedes: [x], audience: 'public', author: 't' }), /可見範圍.*寬/);
+  const y = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '屋頂', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  assert.ok(s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '樹下', validFrom: 't5', supersedes: [y], audience: 'public', author: 't' }).factId);
   s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'person:乙', author: 't' });
-  assert.doesNotMatch(s.recall('s1', { names: ['甲某'], at: 't6', audiences: ['public'] }).text, /藏寶/);
   s.close();
 });
 
@@ -455,10 +455,11 @@ test('C1：新事實沿用了失效（舊事實在 t5 結束），之後的時�
   assert.deepEqual(d.conflicts.map((x) => [x.id, x.kind, x.against]), [[late.id, 'double_supersede', c.id]]);
 });
 
-test('I1：只沿用舊事實的謂詞、或只沿用受詞，也算沿用（可見範圍不能變寬）', () => {
+test('I1：只沿用舊事實的謂詞、或只沿用受詞，也算沿用（可見範圍不能變寬）；第四輪 I-b：三項都明寫就不算沿用', () => {
   const { s, 甲, 乙 } = story();
   const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
   assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, objectText: '樹下', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
-  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', objectText: '井底', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
+  assert.ok(s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', objectText: '井底', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }).factId);
   s.close();
 });

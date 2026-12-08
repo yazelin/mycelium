@@ -489,23 +489,18 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     }
   };
 
-  // Task 8 第二輪 I1、M4：新事實（更正、取代）沿用舊事實的主詞、謂詞或受詞時，可見範圍不能比舊事實寬（舊事實公開則不限）。
-  // checkWidth 只看這次根據的資訊範圍，public 一律放行；這條看的是寫出去的新事實。訊息不提舊事實的可見範圍。
-  const reusesOld = (old, { subKind, subId, predicate, obj }) => {
-    const oldKind = old.subject_kind ?? 'entity';
-    if (subKind === oldKind && subId === old.subject_id) return true;
-    if (predicate === old.predicate) return true;
-    if (!obj || old.object_kind == null) return false;
-    if (obj.kind !== old.object_kind) return false;
-    return obj.kind === 'text' ? obj.text === old.object_text : obj.id === old.object_ref;
-  };
-  const checkNotWider = (old, aud, parts) => {
-    if (old.audience === 'public' || aud === old.audience || !reusesOld(old, parts)) return;
+  // Task 8 第二輪 I1、M4，第四輪 I-b：新事實（更正、取代）真正沿用舊事實的主詞、謂詞或受詞（呼叫者沒給、從舊事實帶過來）時，
+  // 可見範圍不能比舊事實寬（舊事實公開則不限）。明寫的值即使跟舊事實相同也不算沿用（不然拒絕本身會透露私下事實的內容）。
+  // inherited：沿用的欄位名稱清單。checkWidth 只看這次根據的資訊範圍，public 一律放行；這條看的是寫出去的新事實。訊息不提舊事實的可見範圍。
+  const checkNotWider = (old, aud, inherited) => {
+    if (old.audience === 'public' || aud === old.audience || !inherited.length) return;
     throw new Error(`新事實的可見範圍（${aud}）比要改的事實 ${old.id} 寬：新事實沿用了它的主詞、謂詞或受詞，可見範圍要跟它相同`);
   };
-  // 舊寫法的客體欄位換成 { kind, ... }（比對沿用用）
-  const legacyObj = ({ objectEntity, objectText, objectFact }) => (objectEntity != null ? { kind: 'entity', id: objectEntity }
-    : objectFact != null ? { kind: 'fact', id: objectFact } : objectText != null ? { kind: 'text', text: objectText } : null);
+  const inheritedParts = ({ subject, subjectId, predicate, object }) => [
+    ...(subject == null && subjectId == null ? ['subject'] : []),
+    ...(predicate == null ? ['predicate'] : []),
+    ...(object === undefined ? [] : object == null ? ['object'] : []),
+  ];
 
   // Task 8 第二輪 C1：不分作品已被更正的事實不能再取代、失效（查不到它，新事實也不會跟著變）；
   // 取代類另外不能在更正它的新事實已被取代之後再取代它（之後的時間點會有兩種說法）。套用層同樣擱置成 corrected_target。
@@ -916,10 +911,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       assertFactLive(space, supersedes ?? [], '要取代');
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
       assertNotCorrected(space, supersedes ?? [], audience, { what: '要取代', ends: 'supersede' });
-      for (const oldId of supersedes ?? []) {
-        const old = get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space);
-        if (old) checkNotWider(old, audience, { subKind: sub?.kind ?? 'entity', subId: subjId, predicate, obj: obj ?? legacyObj({ objectEntity, objectText, objectFact }) });
-      }
+      // 第四輪 I-b：remember 的欄位都是明寫的，沒有沿用，不做變寬檢查（恢復 7b 行為）
       // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
       const oldFacts = (supersedes ?? []).map((oldId) => get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space));
       const spRow = oldFacts.length ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
@@ -1060,7 +1052,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       if (sp.kind !== 'story' && sub.kind !== 'entity') throw new Error(`敘事單位只能用在小說空間（${space} 是 ${sp.kind}）`);
       assertFactLive(space, [obj?.kind === 'fact' ? obj.id : null], '客體');
-      checkNotWider(old, audience, { subKind: sub.kind, subId: sub.id, predicate: predicate ?? old.predicate, obj });
+      checkNotWider(old, audience, inheritedParts({ subject, subjectId, predicate })); // supersede 只沿用主詞與謂詞
       const bad = unitTimeProblem(db, sp, at, validTo == null || validTo === '' ? null : validTo);
       if (bad) throw new Error(`事實的時間範圍不對：${bad.detail}`);
       const srcEp = sourceEpisode != null && sourceEpisode !== '' ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space) : null;
@@ -1141,7 +1133,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         assertFactLive(space, [obj?.kind === 'fact' ? obj.id : null], '客體');
         const aud = fAud ?? old.audience;
         checkAudience(aud);
-        checkNotWider(old, aud, { subKind: sub.kind, subId: sub.id, predicate: predicate ?? old.predicate, obj });
+        checkNotWider(old, aud, inheritedParts({ subject, subjectId, predicate, object: object != null || given.length ? 'given' : null }));
         const from = validFrom ?? old.valid_from;
         const blank = (v) => v == null || v === '';
         // 舊事實的終止不複製（C1）：新事實的主線快取由套用層從舊事實的快取沿用，撤換取代時跟著變
