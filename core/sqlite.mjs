@@ -131,7 +131,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //    引用被擱置的紀錄或事實（sourceEpisode、invalidate 的目標與 by）連鎖擱置；版本 2 的時間欄位核對擺放。
 // 3：版本 1 同 id 內容相同的重送照舊跑取代；版本 2 的整份清單覆寫保護所有事實與敘事單位（版本 1 照舊）；插入、移動的錨點
 //    有被擱置的同 id 插入就連鎖擱置；同 id 的合併、別名內容不同留衝突；用 id 指向被擱置合併的撤銷、選定連鎖擱置。
-export const REPLAY_REV = 3;
+// 4：插入時間點的錨點擱置檢查排在「同內容視為同一筆」之前；版本 2 的整份清單在增量模式下也檢查倒置。
+export const REPLAY_REV = 4;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

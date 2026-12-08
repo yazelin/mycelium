@@ -477,7 +477,7 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
 test('重播語意版本：7a 第二輪之後是 3', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 3);
+  assert.equal(REPLAY_REV, 4);
 });
 
 // ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----
@@ -559,4 +559,50 @@ test('B 的上游 x 被擱置，B 插的同 id、同內容 y 不得被當成 A �
   // 對照：B 看過 A 的 x（沒有自己插 x），同內容的 y 視為同一筆，z 照常
   const ok = assertEveryArrival(baseOps(), [xA, yA, yB, zB]).d;
   assert.deepEqual([ok.conflicts, chaptersOf(ok).slice(0, 4)], [[], ['t0', 'x', 'y', 'z']]);
+});
+
+// ---- 第三輪 2：帶清單的 create_space 也是整份覆寫；增量模式的清單也要檢查倒置 ----
+test('Store 的 createSpace 帶清單一律寫版本 2：已存在的空間換序會倒置就拒絕、不寫操作；新空間照常', (t) => {
+  quiet(t);
+  const s = storeWith([...baseOps(), v1('h', 10, { objectText: '海邊', validFrom: 't1', validTo: 't2' }, 'A')]);
+  const n = lines(s);
+  assert.throws(() => s.createSpace({ id: 's1', name: '新名', kind: 'story', timeAxis: 'chapter', chapters: ORDER }), /時間先後會矛盾/);
+  assert.equal(lines(s), n);
+  const [ok] = emitted(s, () => s.createSpace({ id: 's2', name: '乙', kind: 'story', timeAxis: 'chapter', chapters: ['a', 'b'] }));
+  assert.equal(ok.v, 2);
+  const [plain] = emitted(s, () => s.createSpace({ id: 's3', name: '丙', kind: 'story', timeAxis: 'chapter' }));
+  assert.equal(plain.v, undefined, '不帶清單的 create_space 維持版本 1');
+  s.close();
+  // 套用層：版本 2 的 create_space 換序會倒置 → 清單擱置；版本 1 的照舊生效
+  const h = v1('h', 10, { objectText: '海邊', validFrom: 't1', validTo: 't2' }, 'A');
+  const cs2 = mkOp('create_space', { name: '新名', kind: 'story', timeAxis: 'chapter', chapters: ORDER }, 20, { dev: 'B', v: 2 });
+  const r = assertEveryArrival(baseOps(), [h, cs2]);
+  assert.deepEqual([conflicts(r.d), chaptersOf(r.d)], [[[cs2.id, 'time_list_overwrite', 'pending']], Array.from({ length: 11 }, (_, i) => `t${i}`)]);
+  const cs1 = mkOp('create_space', { name: '新名', kind: 'story', timeAxis: 'chapter', chapters: ORDER }, 20, { dev: 'B' });
+  const old = assertThreeWay([...baseOps(), h, cs1]);
+  assert.deepEqual([old.conflicts, chaptersOf(old)], [[], ORDER]);
+});
+
+test('增量模式的版本 2 清單：歷史懸空的端點被補回、排在另一端之後 → 擱置；版本 1 照舊', (t) => {
+  quiet(t);
+  const f = v1('f', 10, { objectText: '城裡', validFrom: 'missing', validTo: 't1' }, 'A');
+  const extra = ins('extra', 't10', 15);
+  const all = [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'extra'];
+  const add2 = mkOp('set_chapters', { chapters: [...all, 'missing'] }, 20, { dev: 'B', v: 2 });
+  const r = assertEveryArrival(baseOps(), [f, extra, add2]);
+  assert.deepEqual([conflicts(r.d), chaptersOf(r.d)], [[[add2.id, 'time_list_overwrite', 'pending']], all]);
+  // 補回的端點排在另一端之前：不倒置，照常生效
+  const ok = mkOp('set_chapters', { chapters: ['missing', ...all] }, 20, { dev: 'B', v: 2 });
+  const r2 = assertEveryArrival(baseOps(), [f, extra, ok]);
+  assert.deepEqual([r2.d.conflicts, chaptersOf(r2.d)], [[], ['missing', ...all]]);
+  // 版本 1：照舊語意
+  const add1 = mkOp('set_chapters', { chapters: [...all, 'missing'] }, 20, { dev: 'B' });
+  const old = assertThreeWay([...baseOps(), f, extra, add1]);
+  assert.deepEqual([old.conflicts, chaptersOf(old)], [[], [...all, 'missing']]);
+  // Store：增量模式下也先給說明再拒絕
+  const s = storeWith([...baseOps(), f, extra]);
+  const n = lines(s);
+  assert.throws(() => s.setChapters('s1', [...all, 'missing']), /時間先後會矛盾/);
+  assert.equal(lines(s), n);
+  s.close();
 });

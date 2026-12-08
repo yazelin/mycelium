@@ -5,7 +5,7 @@
 // 每種操作：
 //   writers：寫出它的 Store 方法；tools：對應的 MCP 工具。
 //   v：Store 寫出的格式版本。story、social 各寫 1、2，或 'refs'（帶了下面任何一個身分欄位、或 v2Fields 的欄位就是 2，否則 1）、
-//     'list'（清單裡有 { id, label } 物件就是 2）。社交空間的 remember、invalidate 平常都是 1：只有引用的 id 有寫入被擱置過（同 id 相撞）才帶身分。
+//     'list'（清單裡有 { id, label } 物件就是 2）、'chapters'（帶清單就是 2：新版 Store 的 createSpace，第三輪 2）。社交空間的 remember、invalidate 平常都是 1：只有引用的 id 有寫入被擱置過（同 id 相撞）才帶身分。
 //   creates：這筆操作建立的對象的 id 欄位（值是同 id 再寫一次時的結局）。
 //   refs：指向既有對象的欄位。每列：
 //     to       指向什麼（entity、fact、time_point、unit、episode、merge、conflict）
@@ -23,12 +23,12 @@ const ENTITY_NOTE = '實體沒有建立身分：同 id 的建立併成同一個�
 export const INVENTORY = {
   create_space: {
     writers: ['createSpace'], tools: [],
-    v: { story: 'list', social: 'list' },
+    v: { story: 'chapters', social: 'chapters' },
     creates: { space: '同 id 再建立：名稱等欄位覆寫（較晚者勝）' },
     refs: {
       chapters: { to: 'time_point', gen: null, check: '整份清單（timepoints.mjs 的 applyList）：少了被引用的點就擱置；版本 2 的清單換序讓任何事實或敘事單位新變成倒置也擱置', held: '不適用（清單本身就是擺放）',
         gone: '擱置成 time_list_overwrite；用過增量操作後只能加點',
-        open: '版本 1 的清單（舊程式寫的；新版 Store 建空間時不帶清單）換序可以讓區間倒置，照舊語意', note: '清單裡有 { id, label } 物件才寫版本 2' },
+        open: '版本 1 的清單（舊程式寫的）換序可以讓區間倒置，照舊語意', note: '新版 Store 帶清單一律寫版本 2（第三輪 2）；套用層對舊程式寫的清單仍是「有 { id, label } 物件才算版本 2」' },
     },
     plain: ['name', 'kind', 'timeAxis'],
   },
@@ -269,7 +269,7 @@ export const TOOL_OPS = {
 export function toMarkdown() {
   const out = ['| 操作 | 欄位 | 指向 | Store 寫的版本（小說／社交） | 身分或擺放欄位 | 套用層的核對 | 對象被擱置、不採用 | 對象被移除、移動、同 id 重建 | 狀態 |',
     '|---|---|---|---|---|---|---|---|---|'];
-  const ver = (v) => (v === undefined ? '不能寫' : v === 'refs' ? '有身分欄位就 2，否則 1' : v === 'list' ? '清單有物件就 2，否則 1' : String(v));
+  const ver = (v) => (v === undefined ? '不能寫' : v === 'refs' ? '有身分欄位就 2，否則 1' : v === 'list' ? '清單有物件就 2，否則 1' : v === 'chapters' ? '帶清單就 2，否則 1' : String(v));
   for (const [type, e] of Object.entries(INVENTORY)) {
     const v = `${ver(e.v.story)}／${ver(e.v.social)}`;
     for (const [f, why] of Object.entries(e.creates)) {

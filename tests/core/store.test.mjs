@@ -618,7 +618,7 @@ test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、app
   const plain = build(false);
   const withV = build(true);
   const a = dump(plain);
-  assert.ok(a.applied.length >= 4 && a.facts.length === 1 && v1Count >= 6);
+  assert.deepEqual([a.applied.length >= 4, a.facts.length, v1Count >= 4], [true, 1, true]); // v1Count 兩次 build 各算一次；帶清單的 create_space 現在寫版本 2（第三輪 2），每次少一筆
   assert.deepEqual(dump(withV), a);
 });
 

@@ -143,7 +143,8 @@ test('Store 實際寫出的操作：每個欄位都登記過；登記了身分�
     assert.notEqual(declared, undefined, `${op.type} 不該出現在 ${kind} 空間`);
     const gens = Object.values(e.refs).map((r) => r.gen).filter(Boolean);
     const want = declared === 'refs' ? ([...gens, ...(e.v2Fields ?? [])].some((k) => d[k] !== undefined) ? 2 : 1)
-      : declared === 'list' ? ((d.chapters ?? []).some((c) => c !== null && typeof c === 'object') ? 2 : 1) : declared;
+      : declared === 'list' ? ((d.chapters ?? []).some((c) => c !== null && typeof c === 'object') ? 2 : 1)
+      : declared === 'chapters' ? (d.chapters != null ? 2 : 1) : declared;
     assert.equal(op.v ?? 1, want, `${op.type}（${kind} 空間）的格式版本不是盤點表寫的：${JSON.stringify(op)}`);
     // 身分欄位
     for (const [f, r] of Object.entries(e.refs)) {

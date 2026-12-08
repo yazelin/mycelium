@@ -380,18 +380,39 @@ export function applyList(db, op, items) {
     last = pos.get(id);
   }
   const have = new Set(cur);
-  let added = false;
-  points.forEach((p, i) => {
-    if (have.has(p.id)) {
-      if (p.explicit) setLabel(db, op, liveNode(db, space, p.id), p.label);
-      return;
-    }
-    const prev = i > 0 ? points[i - 1].id : null;
-    const anchor = prev == null ? null : liveNode(db, space, prev);
-    addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc, afterNode: anchor?.node ?? null, afterId: prev, idx: i });
-    added = true;
-  });
-  if (added) refreshChapters(db, space);
+  const addListed = () => {
+    let added = false;
+    points.forEach((p, i) => {
+      if (have.has(p.id)) {
+        if (p.explicit) setLabel(db, op, liveNode(db, space, p.id), p.label);
+        return;
+      }
+      const prev = i > 0 ? points[i - 1].id : null;
+      const anchor = prev == null ? null : liveNode(db, space, prev);
+      addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc, afterNode: anchor?.node ?? null, afterId: prev, idx: i });
+      added = true;
+    });
+    if (added) refreshChapters(db, space);
+    return added;
+  };
+  if (!isV2(op)) {
+    addListed();
+    return undefined;
+  }
+  // 版本 2 的清單在增量模式下也檢查倒置（第三輪 2）：先照常加點，再用實際的新順序比對；會讓事實或敘事單位
+  // 從不倒置變成倒置（含歷史懸空的端點被補回、排在另一端之後）就整筆退回並擱置。版本 1 照舊語意。
+  db.exec('SAVEPOINT list_incr');
+  let inv = null;
+  try {
+    if (addListed()) inv = newlyInverted(db, space, cur, currentIds(db, get(db, 'SELECT * FROM spaces WHERE id IS ?', space)));
+  } catch (e) {
+    db.exec('ROLLBACK TO list_incr');
+    db.exec('RELEASE list_incr');
+    throw e;
+  }
+  if (inv) db.exec('ROLLBACK TO list_incr');
+  db.exec('RELEASE list_incr');
+  if (inv) return holdOp(db, op, 'time_list_overwrite', null, inv);
   return undefined;
 }
 

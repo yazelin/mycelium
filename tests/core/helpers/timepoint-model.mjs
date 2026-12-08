@@ -196,14 +196,26 @@ function applyList(st, op, items) {
   if (cur.some((id) => !pos.has(id))) return hold(st, op, 'time_list_overwrite');
   for (let i = 1; i < cur.length; i++) if (pos.get(cur[i]) < pos.get(cur[i - 1])) return hold(st, op, 'time_list_overwrite');
   const have = new Set(cur);
-  points.forEach((p, i) => {
-    if (have.has(p.id)) {
-      if (p.explicit) setLabel(st, live(sp, p.id), op, p.label);
-      return;
-    }
+  const addNew = (s) => points.forEach((p, i) => {
+    if (have.has(p.id)) return;
     const prev = i > 0 ? points[i - 1].id : null;
-    addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev == null ? null : live(sp, prev).node, afterId: prev });
+    addNode(s, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev == null ? null : live(s, prev).node, afterId: prev });
   });
+  // 版本 2：先在複本上加點，用實際的新順序檢查有沒有新的倒置（第三輪 2）
+  if (op.v === 2) {
+    const copy = { ...sp, nodes: new Map([...sp.nodes].map(([k, n]) => [k, { ...n, names: new Set(n.names ?? []) }])) };
+    addNew(copy);
+    const was = new Map(cur.map((id, i) => [id, i]));
+    const now = new Map(order(copy).map((id, i) => [id, i]));
+    const blank = (v) => v == null || v === '';
+    for (const f of st.facts.values()) {
+      if (f.space !== space || blank(f.from) || blank(f.to)) continue;
+      const inv = (m) => m.has(f.from) && m.has(f.to) && m.get(f.from) > m.get(f.to);
+      if (inv(now) && !inv(was)) return hold(st, op, 'time_list_overwrite');
+    }
+  }
+  for (const p of points) if (have.has(p.id) && p.explicit) setLabel(st, live(sp, p.id), op, p.label);
+  addNew(sp);
   sp.raw = order(sp);
   return 'applied';
 }

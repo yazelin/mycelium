@@ -195,7 +195,9 @@ test('Store.resolveConflict 寫出的操作帶 v: 2；舊程式（OP_VERSION 較
   const ops = s.oplog.readAll();
   const res = ops.find((o) => o.type === 'resolve_conflict');
   assert.equal(res.v, 2);
-  assert.ok(ops.filter((o) => o.type !== 'resolve_conflict').every((o) => !('v' in o)));
+  // 帶清單的 create_space 也一律寫版本 2（第三輪 2），其餘照舊沒有 v
+  assert.ok(ops.filter((o) => o.type !== 'resolve_conflict' && o.type !== 'create_space').every((o) => !('v' in o)));
+  assert.equal(ops.find((o) => o.type === 'create_space').v, 2);
   assert.ok(OP_VERSION >= res.v);
   s.close();
   // 比自己支援的版本更高就停下

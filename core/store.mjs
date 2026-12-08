@@ -389,6 +389,28 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     throw new Error(`不能用較私下的資訊改動較公開的事實：${factId}（${f.audience}）`);
   };
 
+  // 整份清單寫入（setChapters、帶清單的 createSpace）的前置檢查：套用層也會擱置（strict），這裡先給清楚的說明。
+  const checkListWrite = (sp, ids) => {
+    const cur = currentIds(db, sp);
+    if (sp.tp_incremental) {
+      const pos = new Map(ids.map((id, i) => [id, i]));
+      const missing = cur.filter((id) => !pos.has(id));
+      if (missing.length) {
+        throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單要包含現有全部的時間點；少了：${missing.join('、')}（要拿掉請用 remove_time_point）`);
+      }
+      let last = -1;
+      for (const id of cur) {
+        if (pos.get(id) < last) throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單不能改變現有時間點的順序：${id}（要調順序請用 move_time_point）`);
+        last = pos.get(id);
+      }
+    } else {
+      checkChaptersKept(db, sp.id, ids);
+    }
+    // 增量模式下新點補在清單裡前一項之後，結果的順序近似 ids；最後以套用層的實際結果為準。
+    const inv = newlyInverted(db, sp.id, cur, ids);
+    if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`);
+  };
+
   const store = {
     db,
     device,
@@ -403,8 +425,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (chapters != null) {
         if (timeAxis !== 'chapter') throw new Error('只有章節軸（chapter）的空間能設章節清單');
         const { ids, items } = checkChapterList(chapters);
-        checkChaptersKept(db, id, ids);
-        emit('create_space', id, { name, kind, timeAxis, chapters: items }, { strict: true });
+        const sp = get('SELECT * FROM spaces WHERE id = ?', id ?? null);
+        if (sp?.time_axis === 'chapter') checkListWrite(sp, ids);
+        else checkChaptersKept(db, id, ids);
+        // 帶清單一律寫版本 2（第三輪 2）：空間已存在時這就是一次整份覆寫，跟 setChapters 一樣要讓套用層檢查倒置
+        emit('create_space', id, { name, kind, timeAxis, chapters: items }, { strict: true, v2: true });
         return id;
       }
       emit('create_space', id, { name, kind, timeAxis });
@@ -418,23 +443,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (!sp) throw new Error(`找不到空間：${space}`);
       if (sp.time_axis !== 'chapter') throw new Error(`空間 ${space} 不是章節軸，不能設章節清單`);
       const { ids, items } = checkChapterList(chapters);
-      if (sp.tp_incremental) {
-        const pos = new Map(ids.map((id, i) => [id, i]));
-        const cur = currentIds(db, sp);
-        const missing = cur.filter((id) => !pos.has(id));
-        if (missing.length) {
-          throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單要包含現有全部的時間點；少了：${missing.join('、')}（要拿掉請用 remove_time_point）`);
-        }
-        let last = -1;
-        for (const id of cur) {
-          if (pos.get(id) < last) throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單不能改變現有時間點的順序：${id}（要調順序請用 move_time_point）`);
-          last = pos.get(id);
-        }
-      } else {
-        checkChaptersKept(db, space, ids);
-        const inv = newlyInverted(db, space, currentIds(db, sp), ids);
-        if (inv) throw new Error(`這樣改清單之後時間先後會矛盾：${inv}`); // 套用層也會擱置（strict），這裡先給清楚的說明
-      }
+      checkListWrite(sp, ids);
       // 一律寫版本 2：套用層對版本 2 的整份覆寫檢查換序會不會讓事實、敘事單位倒置（版本 1 是舊程式寫的，照舊語意）
       emit('set_chapters', space, { chapters: items }, { strict: true, v2: true });
     },
