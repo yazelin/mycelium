@@ -216,7 +216,11 @@ function logEpisode(db, op, opts = {}) {
 function otherSpaceFact(db, space, id) {
   if (typeof id !== 'string' || id === '') return null;
   const f = db.prepare('SELECT space FROM facts WHERE id = ?').get(id);
-  return f && f.space !== nul(space) ? (f.space ?? '（沒有空間）') : null;
+  if (f) return f.space !== nul(space) ? (f.space ?? '（沒有空間）') : null;
+  // 別的空間裡這個 id 有一筆建立被擱置（還在待決定，或作者選了保留先到者）：也算別的空間的事實，不能當成從來不存在（第四輪 I2）
+  const c = db.prepare(`SELECT space FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ? AND space IS NOT ?
+    AND (status = 'pending' OR resolution = 'keep_first') ORDER BY id LIMIT 1`).get(id, nul(space));
+  return c ? (c.space ?? '（沒有空間）') : null;
 }
 const crossHold = (db, op, id, where, what) => hold(db, op, 'cross_space_ref', null,
   `${what}的事實 ${id} 在別的空間（${where}），版本 1 的跨空間引用不再生效；這筆整筆擱置`);
