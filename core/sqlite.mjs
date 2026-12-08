@@ -19,7 +19,7 @@ try {
 // 共用已載入（且壓掉警告）的 DatabaseSync，讓其他模組（如網路）不必重複這段載入。
 export { DatabaseSync };
 
-const SCHEMA = `
+export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT, tp_incremental INTEGER DEFAULT 0);
 -- 故事時間點：一列是清單裡的一個位置（節點）。清單順序由節點樹前序走訪算出，見 timepoints.mjs。
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
--- 庫檔自己的紀錄（不是操作衍生的內容）：目前只有 schema 這一列，記建表當時的結構指紋。
+-- 庫檔自己的紀錄（不是操作衍生的內容）：schema、vectors 兩列，記建表當時的結構指紋。
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS vectors(
   ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
@@ -73,13 +73,27 @@ CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
 // 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、spaces.tp_incremental。
 export const SCHEMA_VERSION = 4;
-// 結構指紋：整段建表文字的雜湊。同一個格式版本的開發期間還會陸續加表加欄（版本號在發布前只升一次），
+// 結構指紋：建表文字的雜湊。同一個格式版本的開發期間還會陸續加表加欄（版本號在發布前只升一次），
 // 庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的，一樣清空重建。
-export const SCHEMA_FINGERPRINT = createHash('sha256').update(SCHEMA).digest('hex').slice(0, 16);
-function storedFingerprint(db) {
-  const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
-  return has ? db.prepare("SELECT value FROM meta WHERE key = 'schema'").get()?.value ?? null : null;
+// - 算之前先去掉 SQL 註解、把連續空白壓成一格：只改註解或排版不會觸發重建。
+// - 分兩個指紋：vectors 那張表自己一個，其餘一個。vectors 不是操作衍生的（嵌入流程另外寫入），重播不回來，
+//   所以其他表的結構變了不清它；只有它自己的定義變了才清。（格式版本升級時照舊全部清掉。）
+const normalizeSql = (sql) => sql.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').trim();
+const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+export function schemaFingerprints(sql) {
+  const statements = sql.split(';').map(normalizeSql).filter((x) => x !== '');
+  const isVectors = (x) => /^CREATE TABLE IF NOT EXISTS vectors\b/.test(x);
+  return { schema: hash(statements.filter((x) => !isVectors(x)).join(';')), vectors: hash(statements.filter(isVectors).join(';')) };
 }
+export const SCHEMA_FINGERPRINT = schemaFingerprints(SCHEMA);
+// 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）兩個都是 null。
+function storedFingerprints(db) {
+  const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+  const rows = has ? db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors')").all() : [];
+  const by = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return { schema: by.schema ?? null, vectors: by.vectors ?? null };
+}
+const sameFingerprints = (f) => f.schema === SCHEMA_FINGERPRINT.schema && f.vectors === SCHEMA_FINGERPRINT.vectors;
 const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
   'conflicts', 'time_points', 'applied', 'vectors', 'meta'];
@@ -139,7 +153,7 @@ export function openDb(path, { beforeCommit } = {}) {
       const haveIdx = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => r.name));
       // 指紋相同才算齊全：表名都在、但欄位是較早的開發中版本，不能走快速路徑
       if (DERIVED.every((t) => have.has(t)) && INDEXES.every((i) => haveIdx.has(i))
-        && storedFingerprint(db) === SCHEMA_FINGERPRINT) return db;
+        && sameFingerprints(storedFingerprints(db))) return db;
     }
     _hooks.beforeMigrate?.(db);
     db.exec('BEGIN IMMEDIATE');
@@ -150,16 +164,25 @@ export function openDb(path, { beforeCommit } = {}) {
     // 走同一條路，清空衍生資料表（含 applied）後照現在的結構重建，Store 再從操作紀錄整份重播。
     const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
     const sameVersion = ver === SCHEMA_VERSION;
-    const stale = !sameVersion || (hasTables && storedFingerprint(db) !== SCHEMA_FINGERPRINT);
-    if (stale && hasTables) {
+    const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null };
+    const staleSchema = !sameVersion || (hasTables && stored.schema !== SCHEMA_FINGERPRINT.schema);
+    // vectors：版本不同照舊清掉；版本相同時只有它自己的定義變了才清。沒記過指紋（null）就當成沒變，寧可留著。
+    const staleVectors = !sameVersion || (stored.vectors !== null && stored.vectors !== SCHEMA_FINGERPRINT.vectors);
+    const stale = staleSchema || staleVectors;
+    if (hasTables && staleSchema) {
       console.warn(sameVersion
         ? `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`
         : `資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
-      for (const t of DERIVED) db.exec(`DROP TABLE IF EXISTS ${t}`);
+      for (const t of DERIVED) if (t !== 'vectors') db.exec(`DROP TABLE IF EXISTS ${t}`);
+    }
+    if (hasTables && staleVectors) {
+      if (sameVersion) console.warn('向量表的定義與程式不同，清空向量表（向量要重新產生）');
+      db.exec('DROP TABLE IF EXISTS vectors');
     }
     db.exec(SCHEMA);
-    db.prepare("INSERT INTO meta(key, value) VALUES ('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-      .run(SCHEMA_FINGERPRINT);
+    const put = db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    put.run('schema', SCHEMA_FINGERPRINT.schema);
+    put.run('vectors', SCHEMA_FINGERPRINT.vectors);
     if (!sameVersion) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     if (stale) beforeCommit?.(db);
     db.exec('COMMIT');

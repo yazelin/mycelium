@@ -142,7 +142,7 @@ test('重播到一半當機（只套用了前幾筆）：下次開啟補完，�
 // ---- 同一個格式版本、開發中途加了表與欄位：靠結構指紋清空重建 ----
 // 格式 4 在發布前只升一次版本號，但每個任務都會加表。較早的開發版本開過的庫檔版本號相同、結構不同，
 // 只做 CREATE TABLE IF NOT EXISTS 補不了新欄位，applied 也不會清，新操作就不會重播。
-import { _hooks, SCHEMA_FINGERPRINT, NewerDbError } from '../../core/sqlite.mjs';
+import { _hooks, SCHEMA, SCHEMA_FINGERPRINT, schemaFingerprints, NewerDbError } from '../../core/sqlite.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
 
 // 做出「只有待決定衝突、還沒有時間點」那個開發版本開過的庫檔：
@@ -166,7 +166,7 @@ function makeEarlierDevFile() {
 }
 const fingerprint = (dbPath) => {
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  try { return db.prepare("SELECT value FROM meta WHERE key = 'schema'").get()?.value; } finally { db.close(); }
+  try { return Object.fromEntries(db.prepare('SELECT key, value FROM meta ORDER BY key').all().map((r) => [r.key, r.value])); } finally { db.close(); }
 };
 
 test('同版本、結構較舊的庫檔（較早的開發版本開過）：開啟時清空重建，新表新欄都在，操作整份重播', (t) => {
@@ -180,7 +180,7 @@ test('同版本、結構較舊的庫檔（較早的開發版本開過）：開�
   assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
   s.insertTimePoint('s1', { id: 'y', after: 'x' }); // 重建後照常寫入
   s.close();
-  assert.equal(fingerprint(cfg.dbPath), SCHEMA_FINGERPRINT);
+  assert.deepEqual(fingerprint(cfg.dbPath), SCHEMA_FINGERPRINT);
 });
 
 test('指紋相同：走快速路徑，不進建表交易、不清空、不警告', (t) => {
@@ -229,4 +229,72 @@ test('指紋不同但庫檔格式比程式新：照樣拒絕，不清空', (t) =
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM applied').get().n, ops.length);
   assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION + 1);
   db.close();
+});
+
+test('結構指紋：只改註解與空白不變；改衍生表的欄位只變 schema；改 vectors 的定義只變 vectors', () => {
+  const base = schemaFingerprints(SCHEMA);
+  assert.deepEqual(base, SCHEMA_FINGERPRINT);
+  const reformatted = SCHEMA.replace(/\n/g, '\n   \n').replace('CREATE TABLE IF NOT EXISTS spaces(', '-- 多一行註解；有分號也一樣\nCREATE  TABLE IF NOT EXISTS\tspaces(')
+    .replace(/--[^\n]*/g, (m) => `${m}（改過的註解）`);
+  assert.notEqual(reformatted, SCHEMA);
+  assert.deepEqual(schemaFingerprints(reformatted), base);
+  const column = schemaFingerprints(SCHEMA.replace('tp_incremental INTEGER DEFAULT 0', 'tp_incremental INTEGER DEFAULT 0, extra TEXT'));
+  assert.notEqual(column.schema, base.schema);
+  assert.equal(column.vectors, base.vectors);
+  const vec = schemaFingerprints(SCHEMA.replace('vec BLOB', 'vec BLOB, norm REAL'));
+  assert.equal(vec.schema, base.schema);
+  assert.notEqual(vec.vectors, base.vectors);
+});
+
+// 做一個正常的庫檔，放一列向量，再把庫檔記的某個指紋改掉（等於「程式那邊的建表文字變了」）。
+function storeWithVector(staleKey) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'upgrade-vec-'));
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir);
+  const ops = [...baseOps(), mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 })];
+  fs.writeFileSync(path.join(cfg.opsDir, 'a.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  openStore(cfg).close();
+  const db = new DatabaseSync(cfg.dbPath);
+  db.prepare('INSERT INTO vectors(ref_id, kind, model, dim, vec) VALUES (?,?,?,?,?)').run('e1', 'entity', '示範模型', 2, new Uint8Array([1, 2]));
+  // 記號：重建會清掉 applied 再重播，這一列（不在操作紀錄裡）就會不見
+  db.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run('marker-not-an-op', '0');
+  if (staleKey) db.prepare('UPDATE meta SET value = ? WHERE key = ?').run('0000000000000000', staleKey);
+  db.close();
+  return cfg;
+}
+const peek = (dbPath) => {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return { vectors: db.prepare('SELECT COUNT(*) AS n FROM vectors').get().n,
+      marker: !!db.prepare("SELECT 1 AS x FROM applied WHERE op_id = 'marker-not-an-op'").get(),
+      points: db.prepare("SELECT COUNT(*) AS n FROM time_points WHERE vacated = 0").get().n };
+  } finally { db.close(); }
+};
+
+test('衍生表的結構變了（schema 指紋不同）：清空重建，vectors 的列還在', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const cfg = storeWithVector('schema');
+  openDb(cfg.dbPath).close();
+  assert.deepEqual(peek(cfg.dbPath), { vectors: 1, marker: false, points: 0 }); // 衍生表清空了，向量還在
+  assert.deepEqual(fingerprint(cfg.dbPath), SCHEMA_FINGERPRINT);
+});
+
+test('vectors 的定義變了（vectors 指紋不同）：只清向量表，其他表不動', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const cfg = storeWithVector('vectors');
+  openDb(cfg.dbPath).close();
+  assert.deepEqual(peek(cfg.dbPath), { vectors: 0, marker: true, points: 12 });
+  assert.deepEqual(fingerprint(cfg.dbPath), SCHEMA_FINGERPRINT);
+});
+
+test('指紋都相同：向量與其他表都不動；格式版本不同時照舊連向量一起清', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const cfg = storeWithVector(null);
+  openDb(cfg.dbPath).close();
+  assert.deepEqual(peek(cfg.dbPath), { vectors: 1, marker: true, points: 12 });
+  const db = new DatabaseSync(cfg.dbPath);
+  db.exec('PRAGMA user_version = 3');
+  db.close();
+  openDb(cfg.dbPath).close();
+  assert.deepEqual(peek(cfg.dbPath), { vectors: 0, marker: false, points: 0 });
 });
