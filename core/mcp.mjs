@@ -76,9 +76,10 @@ export const TOOLS = [
   },
   {
     name: 'list_events',
-    description: `列出一條事實的失效與取代事件（依寫入先後），含被擱置、不採用的。status：active 生效、held 被擱置待決、ignored 不採用。`,
-    inputSchema: obj({ space, factId: S }, ['space', 'factId']),
-    run: (st, a) => st.listEvents(a.space, a.factId),
+    description: `列出一條事實的失效與取代事件（依寫入先後），含被擱置、不採用的。status：active 生效、held 被擱置待決、ignored 不採用。`
+      + `事件指向看不到的事實時 byFact 是 null、hidden 為 true；事實本身看不到就回空清單。${AUD_READ}`,
+    inputSchema: obj({ space, factId: S, audiences }, ['space', 'factId', 'audiences']),
+    run: (st, a) => st.listEvents(a.space, a.factId, a),
   },
   {
     name: 'merge_entities',

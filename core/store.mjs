@@ -973,12 +973,6 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     // 一條事實的事件（失效、取代；依寫入先後）。只列 id 與時間，不帶事實的內容。
-    listEvents(space, factId) {
-      if (!get('SELECT 1 AS x FROM spaces WHERE id = ?', space ?? null)) throw new Error(`找不到空間：${space}`);
-      return all_('SELECT * FROM fact_events WHERE space = ? AND fact_id = ? ORDER BY hlc, id', space, factId ?? null)
-        .map((e) => ({ eventId: e.id, kind: e.kind, at: e.at, byFact: e.by_fact, work: e.work, status: e.status, opId: e.op_id }));
-    },
-
     mergeEntities(space, fromId, toId, reason) {
       if (fromId === toId) throw new Error('不能把人物併到自己');
       for (const id of [fromId, toId]) {

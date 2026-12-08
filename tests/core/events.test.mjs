@@ -247,7 +247,7 @@ test('listEvents：列出一條事實的失效與取代事件（依寫入先後�
   const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2' }).factId;
   s.invalidate('s1', f, 't9');
   const { factId: g } = s.supersede('s1', f, { ...W, at: 't6', objectText: '山上' });
-  const evs = s.listEvents('s1', f);
+  const evs = s.listEvents('s1', f, { audiences: ['public'] });
   assert.deepEqual(evs.map((e) => [e.kind, e.at, e.byFact, e.status]), [['end', 't9', null, 'active'], ['supersede', 't6', g, 'active']]);
   assert.ok(evs.every((e) => typeof e.eventId === 'string' && typeof e.opId === 'string'));
   assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(f).valid_to, 't6');
@@ -643,4 +643,24 @@ test('第二輪 I2：cacheProblems 抓得到涉及版本 2 事件的事實，own
   const bad = JSON.parse(JSON.stringify(d));
   bad.spaces[0].chapters_json = JSON.stringify(JSON.parse(bad.spaces[0].chapters_json).filter((c) => c !== 't8'));
   assert.ok(cacheProblems(bad).some((p) => /own_valid_to.+t8.+不在清單/.test(p)), JSON.stringify(cacheProblems(bad)));
+});
+
+// ---- 第二輪 I3：list_events 照可見範圍 ----
+test('第二輪 I3：listEvents 要帶 audiences；事件指向看不到的事實時 byFact 清成 null 並標 hidden；對象看不到就整串不列', () => {
+  const secret = mkOp('remember', { factId: 'secret-id', subjectId: 'e1', predicate: '住在', objectText: '密室', validFrom: 't4', audience: 'person:e1' }, 11);
+  const priv = mkOp('remember', { factId: 'p0', subjectId: 'e1', predicate: '喜歡', objectText: '甜點', validFrom: 't0', audience: 'person:e1' }, 12);
+  const ops = [...baseOps(), f0, secret, priv, mkOp('invalidate', { factId: 'f0', at: 't4', by: 'secret-id' }, 20),
+    mkOp('invalidate', { factId: 'p0', at: 't6' }, 21), sup('fa', '山上', 't2', 22, 'A', { oldFactId: 'f0' }), sup('fb', '船上', 't1', 23, 'B')];
+  const s = storeWithOps(ops);
+  assert.throws(() => s.listEvents('s1', 'f0'), /audiences|可見範圍/);
+  const pub = s.listEvents('s1', 'f0', { audiences: ['public'] });
+  assert.ok(!JSON.stringify(pub).includes('secret-id'), JSON.stringify(pub));
+  assert.deepEqual(pub.map((e) => [e.kind, e.at, e.byFact, e.hidden ?? false, e.status]),
+    [['end', 't4', null, true, 'active'], ['supersede', 't2', 'fa', false, 'active'], ['supersede', 't1', null, true, 'held']]);
+  const me = s.listEvents('s1', 'f0', { audiences: ['public', 'person:e1'] });
+  assert.deepEqual(me.map((e) => e.byFact), ['secret-id', 'fa', null]); // fb 是 held，誰都看不到
+  assert.deepEqual(s.listEvents('s1', 'p0', { audiences: ['public'] }), []);
+  assert.equal(s.listEvents('s1', 'p0', { audiences: ['person:e1'] }).length, 1);
+  assert.deepEqual(s.listEvents('s1', 'fb', { audiences: ['public'] }), []);
+  s.close();
 });

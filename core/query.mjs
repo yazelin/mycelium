@@ -389,6 +389,25 @@ export function getUnit(store, space, unitId, { at, audiences, work } = {}) {
   return { unit, present, facts };
 }
 
+// 一條事實的失效與取代事件（依寫入先後）。第二輪 I3：跟查事實同一套可見範圍規則——
+//   audiences 必填；對象事實不存在、不生效或看不到，整串不列（回空陣列）；
+//   事件的 byFact 指向看不到、不生效或不存在的事實時，那一欄清成 null 並標 hidden: true（不回那個 id）。
+//   事件本身沒有自己的可見範圍標籤，跟著對象事實。
+export function listEvents(store, space, factId, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'listEvents');
+  const f = typeof factId === 'string' ? get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', factId, space) : null;
+  if (!f || !live(f) || !isVisible(f)) return [];
+  return all(store, 'SELECT * FROM fact_events WHERE space = ? AND fact_id = ? ORDER BY hlc, id', space, f.id).map((e) => {
+    const out = { eventId: e.id, kind: e.kind, at: e.at, byFact: e.by_fact, work: e.work, status: e.status, opId: e.op_id };
+    if (e.by_fact != null) {
+      const g = get(store, 'SELECT audience, status FROM facts WHERE id = ? AND space = ?', e.by_fact, space);
+      if (!g || !live(g) || !isVisible(g)) { out.byFact = null; out.hidden = true; }
+    }
+    return out;
+  });
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -397,5 +416,6 @@ export function attachQueries(store) {
   store.timeline = (space, opts) => timeline(memoized(store), space, opts);
   store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
   store.getUnit = (space, id, opts) => getUnit(memoized(store), space, id, opts);
+  store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
   return store;
 }

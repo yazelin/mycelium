@@ -75,7 +75,7 @@ const READ_CALLS = (i) => ({
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
   getUnit: (s) => s.getUnit('demo', '作品', {}),
-  listEvents: (s) => s.listEvents('demo', i.fact),
+  listEvents: (s) => s.listEvents('demo', i.fact, { audiences: ['public'] }),
   recall: (s) => s.recall('demo', {}),
   getEntity: (s) => s.getEntity('demo', i.a, {}),
   search: (s) => s.search('demo', '林小雨', {}),
