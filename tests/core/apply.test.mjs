@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../../core/sqlite.mjs';
-import { applyOp, compareOps } from '../../core/apply.mjs';
+import { applyOp, compareOps, UnsupportedOpError } from '../../core/apply.mjs';
 
 let n = 0;
 const hl = (k) => `${String(1000 + k).padStart(13, '0')}-0000-A`;
@@ -129,6 +129,12 @@ test('未知類型與失敗時整體回滾', () => {
   const db = setup();
   const before = count(db);
   assert.throws(() => applyOp(db, op('nope', {})), /未知的操作類型/);
+  const ce = () => op('create_entity', { entityId: 'z', type: 'person', name: '甲' });
+  assert.throws(() => applyOp(db, op('nope', {})), UnsupportedOpError);
+  assert.throws(() => applyOp(db, { ...ce(), v: 2 }), UnsupportedOpError);
+  assert.throws(() => applyOp(db, { ...ce(), v: 0 }), (e) => !(e instanceof UnsupportedOpError));
+  assert.throws(() => applyOp(db, { ...ce(), v: '1' }), (e) => !(e instanceof UnsupportedOpError));
+  assert.throws(() => applyOp(db, { ...ce(), v: 1.5 }), (e) => !(e instanceof UnsupportedOpError));
   assert.throws(() => applyOp(db, op('remember', { factId: 'f9', subjectId: 'e1', predicate: 'p', validFrom: '一', audience: 'x:y', author: 'a' })), /未知的可見範圍/);
   assert.deepEqual(count(db), before);
 });

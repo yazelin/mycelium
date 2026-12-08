@@ -3,8 +3,8 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps } from './apply.mjs';
-import { OpLog, loadDevice } from './oplog.mjs';
+import { applyOp, compareOps, UnsupportedOpError } from './apply.mjs';
+import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 
@@ -45,12 +45,18 @@ export function rebuildAll(db, ops) {
   }
 }
 
-// 重播用：套用失敗（舊版程式或別台寫進的壞操作）就略過並 warn，記進 applied 免得每次重開都重試。
+// 重播用：套用失敗（別台寫進的壞操作）就略過並 warn，記進 applied 免得每次重開都重試。
 // 每台裝置都略過同一筆，結果一致。
+// 例外：程式看不懂的操作（格式版本太新、類型不認得）一律停下往外丟，不略過、不記 applied；
+// 升級程式後就會補套。
 export function replayOp(db, op) {
   try {
     applyOp(db, op);
   } catch (e) {
+    if (e instanceof UnsupportedOpError) {
+      const where = opSource(op);
+      throw where && !e.where ? new UnsupportedOpError(op, e.reason, where) : e;
+    }
     console.warn(`略過無法套用的操作 ${op?.id}（${op?.type}）：${e.message}`);
     if (op?.id != null) {
       db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(String(op.id), op.hlc ?? null);

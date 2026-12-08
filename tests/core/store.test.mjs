@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openStore, rebuildAll } from '../../core/store.mjs';
+import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
+import { UnsupportedOpError } from '../../core/apply.mjs';
+import { rebuild } from '../../core/sync.mjs';
 import { openDb } from '../../core/sqlite.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
@@ -481,4 +483,110 @@ test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢�
   assert.match(plan("SELECT * FROM facts WHERE subject_id = 'x'"), /USING INDEX/);
   assert.match(plan("SELECT * FROM episodes WHERE space = 'x'"), /USING INDEX/);
   s.close();
+});
+
+for (const [label, patch] of [['格式版本過高', { v: 2, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
+  test(`看不懂的操作（${label}）：開啟失敗、沒記成已處理、拿掉後可開`, () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    const { a } = seed(s);
+    s.close();
+    const alien = { id: '01ALIEN', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', space: SP,
+      data: { entityId: 'n1', type: 'person', name: '甲' }, ...patch };
+    const file = path.join(cfg.opsDir, 'other-ZZZ.jsonl');
+    fs.writeFileSync(file, JSON.stringify(alien) + '\n');
+    assert.throws(() => openStore(cfg), (e) => e instanceof UnsupportedOpError && /請升級 mycelium/.test(e.message) && e.opId === '01ALIEN');
+    const db = openDb(cfg.dbPath);
+    assert.equal(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01ALIEN'), undefined);
+    assert.equal(db.prepare('SELECT name FROM entities WHERE id = ?').get(a).name, '林小雨');
+    db.close();
+    fs.rmSync(file);
+    const s2 = openStore(cfg);
+    assert.equal(s2.listSpaces().length, 1);
+    s2.close();
+  });
+}
+
+test('看不懂的操作排在已套用的操作之前（走重建路徑）：一樣丟錯，舊資料保留', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  seed(s);
+  s.close();
+  const alien = { id: '00EARLY', dev: 'ZZZ', hlc: '0000000000001-0000-ZZZ', type: 'nope', space: SP, data: {} };
+  fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
+  assert.throws(() => openStore(cfg), UnsupportedOpError);
+  const db = openDb(cfg.dbPath);
+  assert.equal(db.prepare('SELECT count(*) c FROM entities').get().c, 2);
+  db.close();
+});
+
+// 混有看不懂操作的操作檔：開啟（補套）、已開啟後補套（同步後）、整份重建三條路徑，
+// 要停在同一筆、丟同一種錯、訊息指出檔名與行號，且那筆不進 applied；它之前的操作照常生效。
+test('混有看不懂的操作：三條路徑停在同一處、同一種錯，之前的操作生效、那筆不記成已處理', () => {
+  const mk = () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    s.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+    s.close();
+    // 甲（hlc 較早，應生效）、丙（看不懂，v 太新）、丁（排在丙之後，不應被套用）
+    const ok = (id, hlc, entityId, name) => ({ id, dev: 'ZZZ', hlc, type: 'create_entity', space: SP, data: { entityId, type: 'person', name } });
+    const ops = [
+      ok('01JIA', '9999999999001-0000-ZZZ', 'jia', '甲'),
+      { ...ok('01BING', '9999999999002-0000-ZZZ', 'bing', '丙'), v: 99 },
+      ok('01DING', '9999999999003-0000-ZZZ', 'ding', '丁'),
+    ];
+    const file = path.join(cfg.opsDir, 'other-ZZZ.jsonl');
+    fs.writeFileSync(file, ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+    return cfg;
+  };
+  const check = (e) => {
+    assert.ok(e instanceof UnsupportedOpError);
+    assert.equal(e.opId, '01BING');
+    assert.match(e.message, /other-ZZZ\.jsonl 第 2 行/);
+    assert.match(e.message, /格式版本 99/);
+    assert.match(e.message, /升級/);
+    return true;
+  };
+  const state = (cfg) => {
+    const db = openDb(cfg.dbPath);
+    const r = {
+      ids: db.prepare('SELECT op_id FROM applied WHERE op_id IN (\'01JIA\', \'01BING\', \'01DING\') ORDER BY op_id').all().map((x) => x.op_id),
+      names: db.prepare('SELECT name FROM entities ORDER BY name').all().map((x) => x.name),
+    };
+    db.close();
+    return r;
+  };
+  // 路徑一：開啟時補套
+  const c1 = mk();
+  assert.throws(() => openStore(c1), check);
+  assert.deepEqual(state(c1), { ids: ['01JIA'], names: ['甲'] });
+  // 路徑二：已開啟的 Store 在別處（同步）寫入新操作檔後補套
+  const c2 = mkdirs();
+  const s2 = openStore(c2);
+  s2.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+  const lines = fs.readFileSync(path.join(c1.opsDir, 'other-ZZZ.jsonl'), 'utf8');
+  fs.writeFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), lines);
+  assert.throws(() => catchUp(s2), check);
+  assert.deepEqual(state({ dbPath: c2.dbPath }), { ids: ['01JIA'], names: ['甲'] });
+  s2.close();
+  // 路徑三：整份重建（回滾，舊資料保留，同一種錯）
+  const c3 = mkdirs();
+  const s3 = openStore(c3);
+  s3.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+  fs.writeFileSync(path.join(c3.opsDir, 'other-ZZZ.jsonl'), lines);
+  assert.throws(() => rebuild(s3), check);
+  assert.equal(s3.db.prepare('SELECT count(*) c FROM spaces').get().c, 1);
+  assert.equal(s3.db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01BING'), undefined);
+  s3.close();
+});
+
+test('格式 3 的舊操作（沒有 v 欄）與 v = 1 行為相同', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  seed(s);
+  s.close();
+  fs.rmSync(cfg.dbPath);
+  const s2 = openStore(cfg); // 整份重建
+  assert.equal(s2.listSpaces().length, 1);
+  s2.close();
 });
