@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openDb } from '../../core/sqlite.mjs';
+import { openDb, DatabaseSync } from '../../core/sqlite.mjs';
 import { applyOp, HANDLERS, OP_VERSION, UnsupportedOpError } from '../../core/apply.mjs';
 import { holdOp, RESOLVERS, opVersion, V2_FIELDS } from '../../core/registry.mjs';
 import { openStore } from '../../core/store.mjs';
@@ -151,9 +151,11 @@ test('Review Focus 1（時間點）：格式 3 的資料庫把 insert_time_point
   s.close();
 });
 
-test('Review Focus 1 對照：版本號沒變時 applied 說已處理，補不回來（證明是版本升級讓它補回）', (t) => {
+// 對照組要「表都在、版本與結構指紋都沒變」：少一張衍生表現在會整個清空重播（見 upgrade.test.mjs），
+// 所以這裡不經 openDb，直接把表補回去。
+test('Review Focus 1 對照：版本號沒變、表都在時 applied 說已處理，補不回來（證明是版本升級讓它補回）', (t) => {
   const { cfg } = oldProgramSkipped(t, 4);
-  const db = openDb(cfg.dbPath);
+  const db = new DatabaseSync(cfg.dbPath);
   db.exec(`CREATE TABLE IF NOT EXISTS conflicts(id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT,
     against TEXT, detail TEXT, status TEXT, resolution TEXT, hlc TEXT)`);
   db.close();

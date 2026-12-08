@@ -467,34 +467,97 @@ test('日期軸或不存在的空間收到時間點操作：資料有誤，略�
   assert.ok(warn.mock.callCount() >= 2);
 });
 
+// ---- 節點識別換了、位置沒被別人改：移動不該被擱置 ----
+// 兩個 Store 各自一個操作資料夾（兩台裝置），先共用同一份建立空間的操作，再各寫各的，最後把操作合在一起重播。
+// 兩台的 hlc 都取系統時鐘：要讓下一筆確定排在前面幾筆之後，中間隔幾毫秒。
+const tick = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3);
+function twoDevices(chapters) {
+  const a = openStore(mkdirs());
+  a.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters });
+  const cfgB = mkdirs();
+  fs.mkdirSync(cfgB.opsDir, { recursive: true });
+  for (const f of a.oplog.files()) fs.copyFileSync(path.join(a.oplog.dir, f), path.join(cfgB.opsDir, f));
+  const b = openStore(cfgB);
+  tick();
+  const merged = () => [...new Map([...a.oplog.readAll(), ...b.oplog.readAll()].map((o) => [o.id, o])).values()];
+  return { a, b, merged, close: () => { a.close(); b.close(); } };
+}
+
+test('Store：兩台各自插入內容相同的同一個點，之後其中一台移動它，合併後移動生效（不論哪一台的插入排在前）', () => {
+  for (const mover of ['a', 'b']) {
+    const d = twoDevices(['a', 'b', 'c']);
+    d.a.insertTimePoint('s1', { id: 'x', after: 'a' });
+    d.b.insertTimePoint('s1', { id: 'x', after: 'a' });
+    tick();
+    d[mover].moveTimePoint('s1', 'x', { after: 'c' });
+    const ops = d.merged();
+    assert.equal(ops.filter((o) => o.type === 'insert_time_point').length, 2);
+    const dump = assertThreeWay(ops, { late: [ops.at(-1).id] });
+    assert.deepEqual(list(dump), ['a', 'b', 'c', 'x']);
+    assert.deepEqual(dump.conflicts, []);
+    d.close();
+  }
+});
+
+test('Store：一台重送內容相同的整份清單，另一台沒看到就移動其中一個點，合併後移動生效', () => {
+  const d = twoDevices(['a', 'x', 'b', 'c']);
+  d.a.setChapters('s1', ['a', 'x', 'b', 'c']);
+  assert.equal(d.a.oplog.readAll().filter((o) => o.type === 'set_chapters').length, 1);
+  tick();
+  d.b.moveTimePoint('s1', 'x', { after: 'c' });
+  const ops = d.merged();
+  const dump = assertThreeWay(ops, { late: [ops.find((o) => o.type === 'set_chapters').id] });
+  assert.deepEqual(list(dump), ['a', 'b', 'c', 'x']);
+  assert.deepEqual(dump.conflicts, []);
+  d.close();
+});
+
+test('兩台各自插入相同的點之後各自移動它：後到的移動照樣擱置（別名不會放行真正的並行移動）', () => {
+  const base = ab(['a', 'b', 'c']);
+  const ops = [...base, ins('x', 'a', 10, 'A'), ins('x', 'a', 10, 'B'),
+    mv('x', 'b', 'op-A-0010:0', 11, 'A'), mv('x', 'c', 'op-B-0010:0', 12, 'B')];
+  const dump = assertThreeWay(ops, { late: [ops.at(-2).id] });
+  assert.deepEqual(list(dump), ['a', 'b', 'x', 'c']);
+  assert.deepEqual(dump.conflicts.map((c) => [c.id, c.kind, c.against]), [['op-B-0012', 'time_point_moved', 'op-A-0011']]);
+  assert.deepEqual(dump.tp_alias.map((r) => [r.alias, r.node]), [['op-B-0010:0', 'op-A-0010:0']]); // 別名還在，但指的是已經空出來的舊節點
+});
+
 // ---- 引用排在移除或移動之後（這一輪不修，留給 Task 6、7）----
 test('timeRefProblem：引用的點不在清單、或區間倒置，回傳說明；日期軸與空值不管', () => {
   const db = openDb(':memory:');
   for (const o of [...ab(['a', 'b', 'c']), ins('x', 'a', 10), rm('b', 11),
     mkOp('create_space', { name: '社群', kind: 'social', timeAxis: 'date' }, 12, { space: 'soc' })]) applyOp(db, o);
   assert.equal(timeRefProblem(db, 's1', { points: ['a', 'x', null, ''], intervals: [['a', 'c'], ['x', 'x'], ['a', null]] }), null);
-  assert.match(timeRefProblem(db, 's1', { points: ['b'] }), /不在清單裡：b/);
-  assert.match(timeRefProblem(db, 's1', { intervals: [['a', 'b']] }), /不在清單裡：b/);
-  assert.match(timeRefProblem(db, 's1', { intervals: [['c', 'x']] }), /晚於/);
+  assert.deepEqual(timeRefProblem(db, 's1', { points: ['b'] }), { problem: 'missing', detail: '引用的時間點不在清單裡：b' });
+  assert.equal(timeRefProblem(db, 's1', { intervals: [['a', 'b']] }).problem, 'missing');
+  const inv = timeRefProblem(db, 's1', { intervals: [['c', 'x']] });
+  assert.equal(inv.problem, 'inverted');
+  assert.match(inv.detail, /晚於/);
   assert.equal(timeRefProblem(db, 'soc', { points: ['2026-01-01'], intervals: [['2026-02-01', '2026-01-01']] }), null);
   assert.equal(timeRefProblem(db, 'nope', { points: ['a'] }), null);
   db.close();
 });
 
-// 缺口：一台移除（或移動）時間點，另一台並行寫了引用它的事實，而且排在後面。
+// 缺口（時間引用缺口未修，延後到 Task 6、7）：一台移除（或移動）時間點，另一台並行寫了引用它的事實，而且排在後面。
 // 舊格式的 remember、log_episode、invalidate 在套用層不檢查時間，改它們會動到舊操作的重播結果，所以這一輪不修。
 // 等 Task 6（引用種類，版本 2 的 remember）與 Task 7（版本 2 的 supersede、事件表）：
-// 版本 2 的引用操作在套用層呼叫 timeRefProblem，有問題就 holdOp（種類 time_point_violation）。那時把 skip 拿掉。
-test('版本 2 的引用操作：引用的點已被另一台移除、或移動後區間倒置，擱置成衝突', { skip: '等 Task 6、7：版本 2 的引用操作在套用層檢查時間引用' }, () => {
-  const v2fact = (factId, validFrom, validTo, k, dev) => mkOp('remember',
-    { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom, validTo, audience: 'public' }, k, { dev, v: 2 });
+// 版本 2 的引用操作在套用層呼叫 timeRefProblem。那時把 skip 拿掉。
+const v2fact = (factId, validFrom, validTo, k, dev) => mkOp('remember',
+  { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom, validTo, audience: 'public' }, k, { dev, v: 2 });
+// 設計 5.9「引用的對象不存在：套用層整筆略過」：不寫入事實，也不產生衝突。
+test('版本 2 的引用操作：引用的點已被另一台移除，整筆略過（設計 5.9）', { skip: '等 Task 6、7：版本 2 的引用操作在套用層檢查時間引用' }, (t) => {
+  t.mock.method(console, 'warn', () => {});
   const gone = [...ab(['a', 'x', 'b', 'c']), rm('x', 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
   const d1 = assertThreeWay(gone, { late: [gone.at(-2).id] });
-  assert.deepEqual(kinds(d1), [['time_point_violation', 'pending']]);
   assert.deepEqual(d1.facts, []);
+  assert.deepEqual(d1.conflicts, []);
+  assert.deepEqual(list(d1), ['a', 'b', 'c']);
+});
+// 5.9 沒有規定：引用的點都在，但另一台的移動排在前面，讓這筆事實的區間變成開始晚於結束。
+// 略過、擱置成衝突、還是照寫，等作者決定；決定之後在這裡補上預期。
+test('版本 2 的引用操作：另一台移動之後區間倒置（設計 5.9 沒寫，等作者決定）', { skip: '設計 5.9 沒有規定，等作者決定' }, () => {
   const moved = [...ab(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
-  const d2 = assertThreeWay(moved, { late: [moved.at(-2).id] });
-  assert.deepEqual(kinds(d2), [['time_point_violation', 'pending']]);
+  assertThreeWay(moved, { late: [moved.at(-2).id] });
 });
 
 // ---- 登記表與排名 ----

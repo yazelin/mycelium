@@ -5,7 +5,18 @@
 //  - 清單順序不用堆疊走訪，改成替每個節點算出「從根到它的鍵路徑」再整批排序
 //    （路徑逐段比，鍵較大的在前；一條是另一條的開頭時，短的在前）。
 //  - 沒有「新節點最晚就直接接在錨點後」的捷徑，每次都重排。
-//  - 引用、衝突都記在模型自己的陣列與 Map 裡。
+//  - 引用、衝突、被蓋掉的 label 都記在模型自己的陣列與 Map 裡。
+//
+// 「兩台各自移動同一點，後到者擱置」怎麼判（設計 5.1 的文字加上 2026-12-08 的裁定）：
+//  每個點記著「目前這個位置算是哪些操作擺的」（names，元素是「操作 id:清單內序號」）。
+//   - 插入建立一個點：只有那筆插入。
+//   - 另一台插入同一個 id、label 與 after 都相同：視為同一筆（5.1），那筆插入也算進來；
+//     但這個點在建立之後被移動過的話不算（現在的位置是移動擺的，不是那筆插入）。
+//   - 移動（含作者選了改採後到者而重跑的插入）：只剩那筆移動。
+//   - 整份清單覆寫：前一項跟原本一樣的點，位置沒被改，這份清單只是再確認一次，算進來；前一項不同的點只剩這份清單。
+//   - 用過增量操作之後生效的整份清單：現有的點順序沒變，同樣只是再確認，算進來。
+//   - 移除後再插入是新的一個點，從頭算。
+//  移動操作帶著寫入當下那個點是哪筆操作擺的（fromNode）；它不在目前的 names 裡，就表示寫的人沒看到目前這次擺放，擱置。
 const CHOICES = ['keep_first', 'take_second', 'keep_both'];
 const TP = ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point'];
 
@@ -22,7 +33,7 @@ export const sortOps = (ops) => ops.slice().sort((a, b) => {
 });
 
 export function newState() {
-  return { spaces: new Map(), conflicts: new Map(), facts: new Map(), episodes: new Map() };
+  return { spaces: new Map(), conflicts: new Map(), facts: new Map(), episodes: new Map(), overwrites: [] };
 }
 
 const keyOf = (op, idx) => [String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx];
@@ -80,15 +91,20 @@ function hold(st, op, kind, against = null) {
 
 function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }) {
   const node = `${op.id}:${idx}`;
-  sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false });
+  sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false, names: new Set([node]), moved: false });
   return node;
 }
 
-function setLabel(n, op, label) {
+// 5.9：label 較晚者勝，同 hlc 比字串；兩個不同的值相爭時，輸的那個（被蓋掉的值）記進 overwrites。
+function setLabel(st, n, op, label) {
+  const first = n.labelHlc == null;
   let wins;
-  if (n.labelHlc == null) wins = true;
+  if (first) wins = true;
   else if (op.hlc !== n.labelHlc) wins = op.hlc > n.labelHlc;
   else wins = String(label ?? '') > String(n.label ?? '');
+  if (!first && n.label !== label) {
+    st.overwrites.push({ point: n.id, lost: wins ? n.label : label, kept: wins ? label : n.label, hlc: op.hlc ?? null });
+  }
   if (wins) { n.label = label; n.labelHlc = op.hlc; }
 }
 
@@ -125,10 +141,19 @@ function applyList(st, op, items) {
       if (order(sp).some((id) => !keep.has(id) && refs(st, space, id) > 0)) return hold(st, op, 'time_list_overwrite');
     }
     if (!sp) { sp = { name: null, kind: null, axis: null, inc: false, raw: null, nodes: new Map() }; st.spaces.set(space, sp); }
+    // 覆寫前每個點的前一項，以及它的位置算是誰擺的
+    const was = new Map();
+    order(sp).forEach((id, i, ids) => { const n = live(sp, id); was.set(id, { before: i ? ids[i - 1] : null, names: n.names, moved: n.moved }); });
     sp.nodes = new Map();
     let prev = null;
     points.forEach((p, i) => {
       const node = addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev?.node ?? null, afterId: prev?.id ?? null });
+      const old = was.get(p.id);
+      if (old && old.before === (prev?.id ?? null)) { // 位置沒被這份清單改掉
+        const n = sp.nodes.get(node);
+        for (const x of old.names) n.names.add(x);
+        n.moved = old.moved;
+      }
       prev = { node, id: p.id };
     });
     sp.raw = regular ? points.map((p) => p.id) : items;
@@ -141,7 +166,12 @@ function applyList(st, op, items) {
   for (let i = 1; i < cur.length; i++) if (pos.get(cur[i]) < pos.get(cur[i - 1])) return hold(st, op, 'time_list_overwrite');
   const have = new Set(cur);
   points.forEach((p, i) => {
-    if (have.has(p.id)) { if (p.explicit) setLabel(live(sp, p.id), op, p.label); return; }
+    if (have.has(p.id)) {
+      const n = live(sp, p.id);
+      n.names.add(`${op.id}:${i}`); // 順序沒變：這份清單再確認了一次它的位置
+      if (p.explicit) setLabel(st, n, op, p.label);
+      return;
+    }
     const prev = i > 0 ? points[i - 1].id : null;
     addNode(sp, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev == null ? null : live(sp, prev).node, afterId: prev });
   });
@@ -168,6 +198,7 @@ function relocate(st, op, sp, n, after) {
   const { id, label, labelHlc } = n;
   n.vacated = true; n.id = null;
   const node = addNode(sp, op, 0, { id, label, labelHlc, parent, afterId: after });
+  sp.nodes.get(node).moved = true;
   if (invertedBy(st, op.space ?? null, order(sp), id)) {
     sp.nodes.delete(node);
     n.vacated = false; n.id = id;
@@ -186,10 +217,13 @@ function insert(st, op, retry) {
   if (after === id) skip('排在自己之後');
   const cur = live(sp, id);
   if (cur) {
-    if (cur.label === label && cur.afterId === after) return finish(sp);
+    if (cur.label === label && cur.afterId === after) { // 視為同一筆
+      if (!cur.moved) cur.names.add(`${op.id}:0`);
+      return finish(sp);
+    }
     if (!retry) return hold(st, op, 'time_point_clash', cur.key[2]);
     if (cur.afterId !== after && relocate(st, op, sp, cur, after) === 'held') return 'held';
-    setLabel(live(sp, id), op, label);
+    setLabel(st, live(sp, id), op, label);
     return finish(sp);
   }
   let parent = null;
@@ -209,7 +243,7 @@ function update(st, op) {
   if (typeof d.label !== 'string') skip('label 不合法');
   const n = live(sp, id);
   if (!n) return hold(st, op, 'time_point_violation');
-  setLabel(n, op, d.label);
+  setLabel(st, n, op, d.label);
   return finish(sp);
 }
 
@@ -221,7 +255,8 @@ function move(st, op, retry) {
   if (after === id) skip('排在自己之後');
   const n = live(sp, id);
   if (!n) return hold(st, op, 'time_point_violation');
-  if (!retry && d.fromNode !== n.node) return hold(st, op, 'time_point_moved', n.key[2]);
+  // 寫的人看到的那次擺放，不算在目前這個位置的擺放裡：另一台動過它
+  if (!retry && !n.names.has(d.fromNode)) return hold(st, op, 'time_point_moved', n.key[2]);
   if (relocate(st, op, sp, n, after) === 'held') return 'held';
   return finish(sp);
 }
@@ -268,7 +303,33 @@ function run(st, op, retry = false) {
     case 'remove_time_point': return remove(st, op);
     case 'remember':
       if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
+      // 被取代的舊事實：還沒有失效點的，失效點設成新事實的生效點
+      for (const old of d.supersedes ?? []) {
+        const f = st.facts.get(old);
+        if (f && (f.to == null || f.to === '')) f.to = d.validFrom ?? null;
+      }
       return 'applied';
+    case 'invalidate': {
+      // 舊格式的失效：事實不存在就沒事；已有失效點而且不晚於這次的，不動；否則失效點改成這次的。
+      // 章節軸比先後要兩個點都在清單裡，不在就是資料有誤（整筆略過）。
+      const f = st.facts.get(d.factId);
+      if (!f) return 'applied';
+      if (f.to != null && f.to !== '') {
+        const sp = st.spaces.get(f.space);
+        let a = f.to;
+        let b = d.at;
+        if (sp?.axis === 'chapter') {
+          const list = Array.isArray(sp.raw) ? sp.raw : [];
+          a = list.indexOf(a);
+          b = list.indexOf(b);
+          if (a < 0 || b < 0) skip('失效點不在清單裡');
+        }
+        if (!(a > b)) return 'applied';
+      }
+      f.to = d.at ?? null;
+      f.byInvalidate = true; // 統計用
+      return 'applied';
+    }
     case 'log_episode':
       if (!st.episodes.has(d.episodeId)) st.episodes.set(d.episodeId, { space: op.space ?? null, at: d.at ?? null });
       return 'applied';
@@ -307,6 +368,13 @@ export function replay(ops) {
   return st;
 }
 
+// 統計用：這個點目前的節點識別，以及另外還有哪些識別算是同一次擺放
+export function placement(st, space, id) {
+  const sp = st.spaces.get(space);
+  const n = sp ? live(sp, id) : null;
+  return n ? { node: n.node, names: n.names } : null;
+}
+
 export const isTimePointOp = (type) => TP.includes(type);
 
 // 模型的狀態攤平成可以跟實作逐項比的樣子
@@ -317,7 +385,9 @@ export function view(st, space) {
     inc: sp ? (sp.inc ? 1 : 0) : undefined,
     order: order(sp),
     nodes: sp ? [...sp.nodes.values()].filter((n) => !n.vacated)
-      .map((n) => ({ id: n.id, node: n.node, label: n.label, after: n.afterId })).sort((a, b) => (a.id < b.id ? -1 : 1)) : [],
+      .map((n) => ({ id: n.id, node: n.node, label: n.label, after: n.afterId, moved: n.moved ? 1 : 0, names: [...n.names].filter((x) => x !== n.node).sort() }))
+      .sort((a, b) => (a.id < b.id ? -1 : 1)) : [],
+    overwrites: st.overwrites.map((o) => JSON.stringify([o.point, o.lost, o.kept, o.hlc])).sort(),
     conflicts: [...st.conflicts.entries()].map(([id, c]) => ({ id, kind: c.kind, status: c.status, against: c.against }))
       .sort((a, b) => (a.id < b.id ? -1 : 1)),
   };

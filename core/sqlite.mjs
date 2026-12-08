@@ -19,13 +19,16 @@ try {
 // 共用已載入（且壓掉警告）的 DatabaseSync，讓其他模組（如網路）不必重複這段載入。
 export { DatabaseSync };
 
-export const SCHEMA = `
+// 建表文字分兩段：操作衍生的表（清空後可從操作紀錄重播）一段，vectors 一段。兩段各算各的結構指紋。
+export const SCHEMA_DERIVED = `
 CREATE TABLE IF NOT EXISTS spaces(
   id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT, tp_incremental INTEGER DEFAULT 0);
 -- 故事時間點：一列是清單裡的一個位置（節點）。清單順序由節點樹前序走訪算出，見 timepoints.mjs。
 CREATE TABLE IF NOT EXISTS time_points(
   node TEXT PRIMARY KEY, space TEXT, id TEXT, label TEXT, label_hlc TEXT, after_node TEXT, after_id TEXT,
-  c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0);
+  c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0, moved INTEGER DEFAULT 0);
+-- 節點的別名：alias 這個節點識別指的位置，現在由 node 這個節點代表（相同的插入合併、整份清單沒有動到的點）。見 timepoints.mjs。
+CREATE TABLE IF NOT EXISTS tp_alias(alias TEXT PRIMARY KEY, space TEXT, node TEXT);
 CREATE TABLE IF NOT EXISTS entities(
   id TEXT PRIMARY KEY, space TEXT, type TEXT, name TEXT, summary TEXT, merged_into TEXT,
   name_hlc TEXT, summary_hlc TEXT, created_hlc TEXT);
@@ -52,8 +55,6 @@ CREATE TABLE IF NOT EXISTS conflicts(
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
 -- 庫檔自己的紀錄（不是操作衍生的內容）：schema、vectors 兩列，記建表當時的結構指紋。
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS vectors(
-  ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   kind UNINDEXED, ref_id UNINDEXED, space UNINDEXED, text, tokenize='trigram');
 -- fts 的 kind、ref_id 沒有索引：用這張對照表記每筆紀錄在 fts 的 rowid，改寫時直接用 rowid 刪，不必掃整張全文表。
@@ -67,25 +68,26 @@ CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
 CREATE INDEX IF NOT EXISTS time_points_space_id ON time_points(space, id);
+CREATE INDEX IF NOT EXISTS tp_alias_node ON tp_alias(node);
 CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
 `;
 
+// 向量不是操作衍生的（嵌入流程另外寫入），重播不回來：其他表的結構變了不清它，只有這一段變了才清。
+export const SCHEMA_VECTORS = `
+CREATE TABLE IF NOT EXISTS vectors(
+  ref_id TEXT, kind TEXT, model TEXT, dim INTEGER, vec BLOB);
+`;
+
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、spaces.tp_incremental。
+// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental。
 export const SCHEMA_VERSION = 4;
-// 結構指紋：建表文字的雜湊。同一個格式版本的開發期間還會陸續加表加欄（版本號在發布前只升一次），
-// 庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的，一樣清空重建。
-// - 算之前先去掉 SQL 註解、把連續空白壓成一格：只改註解或排版不會觸發重建。
-// - 分兩個指紋：vectors 那張表自己一個，其餘一個。vectors 不是操作衍生的（嵌入流程另外寫入），重播不回來，
-//   所以其他表的結構變了不清它；只有它自己的定義變了才清。（格式版本升級時照舊全部清掉。）
-const normalizeSql = (sql) => sql.replace(/--[^\n]*/g, ' ').replace(/\s+/g, ' ').trim();
+// 結構指紋：建表文字原文的雜湊（不做任何正規化，改一個字就不同）。同一個格式版本的開發期間還會陸續加表加欄
+// （版本號在發布前只升一次），庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的。
+// 兩段各一個指紋：衍生表那段不同，清空衍生表後重播（不動 vectors，代價只有重播的時間）；vectors 那段不同才清 vectors。
+// 格式版本升級時照舊全部清掉。
 const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
-export function schemaFingerprints(sql) {
-  const statements = sql.split(';').map(normalizeSql).filter((x) => x !== '');
-  const isVectors = (x) => /^CREATE TABLE IF NOT EXISTS vectors\b/.test(x);
-  return { schema: hash(statements.filter((x) => !isVectors(x)).join(';')), vectors: hash(statements.filter(isVectors).join(';')) };
-}
-export const SCHEMA_FINGERPRINT = schemaFingerprints(SCHEMA);
+export const schemaFingerprints = (derived, vectors) => ({ schema: hash(derived), vectors: hash(vectors) });
+export const SCHEMA_FINGERPRINT = schemaFingerprints(SCHEMA_DERIVED, SCHEMA_VECTORS);
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）兩個都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
@@ -94,9 +96,22 @@ function storedFingerprints(db) {
   return { schema: by.schema ?? null, vectors: by.vectors ?? null };
 }
 const sameFingerprints = (f) => f.schema === SCHEMA_FINGERPRINT.schema && f.vectors === SCHEMA_FINGERPRINT.vectors;
-const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
+// 表的實際欄位（名稱、型別、非空、預設值、主鍵）攤成字串，用來核對沒記過指紋的 vectors 表。
+const columnsOf = (db, table) => JSON.stringify(db.prepare(`PRAGMA table_info(${table})`).all()
+  .map((c) => [c.name, c.type, c.notnull, c.dflt_value, c.pk]));
+let vectorColumns = null;
+function expectedVectorColumns() {
+  if (vectorColumns === null) {
+    const mem = new DatabaseSync(':memory:');
+    try { mem.exec(SCHEMA_VECTORS); vectorColumns = columnsOf(mem, 'vectors'); } finally { mem.close(); }
+  }
+  return vectorColumns;
+}
+const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'applied', 'vectors', 'meta'];
+  'conflicts', 'time_points', 'tp_alias', 'applied', 'vectors', 'meta'];
+// 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
+const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 
 // 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
 // 保證的範圍是「不修改邏輯資料與格式版本」：資料表內容與 user_version 一律不動。
@@ -162,24 +177,37 @@ export function openDb(path, { beforeCommit } = {}) {
     if (ver > SCHEMA_VERSION) throw new NewerDbError(ver, SCHEMA_VERSION, path);
     // 版本不同，或版本相同但結構指紋不同（等鎖期間別的程序可能已經重建完，所以在交易裡重讀）：
     // 走同一條路，清空衍生資料表（含 applied）後照現在的結構重建，Store 再從操作紀錄整份重播。
-    const hasTables = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get();
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+    const hasTables = tables.size > 0;
     const sameVersion = ver === SCHEMA_VERSION;
     const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null };
-    const staleSchema = !sameVersion || (hasTables && stored.schema !== SCHEMA_FINGERPRINT.schema);
-    // vectors：版本不同照舊清掉；版本相同時只有它自己的定義變了才清。沒記過指紋（null）就當成沒變，寧可留著。
-    const staleVectors = !sameVersion || (stored.vectors !== null && stored.vectors !== SCHEMA_FINGERPRINT.vectors);
+    // 缺任何一張裝衍生資料的表也算結構過期：只補一張空表的話，applied 還記著那些操作套用過，內容永遠補不回來。
+    // 只缺索引不算，下面的建表文字會補上。
+    const missing = REPLAYED.filter((t) => !tables.has(t));
+    const staleSchema = !sameVersion || (hasTables && (stored.schema !== SCHEMA_FINGERPRINT.schema || missing.length > 0));
+    // vectors：版本不同照舊清掉。版本相同時只有它自己的定義變了才清：記過指紋就比指紋；
+    // 沒記過（較早的開發版本建的）就核對實際欄位，跟現在的定義相同才留著。
+    let staleVectors = !sameVersion;
+    if (sameVersion && tables.has('vectors')) {
+      staleVectors = stored.vectors !== null
+        ? stored.vectors !== SCHEMA_FINGERPRINT.vectors
+        : columnsOf(db, 'vectors') !== expectedVectorColumns();
+    }
     const stale = staleSchema || staleVectors;
     if (hasTables && staleSchema) {
-      console.warn(sameVersion
-        ? `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`
-        : `資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`);
+      console.warn(!sameVersion
+        ? `資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`
+        : missing.length && stored.schema === SCHEMA_FINGERPRINT.schema
+          ? `資料庫缺少資料表（${missing.join('、')}），清空重建（資料會從操作紀錄重播）`
+          : `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`);
       for (const t of DERIVED) if (t !== 'vectors') db.exec(`DROP TABLE IF EXISTS ${t}`);
     }
     if (hasTables && staleVectors) {
       if (sameVersion) console.warn('向量表的定義與程式不同，清空向量表（向量要重新產生）');
       db.exec('DROP TABLE IF EXISTS vectors');
     }
-    db.exec(SCHEMA);
+    db.exec(SCHEMA_DERIVED);
+    db.exec(SCHEMA_VECTORS);
     const put = db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
     put.run('schema', SCHEMA_FINGERPRINT.schema);
     put.run('vectors', SCHEMA_FINGERPRINT.vectors);

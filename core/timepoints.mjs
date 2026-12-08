@@ -7,7 +7,13 @@
 // 整份清單：刪掉該空間所有節點，第 i 項掛在第 i-1 項的節點底下。
 // 插入：在錨點目前所在的節點底下建新節點。移除：節點標 vacated、id 清空。
 // 移動：舊節點標 vacated，在新錨點底下建新節點（鍵取這筆移動操作），label 帶過去。
-//   move_time_point 帶 fromNode（寫入當下該點所在的節點）；套用時對不上就是另一台移過它，擱置。
+//   move_time_point 帶 fromNode（寫入當下該點所在的節點）；套用時它指的不是這個點目前的位置，就是另一台動過它，擱置。
+// 節點識別換了、位置其實沒被改的情形，用別名表 tp_alias 記「alias 這個識別現在由 node 代表」：
+//   - 兩台各自插入內容相同的同一個點（視為同一筆）：後到那筆的節點識別指向既有節點。
+//     既有節點是移動出來的就不記（現在的位置是那次移動擺的，不是插入）。
+//   - 整份清單覆寫會重建全部節點：前一項沒變的點，舊節點識別（連同原有的別名）指向新節點；前一項變了的點不記。
+//   - 用過增量操作之後生效的整份清單：現有的點順序沒變，這份清單裡的位置（操作 id:序號）指向現有節點。
+//   移除再插入會建新節點，舊識別與舊別名都指不到它（不同世代）；移走再移回也是新節點（ABA 照樣擋）。
 // 每次變動後把有序的 id 陣列寫回 spaces.chapters_json，現有只讀這一欄的程式照常運作。
 //
 // 寫入量：插入、移除、移動各只動一到兩列節點，其他點的列不動；另外重寫 spaces 的一列（chapters_json 這份快取）。
@@ -109,8 +115,10 @@ export const ORDER_CHECKS = [
 ];
 
 // 給「寫入時間引用」的操作在套用層用（Task 6、7 的版本 2 操作；舊格式的 remember、log_episode、invalidate 不能加，
-// 會改變舊操作的重播結果）：章節軸的空間裡，引用的時間點不在清單，或區間的開始晚於結束，回傳說明；沒問題回 null。
-// 並行時另一台可能已經移除或移動了這個點，所以寫入前檢查過，套用時還要再查一次，有問題就 holdOp。
+// 會改變舊操作的重播結果）。章節軸的空間裡檢查引用的時間點，沒問題回 null，有問題回 { problem, detail }：
+//   problem 'missing'：引用的時間點不在清單裡。設計 5.9「引用的對象不存在：整筆略過」，呼叫端丟一般的 Error。
+//   problem 'inverted'：區間的開始晚於結束。5.9 沒有規定套用層怎麼處理，等作者決定之後由呼叫端照做。
+// 並行時另一台可能已經移除或移動了這個點，所以寫入前檢查過，套用時還要再查一次。
 //   points：這筆操作引用的時間點 id（空值略過）；intervals：[開始, 結束] 的陣列（任一端空值就略過）。
 export function timeRefProblem(db, space, { points = [], intervals = [] } = {}) {
   const sp = get(db, 'SELECT * FROM spaces WHERE id = ?', nul(space));
@@ -118,10 +126,12 @@ export function timeRefProblem(db, space, { points = [], intervals = [] } = {}) 
   const rank = new Map(currentIds(db, sp).map((id, i) => [id, i]));
   const blank = (v) => v == null || v === '';
   for (const p of [...points, ...intervals.flat()]) {
-    if (!blank(p) && !rank.has(p)) return `引用的時間點不在清單裡：${p}`;
+    if (!blank(p) && !rank.has(p)) return { problem: 'missing', detail: `引用的時間點不在清單裡：${p}` };
   }
   for (const [from, to] of intervals) {
-    if (!blank(from) && !blank(to) && rank.get(from) > rank.get(to)) return `開始的時間點（${from}）晚於結束的時間點（${to}）`;
+    if (!blank(from) && !blank(to) && rank.get(from) > rank.get(to)) {
+      return { problem: 'inverted', detail: `開始的時間點（${from}）晚於結束的時間點（${to}）` };
+    }
   }
   return null;
 }
@@ -141,13 +151,25 @@ function liveNode(db, space, id) {
   return get(db, 'SELECT * FROM time_points WHERE space = ? AND id = ? AND vacated = 0', nul(space), nul(id));
 }
 
-function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx }) {
+function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx, moved = 0 }) {
   const node = `${op.id}:${idx}`;
-  run(db, `INSERT INTO time_points(node, space, id, label, label_hlc, after_node, after_id, c_hlc, c_dev, c_op, c_idx, vacated)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,0)`,
+  run(db, `INSERT INTO time_points(node, space, id, label, label_hlc, after_node, after_id, c_hlc, c_dev, c_op, c_idx, vacated, moved)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?)`,
   node, nul(space), id, nul(label), nul(labelHlc), nul(afterNode), nul(afterId),
-  String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx);
+  String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx, moved);
   return node;
+}
+
+// 別名：alias 這個節點識別指的位置，現在由 node 代表。
+function addAlias(db, space, alias, node) {
+  if (alias === node) return;
+  run(db, 'INSERT OR REPLACE INTO tp_alias(alias, space, node) VALUES (?,?,?)', alias, nul(space), node);
+}
+
+// 移動操作寫入時看到的節點（fromNode），指的是不是這個點目前的位置。
+function samePlacement(db, node, fromNode) {
+  if (typeof fromNode !== 'string') return false;
+  return fromNode === node.node || !!get(db, 'SELECT 1 AS x FROM tp_alias WHERE alias = ? AND node = ?', fromNode, node.node);
 }
 
 function vacate(db, node) {
@@ -171,10 +193,10 @@ function isNewestSibling(db, space, afterNode, op, idx) {
 }
 
 // 在 anchor（節點列，或 null 表示最前）底下建新節點，回傳新的有序 id 陣列。ids 是建之前的清單（不含這個 id）。
-function placeNode(db, op, space, { id, label, labelHlc, anchor, afterId, idx }, ids) {
+function placeNode(db, op, space, { id, label, labelHlc, anchor, afterId, idx, moved }, ids) {
   const at = anchor ? ids.indexOf(anchor.id) + 1 : 0;
   const fast = isNewestSibling(db, space, anchor?.node ?? null, op, idx) && (!anchor || at > 0);
-  addNode(db, op, { space, id, label, labelHlc, afterNode: anchor?.node ?? null, afterId, idx });
+  addNode(db, op, { space, id, label, labelHlc, afterNode: anchor?.node ?? null, afterId, idx, moved });
   if (!fast) return orderedIds(db, space);
   const out = ids.slice();
   out.splice(at, 0, id);
@@ -240,16 +262,28 @@ export function normalizeList(items, { objects = false } = {}) {
 }
 
 // 整份覆寫：刪掉該空間所有節點，照清單重建，寫回 chapters_json。
+// 前一項跟覆寫前一樣的點，位置沒被這份清單改掉：舊節點識別與它原有的別名改指向新節點，是否移動過也帶過去。
 export function seedList(db, op, items) {
   const { points, regular } = normalizeList(items, { objects: isV2(op) });
   const space = nul(op.space);
+  const before = new Map(); // id → 覆寫前的前一項
+  orderedIds(db, space).forEach((id, i, ids) => before.set(id, i ? ids[i - 1] : null));
+  const old = new Map(all(db, 'SELECT id, node, moved FROM time_points WHERE space IS ? AND vacated = 0', space).map((r) => [r.id, r]));
+  const aliases = all(db, 'SELECT alias, node FROM tp_alias WHERE space IS ?', space);
   run(db, 'DELETE FROM time_points WHERE space IS ?', space);
+  run(db, 'DELETE FROM tp_alias WHERE space IS ?', space);
+  const kept = new Map(); // 舊節點 → 新節點
   let prev = null;
   points.forEach((p, i) => {
+    const was = old.get(p.id);
+    const same = was !== undefined && before.get(p.id) === (prev?.id ?? null);
     const node = addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc,
-      afterNode: prev?.node ?? null, afterId: prev?.id ?? null, idx: i });
+      afterNode: prev?.node ?? null, afterId: prev?.id ?? null, idx: i, moved: same ? was.moved : 0 });
+    if (same) kept.set(was.node, node);
     prev = { node, id: p.id };
   });
+  for (const a of aliases) if (kept.has(a.node)) addAlias(db, space, a.alias, kept.get(a.node));
+  for (const [from, to] of kept) addAlias(db, space, from, to);
   writeCache(db, space, regular ? points.map((p) => p.id) : items);
 }
 
@@ -286,7 +320,10 @@ export function applyList(db, op, items) {
   let added = false;
   points.forEach((p, i) => {
     if (have.has(p.id)) {
-      if (p.explicit) setLabel(db, op, liveNode(db, space, p.id), p.label);
+      // 順序沒變：這份清單再確認了一次它的位置。只看得到這份清單的裝置會帶「操作 id:序號」當 fromNode
+      const node = liveNode(db, space, p.id);
+      addAlias(db, space, `${op.id}:${i}`, node.node);
+      if (p.explicit) setLabel(db, op, node, p.label);
       return;
     }
     const prev = i > 0 ? points[i - 1].id : null;
@@ -332,7 +369,7 @@ function relocate(db, op, sp, node, after) {
   let bad;
   try {
     vacate(db, node);
-    next = placeNode(db, op, sp.id, { id: node.id, label: node.label, labelHlc: node.label_hlc, anchor, afterId: after, idx: 0 }, ids);
+    next = placeNode(db, op, sp.id, { id: node.id, label: node.label, labelHlc: node.label_hlc, anchor, afterId: after, idx: 0, moved: 1 }, ids);
     bad = orderViolation(db, sp.id, next, node.id);
     if (bad) db.exec('ROLLBACK TO tp_move');
   } catch (e) {
@@ -356,7 +393,11 @@ function insertTimePoint(db, op, opts = {}) {
   const cur = liveNode(db, sp.id, id);
   if (cur) {
     // 同一個 id 被兩台各自插入：label 與錨點都相同視為同一筆
-    if (cur.label === label && cur.after_id === after) return finish(db, sp, null);
+    if (cur.label === label && cur.after_id === after) {
+      // 這台之後的移動會帶自己這筆插入的節點識別：記成既有節點的別名。既有節點是移動出來的就不記。
+      if (!cur.moved) addAlias(db, sp.id, `${op.id}:0`, cur.node);
+      return finish(db, sp, null);
+    }
     if (!opts.retry) return holdOp(db, op, 'time_point_clash', cur.c_op, `時間點 ${id} 已經存在，label 或位置不同`);
     // 作者選了改採後到者：改成更新 label 並移到新錨點
     let next = null;
@@ -395,9 +436,9 @@ function moveTimePoint(db, op, opts = {}) {
   if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要移動的時間點不存在：${id}`);
-  // fromNode 是寫入當下這個點所在的節點。每次移動都會換節點，所以對不上就表示另一台已經移過它
-  // （移走又移回原位、原地移動也算，只比錨點 id 分不出來）。作者選了改採後到者時跳過這項檢查。
-  if (!opts.retry && d.fromNode !== node.node) {
+  // fromNode 是寫入當下這個點所在的節點。每次移動都會換節點，所以它指的不是目前的位置（本身或別名都對不上）
+  // 就表示另一台已經動過它（移走又移回原位、原地移動也算，只比錨點 id 分不出來）。作者選了改採後到者時跳過這項檢查。
+  if (!opts.retry && !samePlacement(db, node, d.fromNode)) {
     return holdOp(db, op, 'time_point_moved', node.c_op,
       `時間點 ${id} 已經被另一筆操作移動過（現在在 ${node.after_id ?? '最前'} 之後），跟這次移動寫入時看到的位置不同`);
   }

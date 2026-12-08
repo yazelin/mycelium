@@ -67,7 +67,7 @@ function generate(seed) {
     mk('create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 2, 'A')];
   const all = base.slice();
   const known = Object.fromEntries(DEVS.map((d) => [d, new Set(base)]));
-  const stats = { ties: 0, selfTies: 0, discarded: 0 };
+  const stats = { ties: 0, selfTies: 0, discarded: 0, staleViews: 0 };
   let fid = 0;
   const steps = 14 + r.int(26);
   // 三成的序列前面一段（或整組）只用舊操作：整份清單、事實、紀錄、重送 create_space，測「還沒用過增量操作」的規則
@@ -81,11 +81,16 @@ function generate(seed) {
     const dev = r.pick(DEVS);
     const mine = [...known[dev]];
     const maxK = Math.max(...mine.map(kOf));
-    const sameK = r.next() < 0.08 && mine.some((o) => o.dev === dev && kOf(o) === maxK); // 同一台兩個程序撞號
+    // 同一台兩個程序撞號。真的 hlc 一定排在看過的操作之後，所以看過別台排序更後面的同號操作時不撞
+    const sameK = r.next() < 0.1 && mine.some((o) => o.dev === dev && kOf(o) === maxK)
+      && !mine.some((o) => kOf(o) === maxK && o.dev > dev);
     const k = sameK ? maxK : maxK + 1;
     let op = null;
     for (let attempt = 0; attempt < 6 && !op; attempt++) {
-      const st = M.replay(mine);
+      // 少數時候這台的另一個程序拿著舊畫面寫：只看得到這台較早收到的一部分操作
+      const stale = r.next() < 0.05;
+      const view = stale ? mine.slice(0, 2 + r.int(mine.length - 1)) : mine;
+      const st = M.replay(view);
       const sp = st.spaces.get(SP);
       const ids = M.order(sp);
       const nodeOf = (id) => [...sp.nodes.values()].find((n) => !n.vacated && n.id === id)?.node;
@@ -97,18 +102,25 @@ function generate(seed) {
       if (roll < 0.34) {
         const fresh = pool.filter((p) => !ids.includes(p));
         const id = fresh.length && r.next() < 0.9 ? r.pick(fresh) : r.pick(pool);
-        cand = mk('insert_time_point', { id, label: r.next() < 0.8 ? id : `${id}日`, after: anchor() }, k, dev, 2);
+        // 兩成的插入用固定的挑法（第一個還沒用的 id、接在清單第一個點之後）：沒同步的兩台容易插入內容相同的同一個點
+        cand = fresh.length && r.next() < 0.2
+          ? mk('insert_time_point', { id: fresh[0], label: fresh[0], after: ids[0] ?? null }, k, dev, 2)
+          : mk('insert_time_point', { id, label: r.next() < 0.8 ? id : `${id}日`, after: anchor() }, k, dev, 2);
       } else if (roll < 0.54) {
         const id = anyId();
-        cand = mk('move_time_point', { id, after: anchor(), fromNode: r.next() < 0.95 ? nodeOf(id) : `op-${dev}0001-0001:0` }, k, dev, 2);
+        cand = mk('move_time_point', { id, after: anchor(), fromNode: r.next() < 0.97 ? nodeOf(id) : `op-${dev}0001-0001:0` }, k, dev, 2);
       } else if (roll < 0.66) {
         cand = mk('remove_time_point', { id: anyId() }, k, dev, 2);
       } else if (roll < 0.73) {
         cand = mk('update_time_point', { id: anyId(), label: r.pick(['甲日', '乙日', '丙日', '丁日']) }, k, dev, 2);
+      } else if (roll < 0.81 && st.facts.size && r.next() < 0.45) {
+        // 舊格式的失效：失效點大多在清單裡，偶爾不在
+        cand = mk('invalidate', { factId: r.pick([...st.facts.keys()]), at: anyId() }, k, dev);
       } else if (roll < 0.81 && ids.length) {
         const i1 = r.int(ids.length);
         const data = { factId: `f${++fid}`, subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: ids[i1], audience: 'public' };
         if (r.next() < 0.6) data.validTo = ids[i1 + r.int(ids.length - i1)];
+        if (st.facts.size && r.next() < 0.25) data.supersedes = [r.pick([...st.facts.keys()])];
         cand = mk('remember', data, k, dev);
       } else if (roll < 0.84 && ids.length) {
         cand = mk('log_episode', { episodeId: `ep${++fid}`, at: r.pick(ids), source: '示範', audience: 'public', body: '甲出門' }, k, dev);
@@ -132,7 +144,7 @@ function generate(seed) {
       }
       // 在這台自己的視圖裡先試一次：大多數時候只留當下合法（會生效）的操作，少數留著當成寫錯或過時的操作
       const res = M.apply(st, cand).result;
-      if (res === 'applied' || r.next() < 0.12) op = cand; else stats.discarded++;
+      if (res === 'applied' || r.next() < 0.12) { op = cand; if (stale) stats.staleViews++; } else stats.discarded++;
     }
     if (!op) continue;
     if (all.some((o) => o.hlc === op.hlc && o.dev !== op.dev)) stats.ties++;
@@ -143,6 +155,7 @@ function generate(seed) {
   return { ops: all, stats };
 }
 
+const J = JSON.stringify;
 // 從實作的資料庫讀出要跟模型比的樣子
 function implView(db) {
   const sp = db.prepare('SELECT chapters_json, tp_incremental FROM spaces WHERE id = ?').get(SP);
@@ -150,12 +163,13 @@ function implView(db) {
     raw: sp ? (sp.chapters_json == null ? null : JSON.parse(sp.chapters_json)) : undefined,
     inc: sp ? sp.tp_incremental : undefined,
     order: orderedIds(db, SP),
-    nodes: db.prepare('SELECT id, node, label, after_id AS after FROM time_points WHERE space = ? AND vacated = 0 ORDER BY id').all(SP).map((n) => ({ ...n })),
+    nodes: db.prepare('SELECT id, node, label, after_id AS after, moved FROM time_points WHERE space = ? AND vacated = 0 ORDER BY id').all(SP)
+      .map((n) => ({ ...n, names: db.prepare('SELECT alias FROM tp_alias WHERE node = ? ORDER BY alias').all(n.node).map((a) => a.alias).sort() })),
+    overwrites: db.prepare("SELECT entity_id, old_value, new_value, hlc FROM overwrites WHERE field = 'time_point.label'").all()
+      .map((o) => J([o.entity_id, o.old_value, o.new_value, o.hlc])).sort(),
     conflicts: db.prepare('SELECT id, kind, status, against FROM conflicts ORDER BY id').all().map((c) => ({ ...c })),
   };
 }
-const J = JSON.stringify;
-
 // 檢查一組操作；回傳 { cat, msg }（cat 是失敗種類），都成立回 null。tamper(db, op) 給負控制用：在某筆操作之後把資料弄壞。
 function check(ops, seed, { tamper } = {}) {
   const r = rng(seed ^ 0x9e3779b9);
@@ -181,7 +195,8 @@ function check(ops, seed, { tamper } = {}) {
       if (got.inc !== want.inc) return fail('FLAG', `${tag}增量標記不同：應為 ${want.inc}，得到 ${got.inc}`);
       if (J(got.order) !== J(want.order)) return fail('ORDER', `${tag}節點樹走訪的順序不同：應為 ${J(want.order)}，得到 ${J(got.order)}`);
       if (J(got.raw) !== J(want.raw)) return fail('CACHE', `${tag}chapters_json 不同：應為 ${J(want.raw)}，得到 ${J(got.raw)}`);
-      if (J(got.nodes) !== J(want.nodes)) return fail('NODES', `${tag}節點（id、節點識別、label、錨點）不同：應為 ${J(want.nodes)}，得到 ${J(got.nodes)}`);
+      if (J(got.nodes) !== J(want.nodes)) return fail('NODES', `${tag}節點（id、節點識別、label、錨點、是否移動過、位置算是誰擺的）不同：應為 ${J(want.nodes)}，得到 ${J(got.nodes)}`);
+      if (J(got.overwrites) !== J(want.overwrites)) return fail('OVERWRITES', `${tag}被蓋掉的 label 紀錄不同：應為 ${J(want.overwrites)}，得到 ${J(got.overwrites)}`);
       // 不靠模型也該成立的不變量
       if (got.inc) {
         if (J(got.raw) !== J(got.order)) return fail('CACHE', `${tag}chapters_json 與節點樹走訪不同：${J(got.raw)} vs ${J(got.order)}`);
@@ -243,7 +258,8 @@ function shrink(ops, seed, cat) {
 
 test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），逐筆與對照模型相同、任意到達順序結果相同`, (t) => {
   t.mock.method(console, 'warn', () => {}); // 產生器故意留了少數資料有誤的操作，略過時的警告不印
-  const total = { ops: 0, ties: 0, selfTies: 0, held: 0, resolved: 0, legacyHeld: 0, byKind: {} };
+  const total = { ops: 0, ties: 0, selfTies: 0, held: 0, resolved: 0, legacyHeld: 0, byKind: {},
+    aliasMoves: 0, staleViews: 0, invalidates: 0, invalidateSkipped: 0, refBlocked: 0, overwrites: 0 };
   for (let i = 0; i < SEQUENCES; i++) {
     const seed = SEED + i;
     const { ops, stats } = generate(seed);
@@ -256,8 +272,18 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
     const st = M.newState();
     for (const op of M.sortOps(ops)) {
       const inc = st.spaces.get(SP)?.inc;
-      if (M.apply(st, op).result === 'held' && !inc) total.legacyHeld++;
+      const at = op.type === 'move_time_point' ? M.placement(st, SP, op.data.id) : null;
+      const touched = [...st.facts.values()].some((f) => f.byInvalidate && (f.to === op.data?.id));
+      const res = M.apply(st, op);
+      if (res.result === 'held' && !inc) total.legacyHeld++;
+      // 帶的節點識別不是目前那個節點、卻算同一次擺放而生效的移動（相同的插入、沒動到它的整份清單）
+      if (at && res.result === 'applied' && at.node !== op.data.fromNode && at.names.has(op.data.fromNode)) total.aliasMoves++;
+      if (op.type === 'invalidate') { total.invalidates++; if (res.result === 'skipped') total.invalidateSkipped++; }
+      // 因為舊格式的失效寫下的引用而被擋的移動或移除
+      if (touched && res.result === 'held' && res.kind === 'time_point_violation') total.refBlocked++;
     }
+    total.overwrites += st.overwrites.length;
+    total.staleViews += stats.staleViews;
     total.ops += ops.length;
     total.ties += stats.ties;
     total.selfTies += stats.selfTies;
@@ -280,7 +306,14 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
   }
   assert.ok(total.legacyHeld > 20, `還沒用過增量操作時被擱置的整份清單太少：${total.legacyHeld}`);
   assert.ok(total.resolved > 20, `被解決的衝突太少：${total.resolved}`);
+  assert.ok(total.aliasMoves >= 10, `節點識別不同卻算同一次擺放的移動太少：${total.aliasMoves}`);
+  assert.ok(total.staleViews >= 20, `拿舊畫面寫的操作太少：${total.staleViews}`);
+  assert.ok(total.invalidates > 50 && total.invalidateSkipped >= 3, `舊格式的失效太少：${total.invalidates}（略過 ${total.invalidateSkipped}）`);
+  assert.ok(total.refBlocked >= 5, `被失效寫下的引用擋住的移動或移除太少：${total.refBlocked}`);
+  assert.ok(total.overwrites > 50, `被蓋掉的 label 紀錄太少：${total.overwrites}`);
   console.log(`# 性質測試：${SEQUENCES} 組、共 ${total.ops} 筆操作；完整 hlc 相同而 dev 不同 ${total.ties} 筆、同一台同 hlc ${total.selfTies} 筆；`
+    + `節點識別不同卻算同一次擺放的移動 ${total.aliasMoves} 筆、拿舊畫面寫的 ${total.staleViews} 筆、舊格式的失效 ${total.invalidates} 筆（略過 ${total.invalidateSkipped}）、`
+    + `被失效的引用擋住 ${total.refBlocked} 筆、被蓋掉的 label ${total.overwrites} 筆；`
     + `模型預測的衝突 ${total.held} 筆（已解決 ${total.resolved} 筆，還沒用過增量操作時的 ${total.legacyHeld} 筆）：${J(total.byKind)}`);
 });
 
@@ -292,7 +325,7 @@ test('性質測試的檢查器抓得到錯：弄壞清單快取、刪掉衝突�
   for (let i = 0; i < SEQUENCES && !picked; i++) {
     const { ops } = generate(SEED + i);
     const v = M.view(M.replay(ops), SP);
-    if (v.inc && v.order.length >= 3 && v.conflicts.length >= 1) picked = { ops, seed: SEED + i };
+    if (v.inc && v.order.length >= 3 && v.conflicts.length >= 1 && v.overwrites.length >= 1 && v.nodes.some((n) => n.names.length)) picked = { ops, seed: SEED + i };
   }
   assert.ok(picked, '找不到合用的序列');
   const { ops, seed } = picked;
@@ -308,9 +341,145 @@ test('性質測試的檢查器抓得到錯：弄壞清單快取、刪掉衝突�
     CONFLICTS: (db) => db.exec('DELETE FROM conflicts WHERE rowid = (SELECT MIN(rowid) FROM conflicts)'),
     FLAG: (db) => db.prepare('UPDATE spaces SET tp_incremental = 0 WHERE id = ?').run(SP),
     NODES: (db) => db.prepare(`UPDATE time_points SET label = '弄壞' WHERE node = (SELECT MIN(node) FROM time_points WHERE space = ? AND vacated = 0)`).run(SP),
+    // 審查的攔截實驗：被蓋掉的值寫錯。所有重播路徑都會寫出同樣的錯，只有模型自己記的覆寫紀錄比得出來
+    OVERWRITES: (db) => db.exec(`UPDATE overwrites SET old_value = 'BROKEN' WHERE field = 'time_point.label'`),
   };
+  // 別名表被清掉（等於不記「同一次擺放」）：節點比對要抓到
+  assert.equal(check(ops, seed, at((db) => db.exec('DELETE FROM tp_alias')))?.cat, 'NODES');
+  // 每一筆之後都弄壞覆寫紀錄，也要抓到
+  assert.equal(check(ops, seed, { tamper: (db) => db.exec(`UPDATE overwrites SET old_value = 'BROKEN' WHERE field = 'time_point.label'`) })?.cat, 'OVERWRITES');
   for (const [cat, fn] of Object.entries(cases)) assert.equal(check(ops, seed, at(fn))?.cat, cat, `弄壞 ${cat} 沒被抓到`);
   // 把所有節點的鍵順序反過來（等於拿掉平手規則）：走訪順序要跟模型不同
   const flipped = check(ops, seed, at((db) => db.exec(`UPDATE time_points SET c_hlc = printf('%013d', 9999999999999 - CAST(substr(c_hlc, 1, 13) AS INTEGER)) || substr(c_hlc, 14)`)));
   assert.ok(['ORDER', 'CACHE'].includes(flipped?.cat), `反轉節點鍵沒被抓到：${J(flipped)}`);
+});
+
+// 同一點的位置沒被別人改過，移動就不該被擱置：兩組審查找到的誤報序列，加上各自的反向情境（真的被改過，仍要擱置）。
+// 模型照設計 5.1 的文字判定；check 逐筆比對模型與實作，再比整份重建與任意到達順序。
+const directed = (rows) => { serial = 0; return rows.map(([type, data, k, dev, v]) => mk(type, data, k, dev, v)); };
+const space = (chapters) => ['create_space', { name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters }, 1, 'A'];
+const finalView = (ops) => M.view(M.replay(ops), SP);
+function permutations(xs) {
+  if (xs.length <= 1) return [xs];
+  return xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]));
+}
+// 四筆操作的 24 種到達排列，每筆到達後補套一次，結果都要跟排序重播相同
+function allArrivals(ops) {
+  const mem = openDb(':memory:');
+  rebuildAll(mem, ops.slice());
+  const want = dumpDb(mem);
+  mem.close();
+  for (const arrive of permutations(ops)) {
+    const db = openDb(':memory:');
+    const hlc = new Hlc('T');
+    for (let end = 1; end <= arrive.length; end++) catchUp({ db, oplog: { readAll: () => arrive.slice(0, end) }, hlc });
+    assert.deepEqual(dumpDb(db), want, `到達順序 ${J(arrive.map((o) => o.id))}`);
+    db.close();
+  }
+  return permutations(ops).length;
+}
+
+test('兩台各自插入內容相同的同一個點（視為同一筆）之後，後到那台移動它：生效，不算被別人移動過', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'b', 'c']),
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'A', 2],
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'B', 2], // 完整 hlc 與 A 那筆相同，只差 dev
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0010-0003:0' }, 11, 'B', 2]]); // B 自己那筆插入的節點
+  assert.equal(ops[1].hlc, ops[2].hlc);
+  assert.equal(`${ops[2].id}:0`, ops[3].data.fromNode);
+  const v = finalView(ops);
+  assert.deepEqual([v.order, v.conflicts], [['a', 'b', 'c', 'x'], []]); // 模型（設計）的判定
+  assert.equal(check(ops, 1), null);
+  assert.equal(allArrivals(ops), 24);
+});
+
+test('反向：相同的插入合併之前那個點已被另一台移動過，後到那台的移動仍被擱置', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'b', 'c']),
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'A', 2],
+    ['move_time_point', { id: 'x', after: 'b', fromNode: 'op-A0010-0002:0' }, 11, 'A', 2],
+    ['move_time_point', { id: 'x', after: 'a', fromNode: 'op-A0011-0003:0' }, 12, 'A', 2], // 移走又移回原位
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 13, 'B', 2], // 內容跟現況相同：視為同一筆
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0013-0005:0' }, 14, 'B', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
+  assert.deepEqual(v.conflicts.map((c) => [c.id, c.kind, c.status]), [[ops[5].id, 'time_point_moved', 'pending']]);
+  assert.equal(check(ops, 2), null);
+});
+
+test('反向：相同的插入合併之後，那個點被移除再插入（另一個世代），帶舊節點的移動仍被擱置', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'b', 'c']),
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'A', 2],
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 10, 'B', 2],
+    ['remove_time_point', { id: 'x' }, 11, 'A', 2],
+    ['insert_time_point', { id: 'x', label: 'x', after: 'a' }, 12, 'A', 2],
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0010-0003:0' }, 13, 'B', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
+  assert.deepEqual(v.conflicts.map((c) => [c.id, c.kind]), [[ops[5].id, 'time_point_moved']]);
+  assert.equal(check(ops, 3), null);
+});
+
+test('內容完全相同的整份清單（還沒用過增量操作）之後，帶舊節點的移動：生效', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'x', 'b', 'c']),
+    ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 10, 'A'],
+    ['create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 10, 'B'],
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual([v.order, v.conflicts], [['a', 'b', 'c', 'x'], []]);
+  assert.equal(check(ops, 4), null);
+  assert.equal(allArrivals(ops), 24);
+});
+
+test('整份清單只多了一個點：其他點位置沒變，帶舊節點的移動生效；前一項被換掉的點算被改過', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const list = ['set_chapters', { chapters: ['a', 'x', 'd', 'b', 'c'] }, 10, 'A']; // b 的前一項從 x 變成 d
+  const moveX = directed([space(['a', 'x', 'b', 'c']), list, ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 11, 'B', 2]]);
+  assert.deepEqual([finalView(moveX).order, finalView(moveX).conflicts], [['a', 'd', 'b', 'c', 'x'], []]);
+  assert.equal(check(moveX, 5), null);
+  const moveB = directed([space(['a', 'x', 'b', 'c']), list, ['move_time_point', { id: 'b', after: null, fromNode: 'op-A0001-0001:2' }, 11, 'B', 2]]);
+  assert.deepEqual(finalView(moveB).order, ['a', 'x', 'd', 'b', 'c']);
+  assert.deepEqual(finalView(moveB).conflicts.map((c) => c.kind), ['time_point_moved']);
+  assert.equal(check(moveB, 6), null);
+});
+
+test('一台只看到自己送的整份清單（對它是整份覆寫），合併後那份清單排在增量操作之後：順序沒變的點，帶清單節點的移動生效', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'x', 'b']),
+    ['update_time_point', { id: 'a', label: '甲日' }, 10, 'A', 2], // B 沒看到；合併後這個空間已經用過增量操作
+    ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 11, 'B'],
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-B0011-0003:1' }, 12, 'B', 2]]); // B 的畫面裡 x 是那份清單重建的節點
+  const v = finalView(ops);
+  assert.deepEqual([v.order, v.conflicts], [['a', 'b', 'c', 'x'], []]);
+  assert.equal(check(ops, 9), null);
+  assert.equal(allArrivals(ops), 24);
+});
+
+test('反向：整份清單把點移走、另一份又移回原位（位置被改過兩次），帶最早節點的移動仍被擱置', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'x', 'b', 'c']),
+    ['set_chapters', { chapters: ['x', 'a', 'b', 'c'] }, 10, 'A'],
+    ['set_chapters', { chapters: ['a', 'x', 'b', 'c'] }, 11, 'A'],
+    ['move_time_point', { id: 'x', after: 'c', fromNode: 'op-A0001-0001:1' }, 12, 'B', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
+  assert.deepEqual(v.conflicts.map((c) => c.kind), ['time_point_moved']);
+  assert.equal(check(ops, 7), null);
+  assert.equal(allArrivals(ops), 24);
+});
+
+test('舊格式的失效讓事實的失效點指到某個點：把那個點移到生效點之前會倒置，擱置', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const ops = directed([space(['a', 'x', 'b', 'c']),
+    ['create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 2, 'A'],
+    ['remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 'a', audience: 'public' }, 3, 'A'],
+    ['invalidate', { factId: 'f1', at: 'x' }, 4, 'A'],
+    ['move_time_point', { id: 'x', after: null, fromNode: 'op-A0001-0001:1' }, 5, 'A', 2],
+    ['remove_time_point', { id: 'x' }, 6, 'A', 2]]);
+  const v = finalView(ops);
+  assert.deepEqual(v.order, ['a', 'x', 'b', 'c']);
+  assert.deepEqual(v.conflicts.map((c) => [c.id, c.kind]), [[ops[4].id, 'time_point_violation'], [ops[5].id, 'time_point_violation']]);
+  assert.equal(check(ops, 8), null);
 });
