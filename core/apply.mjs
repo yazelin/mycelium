@@ -28,7 +28,7 @@ export function assertDbNotNewer(db) {
 }
 import { nameKey } from './names.mjs';
 import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './registry.mjs';
-import { timePointHandlers, applyList } from './timepoints.mjs';
+import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 
@@ -179,6 +179,17 @@ function sameIdV1(db, op, table, id, kind, noun) {
 //   點不在清單 → episode_time_missing；被移動過、移除後同 id 重新插入、沒帶節點 → episode_time_moved（改採後到者時放行）。
 //   同一個 id 已經有紀錄 → episode_clash（不比內容，只能保留先到者）。
 // 紀錄被擱置時，用 sourceEpisode 引用它的事實連鎖擱置（registry.mjs 的 HELD_TARGET、heldWrite）。
+// 版本 1 的時間欄位（沒帶世代資訊）指向移除後重插過的時間點：擱置（第四輪 I3，見 timepoints.mjs 的 reinsertWhy）
+function v1ReinsertWhy(db, op, opts, pairs) {
+  const sp = db.prepare('SELECT * FROM spaces WHERE id IS ?').get(nul(op.space));
+  if (sp?.time_axis !== 'chapter') return null;
+  for (const [t, what] of pairs) {
+    const why = reinsertWhy(db, sp, t, op, opts, what);
+    if (why) return why;
+  }
+  return null;
+}
+
 function logEpisode(db, op, opts = {}) {
   const d = op.data ?? {};
   checkAudience(d.audience);
@@ -194,6 +205,8 @@ function logEpisode(db, op, opts = {}) {
   } else {
     const dup = sameIdV1(db, op, 'episodes', d.episodeId, 'episode_clash', '紀錄');
     if (dup !== undefined) return dup === 'same' ? undefined : dup;
+    const re = v1ReinsertWhy(db, op, opts, [[d.at, `紀錄 ${d.episodeId} 的時間點`]]);
+    if (re) return hold(db, op, ...re);
   }
   db.prepare(`INSERT OR IGNORE INTO episodes(id, space, at, source, audience, body, entity_ids_json, hlc, created_op, created_sig)
     VALUES (?,?,?,?,?,?,?,?,?,?)`)
@@ -244,6 +257,8 @@ function remember(db, op, opts = {}) {
     const where = otherSpaceFact(db, op.space, id);
     if (where !== null) return crossHold(db, op, id, where, '要取代');
   }
+  const re = v1ReinsertWhy(db, op, opts, [[d.validFrom, `事實 ${d.factId} 的開始`], [d.validTo, `事實 ${d.factId} 的結束`]]);
+  if (re) return hold(db, op, ...re);
   const ce = heldEpisodeWrite(db, op.space, d.sourceEpisode);
   if (ce !== null) return hold(db, op, 'fact_ref_held', ce, `來源紀錄 ${d.sourceEpisode} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
   // 來源紀錄從來不存在（較早的程式寫入時不檢查）：結果照舊（寫入，查詢時看不到來源），留警告讓人知道資料有懸空的引用
@@ -378,7 +393,9 @@ function invalidate(db, op, opts = {}) {
     if (where !== null) return crossHold(db, op, id, where, what);
   }
   const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ? AND space IS ?').get(nul(d.factId), nul(op.space));
-  if (!f) return undefined; // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
+  if (!f) return undefined;
+  const re = v1ReinsertWhy(db, op, opts, [[d.at, `事實 ${d.factId} 失效的時間點`]]);
+  if (re) return hold(db, op, ...re); // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
   if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) return undefined;
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?')
     .run(nul(d.at), nul(d.by), nul(d.factId));

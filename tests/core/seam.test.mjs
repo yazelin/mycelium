@@ -651,3 +651,39 @@ test('B 的 x 被擱置，B 建的同內容單位（timeFrom=x）不得被當成
   const ok = assertEveryArrival(baseOps(), [xA, uA, uB, dep]).d;
   assert.deepEqual([ok.conflicts, !!fact(ok, 'dep')], [[], true]);
 });
+
+// ---- 第四輪 I3：時間點移除後同 id 重插。沒帶世代資訊的引用，認不出寫的人看過重插沒有，寧可誤報：擱置 ----
+test('A 移除 t1 再同 id 重插；B 沒帶世代的改名、單位時間：擱置成 time_point_reinserted（120 種排列）；重插那台之後寫的照常；改採後到者照套', () => {
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const c0 = mkOp('create_unit', { unitId: 'c0', parent: 'w', parentGen: w.id, kind: '章', title: '序章', ord: 'a' }, 9, { v: 2 });
+  const gone = rm('t1', seedNode(1), 20, 'A');
+  const back = ins('t1', 't8', 21, 'A');
+  const ren = (k, dev) => mkOp('update_time_point', { id: 't1', label: '新名' }, k, { dev, v: 2 });
+  const cu = (k, dev) => mkOp('create_unit', { unitId: `c1${dev}`, parent: 'w', parentGen: w.id, kind: '章', title: '第一章', ord: 'g', timeFrom: 't1' }, k, { dev, v: 2 });
+  const uu = (k, dev) => mkOp('update_unit', { unitId: 'c0', unitGen: c0.id, field: 'time_to', value: 't1' }, k, { dev, v: 2 });
+  const [rB, cB, uB] = [ren(22, 'B'), cu(23, 'B'), uu(24, 'B')];
+  const r = assertEveryArrival([...baseOps(), w, c0], [gone, back, rB, cB, uB]);
+  assert.deepEqual(conflicts(r.d), sortRows([[rB.id, 'time_point_reinserted', 'pending'], [cB.id, 'time_point_reinserted', 'pending'], [uB.id, 'time_point_reinserted', 'pending']]));
+  // 重插那台（A）之後寫的：看過重插，照常
+  const ok = assertEveryArrival([...baseOps(), w, c0], [gone, back, ren(22, 'A'), cu(23, 'A'), uu(24, 'A')]).d;
+  assert.deepEqual(ok.conflicts, []);
+  // 作者選改採後到者：照套
+  const picked = assertEveryArrival([...baseOps(), w, c0], [gone, back, rB, pick(rB.id, 'take_second', '0000000001050-0000-A')]).d;
+  assert.deepEqual(picked.conflicts.map((c) => c.status), ['resolved']);
+  assert.equal(picked.time_points.find((p) => p.id === 't1' && !p.vacated).label, '新名');
+});
+
+test('章節軸社交空間：A 移除 t1 再同 id 重插；B 的版本 1 紀錄、事實起訖、失效指向 t1：擱置成 time_point_reinserted', () => {
+  const cs = mkOp('create_space', { name: '聊天', kind: 'social', timeAxis: 'chapter', chapters: ['t0', 't1', 't2'] }, 6, { space: 'c' });
+  const ent = mkOp('create_entity', { entityId: 'q1', type: 'person', name: '丙' }, 7, { space: 'c' });
+  const f0 = mkOp('remember', { factId: 'f0', subjectId: 'q1', predicate: '住在', audience: 'public', author: '測', objectText: '城裡', validFrom: 't0' }, 8, { space: 'c' });
+  const gone = mkOp('remove_time_point', { id: 't1', fromNode: `${cs.id}:1` }, 20, { dev: 'A', v: 2, space: 'c' });
+  const back = mkOp('insert_time_point', { id: 't1', label: 't1', after: 't2' }, 21, { dev: 'A', v: 2, space: 'c' });
+  const ep = mkOp('log_episode', { episodeId: 'p1', at: 't1', source: '對話', audience: 'public', body: '丙說的話' }, 22, { dev: 'B', space: 'c' });
+  const fr = mkOp('remember', { factId: 'f1', subjectId: 'q1', predicate: '出發', audience: 'public', author: '測', objectText: '海邊', validFrom: 't1' }, 23, { dev: 'B', space: 'c' });
+  const fto = mkOp('remember', { factId: 'f2', subjectId: 'q1', predicate: '停留', audience: 'public', author: '測', objectText: '山上', validFrom: 't0', validTo: 't1' }, 24, { dev: 'B', space: 'c' });
+  const iv = mkOp('invalidate', { factId: 'f0', at: 't1' }, 25, { dev: 'B', space: 'c' });
+  const r = assertEveryArrival([...baseOps(), cs, ent, f0], [gone, back, ep, fr, fto, iv]);
+  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind]).sort(), [ep, fr, fto, iv].map((o) => [o.id, 'time_point_reinserted']).sort());
+  assert.equal(fact(r.d, 'f0').valid_to, null);
+});

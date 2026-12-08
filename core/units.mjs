@@ -61,7 +61,7 @@
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { createHash } from 'node:crypto';
 import { nul, holdOp, heldWrite, V2_TYPES, TIME_REF_OPS } from './registry.mjs';
-import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
+import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem, reinsertWhy } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
 
 for (const t of ['create_unit', 'update_unit', 'move_unit']) V2_TYPES.add(t);
@@ -351,6 +351,7 @@ function createUnit(db, op, opts = {}) {
   for (const t of [n.time_from, n.time_to]) {
     const h = timeHeld(db, sp, t);
     if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
+    why ??= reinsertWhy(db, sp, t, op, opts, `敘事單位 ${id} 的時間點`); // 第四輪 I3
   }
   const cur = unitRow(db, id);
   if (cur && why) return hold(db, op, ...why);
@@ -403,7 +404,7 @@ function createUnit(db, op, opts = {}) {
 // overwrites 裡的值：字串照原樣，陣列存 JSON，沒有值存空值。
 const owText = (v) => (v == null ? null : typeof v === 'string' ? v : JSON.stringify(v));
 
-function updateUnit(db, op) {
+function updateUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
   if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
@@ -421,6 +422,8 @@ function updateUnit(db, op) {
   if (isTime) {
     const h = timeHeld(db, sp, value);
     if (h) return hold(db, op, 'time_point_ref_held', h, `敘事單位 ${d.unitId} 的時間點 ${value} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
+    const re = reinsertWhy(db, sp, value, op, opts, `敘事單位 ${d.unitId} 的時間點`); // 第四輪 I3
+    if (re) return hold(db, op, ...re);
     tp = field === 'time_from' ? unitTimeProblem(db, sp, value, u.time_to) : unitTimeProblem(db, sp, u.time_from, value);
     // 只管這筆操作自己引用的點；另一端是先前寫入的，缺了也不是這筆的錯
     if (tp?.problem === 'missing') tp = unitTimeProblem(db, sp, value, null);

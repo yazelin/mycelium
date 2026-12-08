@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS time_points(
   c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0, via TEXT);
 -- 節點的別名：alias 這個節點識別指的位置，現在由 node 這個節點代表（只有內容相同的插入合併時記）。見 timepoints.mjs。
 CREATE TABLE IF NOT EXISTS tp_alias(alias TEXT PRIMARY KEY, space TEXT, node TEXT);
+-- 時間點的移除紀錄（第四輪 I3）：remove_time_point 或版本 2 的整份清單拿掉一個點時記一列；之後同 id 的點再被加進來（重插），
+-- 記下重插那筆操作。沒帶世代資訊的引用碰到重插過的點時，用來判斷寫的人看過重插沒有。見 timepoints.mjs 的 reinsertWhy。
+CREATE TABLE IF NOT EXISTS tp_removed(space TEXT, id TEXT, op TEXT, hlc TEXT, reinsert_op TEXT, reinsert_hlc TEXT, reinsert_dev TEXT,
+  PRIMARY KEY(space, id, op));
 CREATE TABLE IF NOT EXISTS entities(
   id TEXT PRIMARY KEY, space TEXT, type TEXT, name TEXT, summary TEXT, merged_into TEXT,
   name_hlc TEXT, summary_hlc TEXT, created_hlc TEXT);
@@ -156,7 +160,7 @@ function expectedVectorColumns() {
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'tp_alias', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
+  'conflicts', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 

@@ -115,7 +115,28 @@ function hold(st, op, kind, against = null) {
 function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }, via = 'list') {
   const node = `${op.id}:${idx}`;
   sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false, names: new Set([node]), via });
+  for (const r of sp.removed?.get(id) ?? []) if (!r.re) r.re = { op: op.id, hlc: op.hlc, dev: op.dev }; // 第四輪 I3：重插
   return node;
+}
+
+// 事實 id 有一筆建立（remember）被擱置（待決定或保留先到者）：回那筆衝突 id（取最小，跟實作的 ORDER BY id 一致）或 null
+const heldFact = (st, space, id) => (id == null ? null : [...st.conflicts.entries()].filter(([, c]) => c.space === space && c.op.type === 'remember'
+  && c.op.data?.factId === id && (c.status === 'pending' || c.resolution === 'keep_first')).map(([k]) => k).sort()[0] ?? null);
+
+// 第四輪 I3：移除紀錄與「沒帶世代的引用碰到重插過的點」
+function recordRemoval(sp, op, id) {
+  if (!sp.removed) sp.removed = new Map();
+  if (!sp.removed.has(id)) sp.removed.set(id, []);
+  if (!sp.removed.get(id).some((r) => r.op === op.id)) sp.removed.get(id).push({ op: op.id, re: null });
+}
+function reinsertHeld(st, op, retry, pointId) {
+  const sp = st.spaces.get(op.space ?? null);
+  if (retry || pointId == null || pointId === '' || sp?.axis !== 'chapter') return null;
+  const rs = (sp.removed?.get(pointId) ?? []).filter((r) => r.re).map((r) => r.re)
+    .sort((a, b) => (a.hlc !== b.hlc ? (a.hlc < b.hlc ? 1 : -1) : a.op < b.op ? 1 : -1));
+  if (!rs.length) return null;
+  if (String(op.dev ?? '') === rs[0].dev && String(op.hlc ?? '') > rs[0].hlc) return null;
+  return hold(st, op, 'time_point_reinserted', rs[0].op);
 }
 
 // 5.9：label 較晚者勝，同 hlc 比字串；兩個不同的值相爭時，輸的那個（被蓋掉的值）記進 overwrites。
@@ -180,6 +201,7 @@ function applyList(st, op, items) {
       // 順序完全相同：沒有人動位置，只換 label
       for (const p of points) { const n = live(sp, p.id); n.label = p.label; n.labelHlc = op.hlc; }
     } else {
+      if (op.v === 2) { const keep = new Set(points.map((p) => p.id)); for (const id of cur) if (!keep.has(id)) recordRemoval(sp, op, id); }
       sp.nodes = new Map();
       let prev = null;
       points.forEach((p, i) => {
@@ -203,7 +225,7 @@ function applyList(st, op, items) {
   });
   // 版本 2：先在複本上加點，用實際的新順序檢查有沒有新的倒置（第三輪 2）
   if (op.v === 2) {
-    const copy = { ...sp, nodes: new Map([...sp.nodes].map(([k, n]) => [k, { ...n, names: new Set(n.names ?? []) }])) };
+    const copy = { ...sp, removed: new Map(), nodes: new Map([...sp.nodes].map(([k, n]) => [k, { ...n, names: new Set(n.names ?? []) }])) };
     addNew(copy);
     const was = new Map(cur.map((id, i) => [id, i]));
     const now = new Map(order(copy).map((id, i) => [id, i]));
@@ -288,7 +310,7 @@ function insert(st, op, retry) {
   return finish(sp);
 }
 
-function update(st, op) {
+function update(st, op, retry) {
   const d = op.data ?? {};
   const sp = chapterSpace(st, op);
   const id = pid(d);
@@ -297,6 +319,7 @@ function update(st, op) {
   if (ah) return hold(st, op, 'time_point_ref_held', ah);
   const n = live(sp, id);
   if (!n) return hold(st, op, 'time_point_violation');
+  if (reinsertHeld(st, op, retry, id)) return 'held';
   setLabel(st, n, op, d.label);
   return finish(sp);
 }
@@ -325,6 +348,7 @@ function remove(st, op, retry) {
   if (!retry && !n.names.has(d.fromNode)) return hold(st, op, 'time_point_moved', n.key[2]);
   if (refs(st, op.space ?? null, id) > 0) return hold(st, op, 'time_point_violation');
   n.vacated = true; n.id = null;
+  recordRemoval(sp, op, id);
   return finish(sp);
 }
 
@@ -354,10 +378,14 @@ function run(st, op, retry = false) {
     case 'create_space': return createSpace(st, op, retry);
     case 'set_chapters': return applyList(st, op, d.chapters ?? []);
     case 'insert_time_point': return insert(st, op, retry);
-    case 'update_time_point': return update(st, op);
+    case 'update_time_point': return update(st, op, retry);
     case 'move_time_point': return move(st, op, retry);
     case 'remove_time_point': return remove(st, op, retry);
     case 'remember':
+      if (op.v !== 2) {
+        for (const t of [d.objectFact, ...(d.supersedes ?? [])]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
+      }
+      if (op.v !== 2 && (reinsertHeld(st, op, retry, d.validFrom) || reinsertHeld(st, op, retry, d.validTo))) return 'held';
       if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
       // 被取代的舊事實：還沒有失效點的，失效點設成新事實的生效點
       for (const old of d.supersedes ?? []) {
@@ -366,10 +394,12 @@ function run(st, op, retry = false) {
       }
       return 'applied';
     case 'invalidate': {
+      if (op.v !== 2) for (const t of [d.factId, d.by]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
       // 舊格式的失效：事實不存在就沒事；已有失效點而且不晚於這次的，不動；否則失效點改成這次的。
       // 章節軸比先後要兩個點都在清單裡，不在就是資料有誤（整筆略過）。
       const f = st.facts.get(d.factId);
       if (!f) return 'applied';
+      if (op.v !== 2 && reinsertHeld(st, op, retry, d.at)) return 'held';
       if (f.to != null && f.to !== '') {
         const sp = st.spaces.get(f.space);
         let a = f.to;
@@ -387,6 +417,7 @@ function run(st, op, retry = false) {
       return 'applied';
     }
     case 'log_episode':
+      if (op.v !== 2 && !st.episodes.has(d.episodeId) && reinsertHeld(st, op, retry, d.at)) return 'held';
       if (!st.episodes.has(d.episodeId)) st.episodes.set(d.episodeId, { space: op.space ?? null, at: d.at ?? null });
       return 'applied';
     case 'resolve_conflict': {

@@ -195,7 +195,28 @@ function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx, 
     VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?)`,
   node, nul(space), id, nul(label), nul(labelHlc), nul(afterNode), nul(afterId),
   String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx, via);
+  // 這個 id 被移除過、還沒記重插：這筆就是重插（第四輪 I3）
+  run(db, 'UPDATE tp_removed SET reinsert_op = ?, reinsert_hlc = ?, reinsert_dev = ? WHERE space IS ? AND id = ? AND reinsert_op IS NULL',
+    String(op.id), String(op.hlc ?? ''), String(op.dev ?? ''), nul(space), id);
   return node;
+}
+
+// 記一筆移除（第四輪 I3）
+function recordRemoval(db, op, space, id) {
+  run(db, 'INSERT OR IGNORE INTO tp_removed(space, id, op, hlc) VALUES (?,?,?,?)', nul(space), id, String(op.id), String(op.hlc ?? ''));
+}
+
+// 沒帶世代資訊、只用 id 引用時間點的操作（改名、單位的時間欄位、版本 1 的紀錄、事實起訖與失效）：這個 id 被移除後又重插過，
+// 寫的人看過重插沒有？操作紀錄沒有因果資訊，只認得一種情況：寫這筆的就是重插那台、而且排在重插之後。其餘一律當成沒看過，
+// 擱置成 time_point_reinserted（寧可誤報；作者選改採後到者就照套）。回 null 或 [衝突種類, 對象, 說明]。
+export function reinsertWhy(db, sp, id, op, opts = {}, what = '引用的時間點') {
+  if (opts.retry || id == null || id === '' || sp?.time_axis !== 'chapter') return null;
+  const r = get(db, `SELECT reinsert_op, reinsert_hlc, reinsert_dev FROM tp_removed WHERE space IS ? AND id = ? AND reinsert_op IS NOT NULL
+    ORDER BY reinsert_hlc DESC, reinsert_op DESC LIMIT 1`, nul(sp.id), id);
+  if (!r) return null;
+  if (String(op.dev ?? '') === r.reinsert_dev && String(op.hlc ?? '') > r.reinsert_hlc) return null;
+  return ['time_point_reinserted', r.reinsert_op,
+    `${what} ${id} 被移除後又以同一個 id 重插過，這筆沒帶世代資訊，認不出寫的人指的是舊的點還是重插的點，跟著擱置`];
 }
 
 // 別名：alias 這個節點識別指的位置，現在由 node 代表。
@@ -311,6 +332,11 @@ export function seedList(db, op, items) {
       run(db, 'UPDATE time_points SET label = ?, label_hlc = ? WHERE space IS ? AND id = ? AND vacated = 0', nul(p.label), nul(op.hlc), space, p.id);
     }
   } else {
+    // 版本 2 的整份清單拿掉的點也算移除（第四輪 I3）；版本 1（舊程式寫的）照舊不記，重播結果不變
+    if (isV2(op)) {
+      const keep = new Set(points.map((p) => p.id));
+      for (const id of cur) if (!keep.has(id)) recordRemoval(db, op, space, id);
+    }
     run(db, 'DELETE FROM time_points WHERE space IS ?', space);
     run(db, 'DELETE FROM tp_alias WHERE space IS ?', space);
     let prev = null;
@@ -511,7 +537,7 @@ function insertTimePoint(db, op, opts = {}) {
   return finish(db, sp, next);
 }
 
-function updateTimePoint(db, op) {
+function updateTimePoint(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = chapterSpace(db, op);
   const id = pointId(d);
@@ -521,6 +547,8 @@ function updateTimePoint(db, op) {
   if (held) return holdOp(db, op, 'time_point_ref_held', held, `改名的時間點 ${id} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要改名的時間點不存在：${id}`);
+  const re = reinsertWhy(db, sp, id, op, opts, '要改名的時間點');
+  if (re) return holdOp(db, op, ...re);
   setLabel(db, op, node, d.label);
   return finish(db, sp, null);
 }
@@ -561,6 +589,7 @@ function removeTimePoint(db, op, opts = {}) {
   const refs = pointRefs(db, sp.id, id);
   if (refs > 0) return holdOp(db, op, 'time_point_violation', null, `時間點 ${id} 已被引用（${refs} 處），不能移除`);
   vacate(db, node);
+  recordRemoval(db, op, sp.id, id);
   return finish(db, sp, currentIds(db, sp).filter((x) => x !== id));
 }
 
