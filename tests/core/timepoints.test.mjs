@@ -576,11 +576,10 @@ test('timeRefProblem：引用的點不在清單、或區間倒置，回傳說明
 // 版本 2 的 remember 在套用層檢查（Task 6）；事件表與版本 2 的 supersede 留給 Task 7。
 const v2fact = (factId, validFrom, validTo, k, dev) => mkOp('remember',
   { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom, validTo, audience: 'public' }, k, { dev, v: 2 });
-const withE1 = (ids) => [...ab(ids), mkOp('create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 5)];
 // 主控 2026-12-08 裁定（偏離設計 5.9 的「整筆略過」，待作者確認）：這個點可能是被另一台並行移除的，
 // 略過就是合法的事實無紀錄消失，所以擱置成待決定衝突。
 test('版本 2 的引用操作：引用的點已被另一台移除，擱置成 fact_time_missing（不略過）', () => {
-  const gone = [...withE1(['a', 'x', 'b', 'c']), rm('x', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+  const gone = [...ab(['a', 'x', 'b', 'c']), rm('x', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
   const d1 = assertThreeWay(gone, { late: [gone.at(-2).id] });
   assert.deepEqual(d1.facts, []);
   assert.deepEqual(d1.conflicts.map((c) => [c.id, c.kind, c.status]), [[gone.at(-1).id, 'fact_time_missing', 'pending']]);
@@ -589,7 +588,7 @@ test('版本 2 的引用操作：引用的點已被另一台移除，擱置成 f
 // 5.9 沒有規定：引用的點都在，但另一台的移動排在前面，讓這筆事實的區間變成開始晚於結束。
 // 先比照敘事單位擱置成待決定衝突（待作者確認）。
 test('版本 2 的引用操作：另一台移動之後區間倒置，擱置成 fact_time_inverted（設計 5.9 沒寫，待作者確認）', () => {
-  const moved = [...withE1(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+  const moved = [...ab(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
   const d = assertThreeWay(moved, { late: [moved.at(-2).id] });
   assert.deepEqual(d.facts, []);
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [[moved.at(-1).id, 'fact_time_inverted', 'pending']]);

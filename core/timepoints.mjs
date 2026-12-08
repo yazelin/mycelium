@@ -128,10 +128,11 @@ export const ORDER_CHECKS = [
   },
 ];
 
-// 給「寫入時間引用」的操作在套用層用（Task 6、7 的版本 2 操作；舊格式的 remember、log_episode、invalidate 不能加，
+// 給「寫入時間引用」的操作在套用層用（版本 2 的操作，類型列在 registry.mjs 的 TIME_REF_OPS；舊格式的 remember、log_episode、invalidate 不能加，
 // 會改變舊操作的重播結果）。章節軸的空間裡檢查引用的時間點，沒問題回 null，有問題回 { problem, detail }：
-//   problem 'missing'：引用的時間點不在清單裡。設計 5.9「引用的對象不存在：整筆略過」，呼叫端丟一般的 Error。
-//   problem 'inverted'：區間的開始晚於結束。5.9 沒有規定套用層怎麼處理，等作者決定之後由呼叫端照做。
+//   problem 'missing'：引用的時間點不在清單裡。設計 5.9 寫「引用的對象不存在：整筆略過」，但這個點可能是被另一台並行移除的，
+//     現有的呼叫端（敘事單位、版本 2 的 remember）都擱置成待決定衝突（主控 2026-12-08 裁定，待作者確認）。
+//   problem 'inverted'：區間的開始晚於結束。5.9 沒有規定套用層怎麼處理，現有的呼叫端先擱置（待作者確認）。
 // 並行時另一台可能已經移除或移動了這個點，所以寫入前檢查過，套用時還要再查一次。
 //   points：這筆操作引用的時間點 id（空值略過）；intervals：[開始, 結束] 的陣列（任一端空值就略過）。
 export function timeRefProblem(db, space, { points = [], intervals = [] } = {}) {

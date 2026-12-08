@@ -205,7 +205,7 @@ test('版本 1 的 remember 重播後 object_kind 由舊欄位推出', () => {
   const ops = [...baseOps(), v1('f1', 10, { objectEntity: 'e2' }), v1('f2', 11, { objectFact: 'f1' }), v1('f3', 12, { objectText: '城裡' }),
     v1('f4', 13, {}), v1('f5', 14, { objectText: '' }),
     // 舊程式寫得出同時帶幾欄的操作：依 entity、fact、text 的順序取第一個非空的
-    v1('f6', 15, { objectEntity: 'e2', objectText: '城裡' }), v1('f7', 16, { objectFact: 'f1', objectText: '城裡' }),
+    v1('f6', 15, { objectEntity: 'e2', objectText: '城裡' }), v1('f7', 16, { objectFact: 'f1', objectText: '城裡' }), v1('f10', 19, { objectEntity: 'e2', objectFact: 'f1' }),
     // 舊格式不檢查引用存不存在，照舊寫入
     v1('f8', 17, { objectEntity: '沒有這個人' }),
     // 不帶 v 的操作帶了新欄位（舊程式不認得、照舊忽略）：新欄位不生效
@@ -222,6 +222,7 @@ test('版本 1 的 remember 重播後 object_kind 由舊欄位推出', () => {
     f7: ['entity', 'fact', 'f1', null, 'f1', '城裡', opId(16)],
     f8: ['entity', 'entity', '沒有這個人', '沒有這個人', null, null, opId(17)],
     f9: ['entity', 'text', null, null, null, '城裡', opId(18)],
+    f10: ['entity', 'entity', 'e2', 'e2', 'f1', null, opId(19)],
   });
 });
 

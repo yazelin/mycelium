@@ -232,6 +232,40 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
   assert.deepEqual(store.listConflicts('demo'), []);
 });
 
+test('remember 的 subject／object 與 get_unit：主詞是敘事單位、受詞是時間點與文字；缺主詞、缺 validFrom、對象不存在回 isError', async () => {
+  const body = (r) => JSON.parse(r.result.content[0].text);
+  const base = { space: 'demo', audience: 'public', author: 'test' };
+  const { out, store } = await session([
+    call(1, 'create_unit', { space: 'demo', id: '作品', kind: 'work', title: '示範作品' }),
+    call(2, 'create_unit', { space: 'demo', id: '章', parent: '作品', kind: '章', title: '第一章' }),
+    call(3, 'remember', { ...base, subject: { kind: 'unit', id: '章' }, predicate: '預計收於', object: { kind: 'time_point', id: '二' } }),
+    call(4, 'remember', { ...base, subject: { kind: 'unit', id: '章' }, predicate: '狀態', object: { kind: 'text', text: '初稿' } }),
+    call(5, 'get_unit', { space: 'demo', unitId: '章', audiences: ['public'] }),
+    call(6, 'remember', { ...base, predicate: '狀態', objectText: '沒有主詞', validFrom: '一' }),
+    call(7, 'remember', { ...base, subject: { kind: 'entity', id: '某人' }, predicate: '狀態', objectText: '沒有時間' }),
+    call(8, 'remember', { ...base, subject: { kind: 'unit', id: '沒有這個單位' }, predicate: '狀態', objectText: '初稿' }),
+    call(9, 'remove_time_point', { space: 'demo', id: '二' }),
+    call(10, 'get_unit', { space: 'demo', unitId: '章' }),
+    call(11, 'get_unit', { space: 'demo', unitId: '沒有這個單位', audiences: ['public'] }),
+    call(12, 'get_unit', { space: 'demo', unitId: '章', audiences: ['public'], work: '作品' }),
+  ]);
+  for (const i of [0, 1, 2, 3, 4, 10, 11]) assert.equal(out[i].result.isError, undefined, out[i].result.content[0].text);
+  assert.deepEqual(body(out[3]).sameKindActive, []);
+  const u = body(out[4]);
+  assert.deepEqual([u.unit.id, u.unit.title, u.present], ['章', '第一章', []]);
+  assert.deepEqual(u.facts.map((f) => [f.subject_kind, f.subject_id, f.predicate, f.object_kind, f.object_ref, f.object_text]),
+    [['unit', '章', '預計收於', 'time_point', '二', null], ['unit', '章', '狀態', 'text', null, '初稿']]);
+  for (const [i, re] of [[5, /缺少必填參數：subjectId/], [6, /缺少必填參數：validFrom/], [7, /找不到.*沒有這個單位/], [8, /已被引用/], [9, /缺少必填參數：audiences/]]) {
+    assert.equal(out[i].result.isError, true);
+    assert.match(out[i].result.content[0].text, re);
+  }
+  assert.equal(body(out[10]), null);
+  assert.equal(body(out[11]).unit.id, '章');
+  const ops = store.oplog.readAll().filter((o) => o.type === 'remember');
+  assert.equal(ops.length, 2);
+  assert.ok(ops.every((o) => o.v === 2 && o.data.subjectKind === 'unit' && typeof o.data.subjectGen === 'string'));
+});
+
 test('list_merges 列出待決定的合併，resolve_merge 選定後生效', async () => {
   const { out, store } = await session([
     call(1, 'upsert_entity', { space: 'demo', type: 'person', name: '林小雨' }),
