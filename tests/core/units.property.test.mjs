@@ -216,7 +216,7 @@ function identities(byId) {
 }
 
 const newStats = () => ({ moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0, refHeld: 0, sawChecks: 0,
-  aliasChecks: 0, dupRefHeld: 0, clashSameNow: 0, basedChecks: 0 });
+  aliasChecks: 0, dupRefHeld: 0, clashSameNow: 0, basedChecks: 0, ordNotes: 0, ordSame: 0, outApplied: 0, outLost: 0, outHeld: 0, outRejected: 0 });
 
 // 依排序逐筆套用，檢查性質與規格斷言。回傳統計。
 function stepCheck({ ops, seen }) {
@@ -251,12 +251,28 @@ function stepCheck({ ops, seen }) {
       const x = row(a.unit_id);
       const o = byId.get(a.alias);
       assert.ok(x && o && o.type === 'create_unit' && o.data.unitId === x.id, `${where}：別名 ${a.alias} 不是建立 ${a.unit_id} 的操作`);
-      assert.equal(ident(o), ident(effective(o, x)), `${where}：${a.alias} 被當成 ${x.id}（${x.created_op} 建的）的同一筆建立，但兩筆建立的內容或上層的建立身分不同`);
+      // 規格斷言：別名成立而兩筆建立寫的排序鍵不同（位置採先到者的），overwrites 一定有一筆記下後到者想要的位置；相同就沒有。
+      // 「位置是否不同」另外算，不放進 ident。
+      const eff = effective(o, x);
+      const note = db.prepare('SELECT entity_id, field, old_value, new_value, hlc FROM overwrites WHERE id = ?').get(`${a.alias}:unit:create_ord`);
+      if (o.data.ord !== eff.data.ord) {
+        stats.ordNotes++;
+        assert.deepEqual(note && { ...note }, { entity_id: x.id, field: 'unit.create_ord', old_value: JSON.stringify({ op: o.id, ord: o.data.ord }),
+          new_value: JSON.stringify({ op: eff.id, ord: eff.data.ord }), hlc: o.hlc }, `${where}：${a.alias} 併進 ${x.id}，它想要的位置（${o.data.ord}）沒被採用，卻沒有留下紀錄`);
+      } else {
+        stats.ordSame++;
+        assert.equal(note, undefined, `${where}：${a.alias} 的排序鍵跟先到者相同，不該有位置差異的紀錄`);
+      }
+      assert.equal(ident(o), ident(eff), `${where}：${a.alias} 被當成 ${x.id}（${x.created_op} 建的）的同一筆建立，但兩筆建立的內容或上層的建立身分不同`);
     }
   };
-  const quiet = console.warn; console.warn = () => {};
+  // 重播時「略過並警告」的操作（明確拒絕）：看警告訊息裡的操作 id
+  let warned = [];
+  const rejected = (op) => warned.some((m) => m.includes(`略過無法套用的操作 ${op.id}（`));
+  const quiet = console.warn; console.warn = (m) => { warned.push(String(m)); };
   try {
     for (const op of ops.slice().sort(compareOps)) {
+      warned = [];
       const d = op.data;
       const target = ['update_unit', 'move_unit', 'create_unit'].includes(op.type) ? row(d.unitId) : undefined;
       const parentBefore = (op.type === 'create_unit' || op.type === 'move_unit') ? row(d.parent) : undefined;
@@ -293,30 +309,61 @@ function stepCheck({ ops, seen }) {
           if (d.basedOn != null) { stats.basedChecks++; assertSaw(op, basedBefore, d.basedOnGen, '以它為本'); }
         }
       }
+      // 規格斷言：每一筆 update_unit、move_unit 的結局只能是下面四種之一，各有各的條件。「資料列沒變」不算交代。
+      //   生效：資料列就是操作寫的，而且建立身分核對過。
+      //   較晚者勝輸了（只有更新）：overwrites 有這筆，記的是它沒被採用的值；建立身分一樣核對過。
+      //     （這裡依排序逐筆套用，時間戳只會越來越大，實際上走不到這一類；較晚者勝的輸贏由定向測試與三向比對負責。）
+      //   擱置：conflicts 有這筆，資料列沒變。
+      //   明確拒絕（略過並警告）：只能是格式本身就錯的操作。產生器故意產的只有兩種：把非作品的 kind 改成 work、把單位移到自己底下。
+      //     引用的對象從來不存在的操作，產生器不產；落到這一類就是有合法操作被當成無效輸入丟掉。
       if (op.type === 'update_unit') {
-        if (changed) assertSaw(op, target, d.unitGen, '更新');
-        if (d.field === 'time_from' || d.field === 'time_to') {
-          // 規格斷言：改時間範圍的更新只能是「生效」「較晚者勝輸了（有 overwrites）」「留下衝突紀錄」三者之一。
-          stats.timeUpdates++;
-          const lost = !!db.prepare('SELECT 1 AS x FROM overwrites WHERE id = ?').get(`${op.id}:unit:${d.field}`);
-          const inEffect = !!after && !conflict() && after[d.field] === (d.value ?? null);
-          if (!inEffect && !lost) stats.timeHeld++;
-          assert.ok(inEffect || lost || conflict(), `${op.id} 改 ${d.unitId} 的 ${d.field} 沒生效，也沒有留下紀錄`);
+        const want = d.field === 'present' ? (d.value ? JSON.stringify(d.value) : null) : (d.value ?? null);
+        const got = after ? after[d.field === 'present' ? 'present_json' : d.field] : undefined;
+        const ow = db.prepare('SELECT old_value, new_value FROM overwrites WHERE id = ?').get(`${op.id}:unit:${d.field}`);
+        const isTime = d.field === 'time_from' || d.field === 'time_to';
+        if (isTime) stats.timeUpdates++;
+        if (conflict()) {
+          stats.outHeld++;
+          if (isTime) stats.timeHeld++;
+          assert.ok(!changed, `${op.id} 被擱置卻改了單位`);
+        } else if (rejected(op)) {
+          stats.outRejected++;
+          assert.ok(!changed, `${op.id} 被拒絕卻改了單位`);
+          const g = byId.get(d.unitGen);
+          assert.ok(d.field === 'kind' && g?.type === 'create_unit' && g.data.unitId === d.unitId && (d.value === 'work') !== (g.data.parent == null),
+            `${op.id} 被當成無效輸入略過，但它不是產生器故意產的格式錯誤（${JSON.stringify(d)}）`);
+        } else if (after && got === want && (!ow || ow.new_value === want)) {
+          stats.outApplied++;
+          assertSaw(op, target, d.unitGen, '更新');
+        } else if (ow && ow.old_value === want) {
+          stats.outLost++;
+          assert.ok(!changed, `${op.id} 較晚者勝輸了卻改了單位`);
+          assertSaw(op, target, d.unitGen, '更新（較晚者勝輸了）');
+        } else {
+          assert.fail(`${op.id} 改 ${d.unitId} 的 ${d.field}：沒生效、沒有 overwrites、沒有衝突紀錄、也不是被拒絕的格式錯誤`);
         }
       }
       if (op.type === 'move_unit') {
         stats.moves++;
         if (after && after.placed_op === op.id) {
           stats.applied++;
+          assert.ok(!conflict(), `${op.id} 生效了卻留著衝突紀錄`);
+          assert.deepEqual([after.parent, after.ord], [d.parent ?? null, d.ord], `${op.id} 生效了，位置卻不是它寫的`);
           assertSaw(op, target, d.unitGen, '移動');
           if (d.parent != null) assertSaw(op, parentBefore, d.parentGen, '移到它底下');
-          // 規格斷言：生效的移動，寫的人一定看過上一筆擺放它的操作（還沒被移動過的：看過內容相同的建立，上面已核對）
+          // 規格斷言：生效的移動，寫的人一定看過上一筆擺放它的操作（還沒被移動過的：看過同一個身分的建立，上面已核對）
           if (target.placed_op !== target.created_op) {
             assert.ok(seen.get(op.id).has(target.placed_op), `${op.id} 生效了，但寫它的裝置沒看過上一筆擺放（${target.placed_op}）`);
           }
-        } else {
-          assert.ok(!changed, `${op.id} 沒生效卻改了單位`);
+        } else if (conflict()) {
+          assert.ok(!changed, `${op.id} 被擱置卻改了單位`);
           if (db.prepare("SELECT 1 AS x FROM conflicts WHERE id = ? AND status = 'pending'").get(op.id)) stats.held++;
+        } else if (rejected(op)) {
+          stats.outRejected++;
+          assert.ok(!changed, `${op.id} 被拒絕卻改了單位`);
+          assert.ok(d.parent === d.unitId, `${op.id} 被當成無效輸入略過，但它不是產生器故意產的格式錯誤（${JSON.stringify(d)}）`);
+        } else {
+          assert.fail(`${op.id} 移動 ${d.unitId}：沒生效、沒有衝突紀錄、也不是被拒絕的格式錯誤`);
         }
       }
       if (db.prepare("SELECT 1 AS x FROM conflicts WHERE id = ? AND kind = 'unit_ref_held'").get(op.id)) stats.refHeld++;
@@ -355,5 +402,7 @@ test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   // 兩種容易漏報的型態，產生器要真的產出來
   assert.ok(total.dupRefHeld >= 5, `「重複的建立，上層的建立身分對不上」太少：${JSON.stringify(total)}`);
   assert.ok(total.clashSameNow >= 3, `「內容跟目前碰巧相同、但不是同一個身分的建立」太少：${JSON.stringify(total)}`);
+  assert.ok(total.ordNotes > 50 && total.ordSame > 50, `別名的位置差異（有、沒有）跑得太少：${JSON.stringify(total)}`);
+  assert.ok(total.outApplied > 300 && total.outHeld > 100 && total.outRejected > 10, `更新、移動的結局有的太少：${JSON.stringify(total)}`);
   if (process.env.UNITS_PROP_STATS) console.log(JSON.stringify(total));
 });

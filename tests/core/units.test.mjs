@@ -451,6 +451,37 @@ test('是不是同一筆建立，比的是建立當時寫的內容，不看單�
   assert.deepEqual([kinds(d6), d6.unit_alias, unit(d6, 'z').space], [[[z2.id, 'unit_clash', 'pending']], [], 's1']);
 });
 
+test('兩筆建立只差在排序鍵：併成同一筆、位置採先到者的，後到者想要的位置在 overwrites 留一筆（每一種到達順序都一樣）', (t) => {
+  quiet(t);
+  const base = tree(); // w 底下 x（g）、y（n）
+  const W = opId(10);
+  const mk = (k, dev, ord) => mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: W, kind: '章', title: 'c', ord }, k, { dev, v: 2 });
+  const a = mk(20, 'A', 'i'); // 甲：排在 x 與 y 之間
+  const b = mk(21, 'B', 'q'); // 乙：排在 y 之後
+  const note = { id: `${b.id}:unit:create_ord`, entity_id: 'c', field: 'unit.create_ord', old_value: JSON.stringify({ op: b.id, ord: 'q' }),
+    new_value: JSON.stringify({ op: a.id, ord: 'i' }), hlc: b.hlc };
+  const r1 = assertEveryArrival(base, [a, b]);
+  assert.deepEqual([r1.count, r1.d.conflicts, r1.d.unit_alias, r1.d.overwrites], [2, [], [{ alias: b.id, unit_id: 'c' }], [note]]);
+  assert.deepEqual(order([...base, a, b]), ['w', 'x', 'c', 'y']);
+  assertThreeWay([...base, a, b], { late: [a.id] });
+  // 先到的那筆之後被移動過：比的還是兩筆建立寫的排序鍵；乙之後用自己的建立身分更新照常生效
+  const moved = mkOp('move_unit', { unitId: 'c', unitGen: a.id, parent: 'x', parentGen: opId(11), fromParent: 'w', fromPlaced: a.id, ord: 'q' }, 22, { dev: 'A', v: 2 });
+  const upd = uu('c', 'status', '草稿', 23, 'B', b.id);
+  const r2 = assertEveryArrival(base, [a, b, moved, upd]);
+  assert.deepEqual([r2.count, r2.d.conflicts, r2.d.overwrites], [24, [], [note]]);
+  assert.deepEqual([unit(r2.d, 'c').parent, unit(r2.d, 'c').ord, unit(r2.d, 'c').status], ['x', 'q', '草稿']);
+  // 移動比乙的建立早（依排序）：乙寫的排序鍵碰巧等於移動後的，還是記一筆（先到那筆建立寫的是 i）
+  const early = mkOp('move_unit', { ...moved.data }, 20, { dev: 'C', v: 2 }); // hlc 介於 a 與 b 之間（同一個序號，裝置 C 排在 A 之後）
+  const r3 = assertEveryArrival(base, [a, early, b]);
+  assert.deepEqual([r3.d.conflicts, r3.d.overwrites, unit(r3.d, 'c').ord], [[], [note], 'q']);
+  // 排序鍵相同：不記；三台各建、兩台不同：各記各的
+  const same = assertEveryArrival(base, [a, mk(21, 'B', 'i')]);
+  assert.deepEqual([same.d.overwrites, same.d.unit_alias.length], [[], 1]);
+  const c3 = mk(22, 'C', 'i');
+  const three = assertEveryArrival(base, [a, b, c3]);
+  assert.deepEqual([three.d.overwrites, three.d.unit_alias.map((x) => x.alias)], [[note], [b.id, c3.id]]);
+});
+
 test('沒帶建立身分、或帶錯的操作：不套用，擱置成 unit_ref_held（改採後到者也不套）', () => {
   const ops = [...tree(), mkOp('update_unit', { unitId: 'x', field: 'title', value: '沒帶身分' }, 20, { v: 2 }),
     uu('x', 'title', '帶錯身分', 21, 'A', '不是這筆'), mkOp('create_unit', { unitId: 'c', parent: 'x', kind: '章', title: 'c', ord: 'g' }, 22, { v: 2 }),

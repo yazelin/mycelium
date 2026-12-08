@@ -19,6 +19,12 @@
 //   兩台各自建立同一個單位（建立當時寫的內容相同，見 createSig；不看單位後來被改成什麼樣）視為同一筆：
 //   後到那筆的操作 id 記進 unit_alias，當成同一個建立身分（只有這一種別名）。
 //   重複的建立一樣先核對 parentGen、basedOnGen，對不上就擱置，不會成為別名。
+//   指紋不含排序鍵：兩筆建立只差在 ord 也是同一筆，位置採先到者的（依操作排序在前的那筆），
+//   後到者想要的位置寫進 overwrites 留底，不進待決定衝突、不擋操作：
+//     id = '<後到那筆的操作 id>:unit:create_ord'、entity_id = 單位 id、field = 'unit.create_ord'、
+//     old_value = 沒採用的 {"op": 後到那筆的操作 id, "ord": 它寫的排序鍵}、
+//     new_value = 採用的 {"op": 先到那筆的操作 id, "ord": 它寫的排序鍵}（都是 JSON 字串）、hlc = 後到那筆的 hlc。
+//   ord 相同不記。比的是先到那筆建立寫的排序鍵（units.created_ord），單位之後被移動過也一樣。
 //
 // 不變的性質（靠套用層的檢查維持，所以跟操作到達的順序無關）：
 //   - 最上層的單位一定是 work，非最上層的一定不是 work。「是不是最上層」建立後不會變：
@@ -33,7 +39,7 @@
 //     只比上層不夠：另一台把它移走又移回原來的上層，上層相同但寫的人沒看過那兩次移動。沒帶 fromPlaced 的也擱置。
 //     作者選改採後到者時跳過這項比對。
 //   unit_cycle：移動後沿 parent 會走回自己，擱置（改採後到者時照查，環還在就維持待決定）。
-//   unit_clash：同一個 id 被建立兩次而且內容不同，後到者擱置；只能保留先到者（要後到者的內容，用 update_unit、move_unit 改）。
+//   unit_clash：同一個 id 被建立兩次而且建立內容的指紋不同，後到者擱置；只能保留先到者（要後到者的內容，用 update_unit、move_unit 改）。
 //     比的是兩筆建立的原始內容（units.created_sig），相同就是同一筆。
 //   unit_time_inverted：time_from 晚於 time_to（另一台改了另一端、或移動了時間點）。設計 5.9 沒有規定，先擱置。
 //   unit_time_missing：引用的時間點不在清單裡（另一台移除了它）。主控 2026-12-08 裁定，偏離設計 5.9 的「整筆略過」，
@@ -353,7 +359,16 @@ function createUnit(db, op, opts = {}) {
     // 指紋相同是同一筆（位置以先到者為準）；不同就擱置，而且重試也不套用（只能保留先到者）。
     if (sig === cur.created_sig) {
       // 這筆操作的 id 也是這個單位的建立身分（寫它的那台之後帶的是這個 id）
-      if (op.id !== cur.created_op) run(db, 'INSERT OR REPLACE INTO unit_alias(alias, unit_id) VALUES (?,?)', String(op.id), id);
+      if (op.id !== cur.created_op) {
+        run(db, 'INSERT OR REPLACE INTO unit_alias(alias, unit_id) VALUES (?,?)', String(op.id), id);
+        // 兩筆建立只差在排序鍵：位置採先到者的，後到者想要的位置記一筆（不擋操作、不進待決定衝突）。
+        // 比的是先到那筆建立寫的排序鍵（created_ord），不是單位現在的位置（可能已經被移動過）。
+        if (n.ord !== cur.created_ord) {
+          run(db, 'INSERT OR IGNORE INTO overwrites(id, entity_id, field, old_value, new_value, hlc) VALUES (?,?,?,?,?,?)',
+            `${op.id}:unit:create_ord`, id, 'unit.create_ord', JSON.stringify({ op: String(op.id), ord: n.ord }),
+            JSON.stringify({ op: cur.created_op, ord: cur.created_ord }), nul(op.hlc));
+        }
+      }
       return undefined;
     }
     return hold(db, op, 'unit_clash', cur.created_op,
@@ -376,9 +391,9 @@ function createUnit(db, op, opts = {}) {
   if (why) return hold(db, op, ...why);
 
   run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
-    created_hlc, created_op, placed_op, created_sig) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?)`,
+    created_hlc, created_op, placed_op, created_sig, created_ord) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)`,
   id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, n.status, n.source, presentJson, n.based_on,
-  nul(op.hlc), String(op.id), String(op.id), sig);
+  nul(op.hlc), String(op.id), String(op.id), sig, n.ord);
   return undefined;
 }
 
