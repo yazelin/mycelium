@@ -12,7 +12,7 @@ const space = { type: 'string', description: '空間 id（必填）' };
 const audiences = { type: 'array', items: S, description: AUD_READ };
 const obj = (properties, required) => ({ type: 'object', properties, required });
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: 'log_episode',
     description: '記錄一段原始對話或事件（情節片段）。事實的來源紀錄；之後 remember 可用 sourceEpisode 指回它。',

@@ -1,0 +1,258 @@
+// 盤點表：每一種操作裡「用 id 指向既有對象」的欄位，各自有沒有保護。
+// tests/core/ref-inventory.test.mjs 用它核對：操作類型、Store 的寫入方法、MCP 工具、操作裡出現的每個欄位，沒登記在這裡的就紅。
+// 新增操作或欄位時要回來補一列，並寫明它被擱置、被決定不採用、被並行移除或移動時的結局。
+//
+// 每種操作：
+//   writers：寫出它的 Store 方法；tools：對應的 MCP 工具。
+//   v：Store 寫出的格式版本。story、social 各寫 1、2，或 'refs'（帶了下面任何一個有 gen 的引用欄位、或 v2Fields 的欄位就是 2，否則 1）。
+//   creates：這筆操作建立的對象的 id 欄位（值是同 id 再寫一次時的結局）。
+//   refs：指向既有對象的欄位。每列：
+//     to       指向什麼（entity、fact、time_point、unit、episode、merge、conflict）
+//     gen      帶身分或擺放的欄位名（沒有就是 null）；genIn 是哪些空間種類的 Store 寫入會帶（預設只有 story）
+//     check    套用層做的核對
+//     held     對象的寫入被擱置、被決定不採用時的結局
+//     gone     對象被並行移除、移動、同 id 重建時的結局
+//     gap      還沒補的缺口（字串）；補完就拿掉。open 是已知但這一輪不補、要主控裁定的（字串）。
+//   plain：其餘不指向任何對象的欄位。
+// 結局的用語：擱置（留待決定衝突）、略過（丟錯、重播時警告）、較晚者勝、靜默生效（漏報）、懸空（漏報）。
+
+const ENTITY_NOTE = '實體沒有建立身分：同 id 的建立併成同一個實體（逐欄位較晚者勝），沒有刪除、不會被擱置';
+
+export const INVENTORY = {
+  create_space: {
+    writers: ['createSpace'], tools: [],
+    v: { story: 'list', social: 'list' },
+    creates: { space: '同 id 再建立：名稱等欄位覆寫（較晚者勝）' },
+    refs: {
+      chapters: { to: 'time_point', gen: null, check: '整份清單（timepoints.mjs 的 applyList）：少了被引用的點就擱置', held: '不適用（清單本身就是擺放）',
+        gone: '擱置成 time_list_overwrite；用過增量操作後只能加點', note: '清單裡有 { id, label } 物件才寫版本 2' },
+    },
+    plain: ['name', 'kind', 'timeAxis'],
+  },
+  set_chapters: {
+    writers: ['setChapters'], tools: ['set_chapters'],
+    v: { story: 'list', social: 'list' },
+    creates: {},
+    refs: {
+      chapters: { to: 'time_point', gen: null, check: '同 create_space', held: '不適用', gone: '擱置成 time_list_overwrite' },
+    },
+    plain: [],
+  },
+  insert_time_point: {
+    writers: ['insertTimePoint'], tools: ['insert_time_point'],
+    v: { story: 2, social: 2 },
+    creates: { id: '同 id 再插入：內容相同視為同一筆；不同就擱置成 time_point_clash' },
+    refs: {
+      after: { to: 'time_point', gen: null, check: '錨點要在清單裡', held: '不適用（時間點的插入被擱置時它不在清單，走「不在」）',
+        gone: '錨點不在：擱置成 time_point_violation；錨點被移動：跟著錨點現在的位置（設計 5.1：位置相對於錨點）' },
+    },
+    plain: ['label'],
+  },
+  update_time_point: {
+    writers: ['updateTimePoint'], tools: ['update_time_point'],
+    v: { story: 2, social: 2 },
+    creates: {},
+    refs: {
+      id: { to: 'time_point', gen: null, check: '點要在清單裡', held: '不適用', gone: '不在：擱置成 time_point_violation',
+        open: 'label 是純屬性（設計 5.9 較晚者勝），只認 id：點被移除後同 id 重新插入，改名會套到新的點上' },
+    },
+    plain: ['label'],
+  },
+  move_time_point: {
+    writers: ['moveTimePoint'], tools: ['move_time_point'],
+    v: { story: 2, social: 2 },
+    creates: {},
+    refs: {
+      id: { to: 'time_point', gen: 'fromNode', genIn: ['story', 'social'], check: '比對擺放（fromNode）', held: '不適用', gone: '不在：time_point_violation；被重新擺放：time_point_moved' },
+      after: { to: 'time_point', gen: null, check: '錨點要在清單裡', held: '不適用', gone: '錨點不在：time_point_violation；錨點被移動：跟著錨點現在的位置' },
+    },
+    plain: ['fromNode'],
+  },
+  remove_time_point: {
+    writers: ['removeTimePoint'], tools: ['remove_time_point'],
+    v: { story: 2, social: 2 },
+    creates: {},
+    refs: {
+      id: { to: 'time_point', gen: 'fromNode', genIn: ['story', 'social'], check: '比對擺放（fromNode）；被引用就擱置', held: '不適用', gone: '已經不在：不算衝突；被重新擺放：time_point_moved' },
+    },
+    plain: ['fromNode'],
+  },
+  create_unit: {
+    writers: ['createUnit'], tools: ['create_unit'],
+    v: { story: 2 },
+    creates: { unitId: '同 id 再建立：內容指紋相同視為同一筆；不同就擱置成 unit_clash' },
+    refs: {
+      parent: { to: 'unit', gen: 'parentGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '單位沒有刪除；同 id 另一次建立：unit_ref_held' },
+      basedOn: { to: 'unit', gen: 'basedOnGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '同上' },
+      timeFrom: { to: 'time_point', gen: null, check: '在清單裡、開始不晚於結束', held: '不適用', gone: '不在：unit_time_missing；倒置：unit_time_inverted',
+        open: '不帶擺放：點被移除後同 id 重新插入，單位會接到新的點上（Task 5 的範圍，這一輪沒有補）' },
+      timeTo: { to: 'time_point', gen: null, check: '同 timeFrom', held: '不適用', gone: '同 timeFrom', open: '同 timeFrom' },
+      present: { to: 'entity', gen: null, check: '在場的實體要在這個空間（不在就略過整筆）', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+    },
+    plain: ['kind', 'title', 'ord', 'status', 'source', 'route', 'parentGen', 'basedOnGen'],
+  },
+  update_unit: {
+    writers: ['updateUnit'], tools: ['update_unit'],
+    v: { story: 2 },
+    creates: {},
+    refs: {
+      unitId: { to: 'unit', gen: 'unitGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '同 id 另一次建立：unit_ref_held' },
+      value: { to: 'time_point｜entity（依 field）', gen: null, check: 'time_from、time_to：在清單裡、不倒置；present：實體要在', held: '不適用',
+        gone: '不在：unit_time_missing；倒置：unit_time_inverted', open: '時間欄位不帶擺放（同 create_unit 的 timeFrom）' },
+    },
+    plain: ['field', 'unitGen'],
+  },
+  move_unit: {
+    writers: ['moveUnit'], tools: ['move_unit'],
+    v: { story: 2 },
+    creates: {},
+    refs: {
+      unitId: { to: 'unit', gen: 'unitGen', check: 'refUnit＋比對擺放（fromParent、fromPlaced）', held: '連鎖擱置成 unit_ref_held', gone: '被另一台移動過：unit_moved' },
+      parent: { to: 'unit', gen: 'parentGen', check: 'refUnit；成環就擱置', held: '連鎖擱置成 unit_ref_held', gone: '同 id 另一次建立：unit_ref_held' },
+      fromParent: { to: 'unit', gen: 'fromPlaced', check: '比對寫入當下的上層與擺放', held: '不適用', gone: 'unit_moved' },
+    },
+    plain: ['ord', 'unitGen', 'parentGen', 'fromPlaced'],
+  },
+  create_entity: {
+    writers: ['upsertEntity'], tools: ['upsert_entity'],
+    v: { story: 1, social: 1 },
+    creates: { entityId: '同 id 再建立：併成同一個實體，逐欄位較晚者勝，被蓋掉的值進 overwrites' },
+    refs: {},
+    plain: ['type', 'name', 'summary'],
+  },
+  update_entity: {
+    writers: ['upsertEntity'], tools: ['upsert_entity'],
+    v: { story: 1, social: 1 },
+    creates: {},
+    refs: {
+      entityId: { to: 'entity', gen: null, check: '不存在就先建空殼（比建立更早到的更新不會遺失）', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+    },
+    plain: ['field', 'value'],
+  },
+  add_alias: {
+    writers: ['addAlias'], tools: ['add_alias'],
+    v: { story: 1, social: 1 },
+    creates: { aliasId: '同 id 再寫：保留先到者', gap: '後到者被靜默忽略，全文索引卻換成後到者的文字' },
+    refs: {
+      entityId: { to: 'entity', gen: null, check: '不核對', held: '不適用', gone: '不適用', note: ENTITY_NOTE,
+        open: '實體從來不存在時別名照樣寫入（Store 也沒擋）；實體不會被擱置或移除，並行造不出這種情況' },
+    },
+    plain: ['alias', 'platform', 'isHandle', 'audience'],
+  },
+  log_episode: {
+    writers: ['logEpisode'], tools: ['log_episode'],
+    v: { story: 1, social: 1 },
+    creates: { episodeId: '同 id 再寫：保留先到者', gap: '後到者被靜默忽略，全文索引卻換成後到者的文字' },
+    refs: {
+      at: { to: 'time_point', gen: 'atGen', check: '不核對', held: '不適用', gone: '懸空（漏報）',
+        gap: '小說空間也寫版本 1：點被並行移除後紀錄指向不存在的時間點，沒有衝突紀錄' },
+      entityIds: { to: 'entity', gen: null, check: '不核對', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+    },
+    plain: ['source', 'audience', 'body'],
+  },
+  remember: {
+    writers: ['remember'], tools: ['remember'],
+    v: { story: 'refs', social: 1 },
+    v2Fields: ['subjectKind', 'object'],
+    creates: { factId: '同 id 再寫：版本 2 擱置成 fact_clash', gap: '版本 1 的後到者被靜默忽略，全文索引卻換成後到者的文字，它帶的取代還照樣生效' },
+    refs: {
+      subjectId: { to: 'entity｜unit', gen: 'subjectGen', check: '版本 2：實體要在這個空間，單位用 refUnit；版本 1 不核對', held: '單位：連鎖擱置成 fact_ref_held', gone: '同 id 另一次建立的單位：fact_ref_held',
+        note: `主體是實體時沒有身分欄位。${ENTITY_NOTE}`, genWhen: 'subjectKind' },
+      objectEntity: { to: 'entity', gen: null, check: '版本 1 不核對（歷史語意）；版本 2 的操作改用 object', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+      objectFact: { to: 'fact', gen: 'objectGen', check: '版本 1：那條事實有寫入被擱置或不採用就連鎖擱置；小說空間的 Store 一律改寫成 object＋objectGen',
+        held: '連鎖擱置成 fact_ref_held', gone: '事實沒有刪除；從來不存在：版本 1 照舊寫入（歷史語意）', socialOnly: true,
+        gap: '社交空間（版本 1）：兩台寫了同 id 的事實時，引用會接到先到者那一條，沒有紀錄' },
+      object: { to: 'entity｜unit｜time_point｜fact', gen: 'objectGen', check: 'checkRef：單位、事實核對建立身分，時間點比對擺放', held: '連鎖擱置成 fact_ref_held',
+        gone: '時間點不在：fact_time_missing；被重新擺放：fact_time_moved；單位或事實同 id 另一次建立：fact_ref_held', genWhen: 'objectRef' },
+      supersedes: { to: 'fact', gen: 'supersedesGen', check: '版本 2：逐條 refFact＋舊區間（supersedeProblem）；版本 1：有寫入被擱置或不採用就連鎖擱置', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一條：fact_ref_held；會讓舊事實倒置：fact_time_inverted',
+        gap: '社交空間（版本 1）：兩台寫了同 id 的事實，一台取代它，會改到先到者那一條、零衝突；版本 1 的 UPDATE 沒有空間條件' },
+      validFrom: { to: 'time_point', gen: 'validFromGen', check: '版本 2：在清單裡、不倒置；版本 1 不核對', held: '不適用', gone: '版本 2 不在：fact_time_missing',
+        gap: '小說空間只用舊欄位時寫版本 1（點被並行移除就懸空）；版本 2 也不帶擺放（同 id 重新插入會接上）' },
+      validTo: { to: 'time_point', gen: 'validToGen', check: '同 validFrom', held: '不適用', gone: '同 validFrom', gap: '同 validFrom' },
+      sourceEpisode: { to: 'episode', gen: 'sourceEpisodeGen', check: '不核對', held: '不適用（紀錄的寫入目前不會被擱置）', gone: '從來不存在：懸空，查詢時無聲清成空值',
+        gap: '寫入端不檢查存在；重播端不核對' },
+    },
+    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'subjectGen', 'objectGen', 'supersedesGen'],
+  },
+  invalidate: {
+    writers: ['invalidate'], tools: ['invalidate'],
+    v: { story: 1, social: 1 },
+    creates: {},
+    refs: {
+      factId: { to: 'fact', gen: 'factGen', check: '只看存在', held: '靜默略過（事實不在）', gone: '同 id 另一條：靜默生效在先到者上',
+        gap: '不核對建立身分、不查那條事實的寫入是否被擱置、不檢查改完的區間；UPDATE 沒有空間條件' },
+      at: { to: 'time_point', gen: 'atGen', check: '不核對', held: '不適用', gone: '懸空（漏報）', gap: '點被並行移除後 valid_to 指向不存在的時間點' },
+      by: { to: 'fact', gen: 'byGen', check: '不核對', held: '懸空：superseded_by 指向不存在的事實', gone: '同上',
+        gap: 'by 指的事實被擱置時，目標照樣失效、superseded_by 懸空、沒有紀錄；Store 也不檢查 by 存在' },
+    },
+    plain: [],
+  },
+  merge: {
+    writers: ['mergeEntities'], tools: ['merge_entities'],
+    v: { story: 1, social: 1 },
+    creates: { mergeId: '同 id 再寫：補欄位（先到的 unmerge 留下的墓碑維持已還原）' },
+    refs: {
+      fromId: { to: 'entity', gen: null, check: '不核對（Store 寫入前檢查存在與同空間）', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+      toId: { to: 'entity', gen: null, check: '同 fromId；同一人被併到不同對象：全部 pending，由 resolve_merge 選', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
+    },
+    plain: ['reason'],
+  },
+  unmerge: {
+    writers: ['unmerge'], tools: ['unmerge'],
+    v: { story: 1, social: 1 },
+    creates: {},
+    refs: {
+      mergeId: { to: 'merge', gen: null, check: '不存在就留墓碑（之後到的同 id 合併維持已還原）', held: '不適用（合併不會被擱置）', gone: '不適用（合併沒有刪除）' },
+    },
+    plain: [],
+  },
+  resolve_merge: {
+    writers: ['resolveMerge'], tools: ['resolve_merge'],
+    v: { story: 1, social: 1 },
+    creates: {},
+    refs: {
+      keepMergeId: { to: 'merge', gen: null, check: '不存在就略過（不警告）', held: '不適用', gone: '不適用',
+        open: '合併從來不存在時無聲略過（資料有誤才會發生；合併不會被擱置或移除）' },
+    },
+    plain: [],
+  },
+  resolve_conflict: {
+    writers: ['resolveConflict'], tools: ['resolve_conflict'],
+    v: { story: 2, social: 2 },
+    creates: {},
+    refs: {
+      conflictId: { to: 'conflict', gen: null, check: '同一個空間、還在待決定', held: '不適用',
+        gone: '找不到或已解決：不生效並警告（設計 5.9：重建後衝突的對象換了，新的衝突會再出現）；保留先到者跨重播有效（declinedOps）' },
+    },
+    plain: ['choice'],
+  },
+};
+
+// MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
+export const TOOL_OPS = {
+  log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
+  invalidate: ['invalidate'], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
+  list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
+  insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
+  remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],
+  list_units: [], get_unit: [], recall: [], get_entity: [], search: [], timeline: [], neighbors: [], list_spaces: [],
+};
+
+// 盤點表攤成 Markdown（報告用）。
+export function toMarkdown() {
+  const out = ['| 操作 | 欄位 | 指向 | Store 寫的版本（小說／社交） | 身分或擺放欄位 | 套用層的核對 | 對象被擱置、不採用 | 對象被移除、移動、同 id 重建 | 缺口 |',
+    '|---|---|---|---|---|---|---|---|---|'];
+  const ver = (v) => (v === undefined ? '不能寫' : v === 'refs' ? '有身分欄位就 2，否則 1' : v === 'list' ? '清單有物件就 2，否則 1' : String(v));
+  for (const [type, e] of Object.entries(INVENTORY)) {
+    const v = `${ver(e.v.story)}／${ver(e.v.social)}`;
+    for (const [f, why] of Object.entries(e.creates)) {
+      if (f === 'gap') continue;
+      out.push(`| ${type} | ${f}（建立） | — | ${v} | — | ${why} | — | — | ${e.creates.gap ?? ''} |`);
+    }
+    for (const [f, r] of Object.entries(e.refs)) {
+      out.push(`| ${type} | ${f} | ${r.to} | ${v} | ${r.gen ?? '無'} | ${r.check}${r.note ? `（${r.note}）` : ''} | ${r.held} | ${r.gone} | ${r.gap ? `未補：${r.gap}` : r.open ? `待裁定：${r.open}` : ''} |`);
+    }
+  }
+  return out.join('\n');
+}
