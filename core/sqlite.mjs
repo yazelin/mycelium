@@ -53,7 +53,13 @@ CREATE TABLE IF NOT EXISTS facts(
   object_entity TEXT, object_text TEXT, object_fact TEXT,
   valid_from TEXT, valid_to TEXT, audience TEXT, source_episode TEXT,
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
-  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT);
+  subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT,
+  status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT);
+-- 事實的失效、取代、更正（Task 7b，設計 5.8）：一筆一列，facts.valid_to、superseded_by 是由這張表算出的主線快取。
+-- status：active 生效、ignored 照舊程式的語意沒有效果、held 被擱置。src：寫這筆事件的操作是 'v1'（舊格式）或 'v2'（版本 2 以上）。見 events.mjs。
+CREATE TABLE IF NOT EXISTS fact_events(
+  id TEXT PRIMARY KEY, space TEXT, fact_id TEXT, kind TEXT CHECK(kind IN ('end','supersede','correct')), route TEXT, at TEXT,
+  by_fact TEXT, work TEXT, status TEXT CHECK(status IN ('active','ignored','held')), op_id TEXT, hlc TEXT, src TEXT);
 -- 紀錄。created_op、created_sig 同 facts：建立身分與內容指紋。
 CREATE TABLE IF NOT EXISTS episodes(
   id TEXT PRIMARY KEY, space TEXT, at TEXT, source TEXT, audience TEXT,
@@ -93,6 +99,9 @@ CREATE INDEX IF NOT EXISTS entities_space ON entities(space);
 CREATE INDEX IF NOT EXISTS facts_space_pred ON facts(space, predicate);
 CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
 CREATE INDEX IF NOT EXISTS facts_object ON facts(object_kind, object_ref);
+CREATE INDEX IF NOT EXISTS fact_events_fact ON fact_events(fact_id);
+CREATE INDEX IF NOT EXISTS fact_events_route_at ON fact_events(space, route, at);
+CREATE INDEX IF NOT EXISTS fact_events_by ON fact_events(by_fact);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
@@ -164,7 +173,7 @@ function expectedVectorColumns() {
   return vectorColumns;
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
-export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
+export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'merges', 'overwrites',
   'conflicts', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');

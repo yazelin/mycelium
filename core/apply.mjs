@@ -31,6 +31,7 @@ import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './regis
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
+import { addEvent } from './events.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -278,15 +279,19 @@ function remember(db, op, opts = {}) {
   }
   if (fresh) db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'entity',?,?,?,?,?)`)
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op));
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op), nul(d.validTo));
   // 被取代的舊事實依約定已存在；若不存在，UPDATE 不影響任何列，略過（在別的空間的上面已經擱置）。
+  // 7b：UPDATE 照舊，之後每條加一筆 supersede 事件（UPDATE 有改到列是 active，否則 ignored；不重算快取）
+  let si = 0;
   for (const oldId of d.supersedes ?? []) {
-    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space IS ? AND (valid_to IS NULL OR valid_to = '')`)
+    const r = db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space IS ? AND (valid_to IS NULL OR valid_to = '')`)
       .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
+    addEvent(db, { id: `${op.id}:s${si++}`, space: op.space, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
+      status: r.changes > 0 ? 'active' : 'ignored', op });
   }
   if (fresh) ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
@@ -370,15 +375,17 @@ function rememberV2(db, op, opts = {}) {
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
-      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op));
-  for (const oldId of d.supersedes ?? []) {
-    db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
+      d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo));
+  (d.supersedes ?? []).forEach((oldId, i) => {
+    const r = db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space = ? AND (valid_to IS NULL OR valid_to = '')`)
       .run(nul(d.validFrom), d.factId, oldId, sp.id);
-  }
+    addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
+      status: r.changes > 0 ? 'active' : 'ignored', op });
+  });
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
   return undefined;
 }
@@ -402,13 +409,16 @@ function invalidate(db, op, opts = {}) {
     const where = otherSpaceFact(db, op.space, id);
     if (where !== null) return crossHold(db, op, id, where, what);
   }
+  // 7b：照舊執行到 UPDATE 之後加一筆 end 事件；UPDATE 有改到列是 active，提早返回（事實不存在、已經有較早的結束）是 ignored
+  const end = (status) => addEvent(db, { id: op.id, space: op.space, factId: d.factId, kind: 'end', at: d.at, byFact: d.by, status, op });
   const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ? AND space IS ?').get(nul(d.factId), nul(op.space));
-  if (!f) return undefined;
+  if (!f) { end('ignored'); return undefined; }
   const re = v1ReinsertWhy(db, op, opts, [[d.at, `事實 ${d.factId} 失效的時間點`]]);
   if (re) return hold(db, op, ...re); // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
-  if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) return undefined;
+  if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) { end('ignored'); return undefined; }
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?')
     .run(nul(d.at), nul(d.by), nul(d.factId));
+  end('active');
   return undefined;
 }
 
@@ -427,12 +437,14 @@ function invalidateV2(db, op, opts) {
   if (why) return hold(db, op, ...why);
   const f = target.f;
   const blank = (v) => v == null || v === '';
-  if (!blank(f.valid_to) && cmpAt(db, sp.id, f.valid_to, d.at) <= 0) return undefined;
+  const end = (status) => addEvent(db, { id: op.id, space: sp.id, factId: f.id, kind: 'end', at: d.at, byFact: d.by, status, op });
+  if (!blank(f.valid_to) && cmpAt(db, sp.id, f.valid_to, d.at) <= 0) { end('ignored'); return undefined; }
   const tp = unitTimeProblem(db, sp, blank(f.valid_from) ? null : f.valid_from, d.at);
   if (tp?.problem === 'inverted') {
     return hold(db, op, 'fact_time_inverted', f.id, `失效之後事實 ${f.id} 會變成開始（${f.valid_from}）晚於結束（${d.at}）`);
   }
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?').run(d.at, nul(d.by), f.id);
+  end('active');
   return undefined;
 }
 

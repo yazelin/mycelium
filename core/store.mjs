@@ -16,7 +16,7 @@ import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLe
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
-export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'time_points',
+export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'merges', 'overwrites', 'conflicts', 'time_points',
   'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
