@@ -460,6 +460,7 @@ test('workChain：W2 based_on W1 得 [W2, W1]', () => {});
 - 套用層：版本 1 的操作由 `objectEntity`、`objectFact`、`objectText` 推出 `object_kind`（依這個順序取第一個非空的；都空就留空）與 `object_ref`（`text` 不填）。版本 2 的操作同時回填舊欄：`entity` 填 `object_entity`、`fact` 填 `object_fact`、`text` 填 `object_text`；`unit`、`time_point` 只填 `object_ref`。帶 `object` 的操作，引用的對象不在同一個空間就丟錯。
 - Produces（`core/store.mjs`）：`remember(space, { …現有欄位, subject?: { kind, id }, object?: … })`；`subject` 與 `subjectId` 擇一，`object` 與三個舊客體欄擇一，同時給丟錯。只給舊欄位時寫出的操作跟現在相同（版本 1）。
 - Produces（`core/query.mjs`）：
+  - `export const REF_KINDS = {}`：`kind → { exists(db, space, id): boolean, label(db, id): string | null, asSubject: boolean }`。本任務登記 `entity`、`unit`（兩者 `asSubject: true`）、`time_point`、`fact`。套用層與 `Store` 檢查引用是否存在、`renderObject` 取顯示名稱，都只查這張表，不寫死種類名稱；`facts.object_kind` 不加 CHECK 限制。設計 5.13 的 `asset` 在第 1d 步往這張表登記一筆即可，不必改資料表與 `remember`。
   - `renderObject` 依 `object_kind` 分流：`unit` 取標題、`time_point` 取 `label`；主體是單位時用標題。
   - `export function getUnit(store, space, unitId, { at, audiences, work } = {}): { unit: Unit, present: Array<{ id, name }>, facts: Fact[] } | null`，掛成 `store.getUnit`；`facts` 是主體或客體是這個單位、可見、在 `at` 成立的事實。
 - 往 `REF_COUNTERS` 加「`facts` 裡 `object_kind = 'time_point'` 且 `object_ref` 是這個點」。
@@ -487,6 +488,7 @@ test('引用不存在的單位、別的空間的實體：Store 丟錯且操作�
 test('重播一筆引用不存在對象的版本 2 remember：略過並警告，三向相同', () => {});
 test('版本 1 的 remember 重播後 object_kind 由舊欄位推出', () => { /* objectEntity → 'entity'；objectFact → 'fact'；objectText → 'text' */ });
 test('只用舊欄位寫入，操作不帶 v', () => {});
+test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember 能寫入並用它的 label 呈現；拿掉登記後同樣的寫入丟「未知的引用種類」', () => {});
 ```
 
 - [ ] **Step 2：跑、確認失敗**。`node --test tests/core/refs.test.mjs`，預期第一個測試失敗於 `s.getUnit is not a function`。
@@ -1096,6 +1098,7 @@ test('升級前快照：相容測試仍通過（全套裡已含，這裡只確�
 | `REF_COUNTERS`、`ORDER_CHECKS`、`orderedIds`、`rankOf` | Task 4 | 5、6、7 |
 | `unitOrder`、`workOf`、`workChain` | Task 5 | 6、8 |
 | `getUnit` | Task 6 | 7、8（加濾網與 `work`） |
+| `REF_KINDS` | Task 6（`core/query.mjs`） | 第 1d 步的 `asset`（不在本計畫） |
 | `addEvent`、`refreshCache`、`endedAt` | Task 7 | 8、10 |
 | `CANON_RANK`、`rankOf`（`core/canon.mjs`）、`canonRulesOn` | Task 8 | 10 |
 | `checkSourceRef`、`locate`、`normalizeQuote`、`store.findBySource` | Task 9 | 10、12 |
