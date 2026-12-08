@@ -5,6 +5,8 @@
 //      單位引用的時間點都在清單裡、開始不晚於結束。
 //   3. 規格斷言（獨立於實作的比對方式，用產生器記下的「寫這筆操作的裝置當時看過哪些操作」）：
 //      一筆 move_unit 生效時，上一筆擺放這個單位的操作一定是寫的人看過的。沒看過就該擱置。
+//   4. 規格斷言：不得無紀錄消失。每筆 create_unit 之後，單位存在或留下一筆衝突紀錄；
+//      每筆改時間範圍的 update_unit 之後，生效、較晚者勝輸了（有 overwrites）、或留下衝突紀錄。
 // 產生器用各裝置自己的資料庫視圖挑大多合法的操作；斷言不依賴那個視圖。內容全是虛構的甲乙丙丁與 u1、u2…。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -85,10 +87,10 @@ function generate(seed) {
       op = mk('create_unit', data, k, name);
     } else if (roll < 0.5) {
       const u = r.pick(units);
-      const field = r.pick(['title', 'status', 'present', 'time_from', 'time_to', 'time_from', 'time_to', 'ord', 'kind']);
+      const field = r.pick(['title', 'status', 'present', 'time_from', 'time_to', 'time_from', 'time_to', 'kind']);
       const value = field === 'present' ? r.pick([null, ['e1'], ['e2', 'e3']])
         : field === 'time_from' || field === 'time_to' ? r.pick([null, ...points, 't9'])
-          : field === 'ord' ? ordIn(u.parent) : field === 'kind' ? r.pick(u.parent == null ? ['work'] : ['卷', '章', '場', 'work']) : `${field}${k}`;
+          : field === 'kind' ? r.pick(u.parent == null ? ['work'] : ['卷', '章', '場', 'work']) : `${field}${k}`;
       op = mk('update_unit', { unitId: u.id, field, value }, k, name);
     } else if (roll < 0.8) {
       const u = r.pick(units);
@@ -140,13 +142,31 @@ function invariants(db, where) {
 // 依排序逐筆套用，檢查性質與規格斷言。回傳統計。
 function stepCheck({ ops, seen }) {
   const db = openDb(':memory:');
-  const stats = { moves: 0, applied: 0, held: 0 };
+  const stats = { moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0 };
   const quiet = console.warn; console.warn = () => {};
   try {
     for (const op of ops.slice().sort(compareOps)) {
       const before = op.type === 'move_unit' ? db.prepare('SELECT parent, placed_op FROM units WHERE id = ?').get(op.data.unitId) : null;
       replayOp(db, op);
       invariants(db, op.id);
+      const conflict = () => !!db.prepare('SELECT 1 AS x FROM conflicts WHERE id = ?').get(op.id);
+      // 規格斷言：建立不得無紀錄消失。產生器寫的建立在寫的那台當下都合法，合併後只能是「單位存在」或「留下一筆衝突紀錄」。
+      if (op.type === 'create_unit') {
+        stats.creates++;
+        const exists = !!db.prepare('SELECT 1 AS x FROM units WHERE id = ?').get(op.data.unitId);
+        if (!exists) stats.createsHeld++;
+        assert.ok(exists || conflict(), `${op.id} 建立的單位 ${op.data.unitId} 不存在，也沒有留下衝突紀錄`);
+      }
+      // 規格斷言：改時間範圍的更新只能是「生效」「較晚者勝輸了（有 overwrites）」「留下衝突紀錄」三者之一，不得無紀錄消失。
+      // 生效之後引用的點都在清單裡、開始不晚於結束，由上面每筆之後的性質檢查把關。
+      if (op.type === 'update_unit' && (op.data.field === 'time_from' || op.data.field === 'time_to')) {
+        stats.timeUpdates++;
+        const u = db.prepare('SELECT time_from, time_to FROM units WHERE id = ?').get(op.data.unitId);
+        const lost = !!db.prepare('SELECT 1 AS x FROM overwrites WHERE id = ?').get(`${op.id}:unit:${op.data.field}`);
+        const inEffect = !!u && u[op.data.field] === (op.data.value ?? null);
+        if (!inEffect && !lost) stats.timeHeld++;
+        assert.ok(inEffect || lost || conflict(), `${op.id} 改 ${op.data.unitId} 的 ${op.data.field} 沒生效，也沒有留下紀錄`);
+      }
       if (!before) continue;
       stats.moves++;
       const after = db.prepare('SELECT parent, placed_op FROM units WHERE id = ?').get(op.data.unitId);
@@ -169,7 +189,7 @@ function stepCheck({ ops, seen }) {
 
 test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} 組逐筆性質與規格斷言（種子 ${SEED}）`, (t) => {
   t.mock.method(console, 'warn', () => {});
-  const total = { moves: 0, applied: 0, held: 0 };
+  const total = { moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0 };
   for (let i = 0; i < FULL + SPEC_ONLY; i++) {
     const g = generate(SEED + i);
     let stats;
@@ -188,4 +208,6 @@ test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   // 產生器要真的走到這幾條路，不然上面的斷言是空的
   assert.ok(total.applied > 400, `生效的移動太少：${total.applied}`);
   assert.ok(total.held > 100, `被擱置的移動太少：${total.held}`);
+  assert.ok(total.createsHeld > 15, `沒建立成功的建立太少：${JSON.stringify(total)}`);
+  assert.ok(total.timeHeld > 30, `被擱置的時間更新太少：${JSON.stringify(total)}`);
 });

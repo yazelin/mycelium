@@ -3,7 +3,9 @@
 //
 // 三種操作（都是版本 2）：
 //   create_unit { unitId, parent, kind, title, ord, timeFrom, timeTo, route, status, source, present, basedOn }
-//   update_unit { unitId, field, value }：field 是 title、kind、status、source、present、time_from、time_to、ord。
+//   update_unit { unitId, field, value }：field 是 title、kind、status、source、present、time_from、time_to。
+//     不接受 ord（主控 2026-12-08 裁定，偏離設計 5.2、5.9 的「order 逐欄位較晚者勝」，待作者確認）：排序鍵只在某個上層裡有意義，
+//     不帶上層的 ord 更新遇到另一台並行換上層，會在新的上層裡靜默生效。調順序一律用 move_unit（它帶寫入時看到的擺放）。
 //     逐欄位較晚者勝（unit_fields.hlc；還沒被改過的欄位用建立時的 hlc），平手比 JSON.stringify(value)。
 //     被蓋掉的值寫進 overwrites（entity_id 欄放單位 id，field 欄是 'unit.<欄位>'）。
 //   move_unit { unitId, parent, fromParent, fromPlaced, ord }：換上層，或在同一個上層裡調順序。
@@ -25,14 +27,20 @@
 //   unit_clash：同一個 id 被建立兩次而且內容不同，後到者擱置；只能保留先到者（要後到者的內容，用 update_unit、move_unit 改）。
 //     內容與目前完全相同的重複建立視為同一筆。
 //   unit_time_inverted：time_from 晚於 time_to（另一台改了另一端、或移動了時間點）。設計 5.9 沒有規定，先擱置。
-//   unit_ref_held：引用的單位（上層、based_on、要改或要移的對象）不存在，但建立它的那筆操作還在待決定：跟著擱置。
-//     作者解決上面那筆之後，這些要一筆一筆選改採後到者（不會自動重試）。
-//   其餘「引用的對象不存在」（單位、時間點、在場的實體）照設計 5.9 整筆略過（丟一般的 Error，重播時略過並警告）。
+//   unit_time_missing：引用的時間點不在清單裡（另一台移除了它）。主控 2026-12-08 裁定，偏離設計 5.9 的「整筆略過」，
+//     待作者確認：單位一略過，底下整章的子單位會跟著消失而沒有待決定紀錄。事實類的操作仍照 5.9 略過。
+//     作者的選擇：保留先到者＝這個單位不建立（這次更新不套用）。
+//     改採後到者：create_unit 照樣建立，還是不在清單裡的那一端留空；update_unit 要等那個點回到清單才生效，否則維持待決定
+//     （把現有的值清掉不是作者要的）。
+//   unit_ref_held：引用的單位（上層、based_on、要改或要移的對象）不存在，但建立它的那筆操作被擱置過
+//     （還在待決定，或作者已經決定不建立）：跟著擱置，不讓它無紀錄消失。
+//     作者解決上面那筆之後，這些要一筆一筆選（不會自動重試）。
+//   被擱置的操作重試時若換了一個理由被擋，衝突紀錄的種類與說明跟著換成新的理由。
+//   其餘「引用的對象不存在」（從沒被建立過的單位、在場的實體）照設計 5.9 整筆略過（丟一般的 Error，重播時略過並警告）。
 //
 // 已知的保守誤報與缺口：
 //   - 同一台連續移動同一個單位，前一筆合併後被擱置，後一筆帶的是前一筆的識別，也被擱置。
-//   - update_unit 的 ord 是純屬性（設計 5.9），不帶上層：另一台並行把單位移到別的上層時，這個鍵會用在新的上層裡。
-//     Store 不寫這種操作（調順序一律用 move_unit）。
+//   - unit_clash 比的是目前的狀態：先到的建立之後被改過，再到一筆跟原始建立相同的重複建立會被擱置。
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { nul, holdOp, V2_TYPES } from './registry.mjs';
@@ -51,7 +59,7 @@ export const ROUTE_CLOSED = '路線在第 2 步才開放';
 export const PLACED_BY_CREATE = 'create';
 // update_unit 的欄位 → units 的欄
 export const UNIT_FIELDS = { title: 'title', kind: 'kind', status: 'status', source: 'source', present: 'present_json',
-  time_from: 'time_from', time_to: 'time_to', ord: 'ord' };
+  time_from: 'time_from', time_to: 'time_to' };
 
 // ---- 時間點的引用與先後（登記到 timepoints.mjs）----
 // 被單位的 time_from、time_to 引用的時間點不能移除。
@@ -220,11 +228,20 @@ function storySpace(db, op) {
 
 const unitRow = (db, id) => get(db, 'SELECT * FROM units WHERE id = ?', id);
 
-// 單位不存在時：建立它的那筆操作還在待決定，回那筆衝突的 id（呼叫端跟著擱置）；否則回 null（呼叫端丟錯）。
-// 只在「引用的單位不存在」這條少見的路上才掃待決定清單。
+// 擱置，並讓衝突紀錄反映目前擋住它的理由：被擱置的操作重試時換了一個理由被擋（例如上層建好了、但時間點不在清單），
+// 種類、對象、說明都換成新的；不然作者看到的是已經不成立的舊理由。
+function hold(db, op, kind, against = null, detail = null) {
+  holdOp(db, op, kind, against, detail);
+  run(db, `UPDATE conflicts SET kind = ?, against = ?, detail = ? WHERE id = ? AND status = 'pending' AND kind != ?`,
+    kind, nul(against), nul(detail), op.id, kind);
+  return 'held';
+}
+
+// 單位不存在時：建立它的那筆操作被擱置過（還在待決定，或作者已經決定不建立），回那筆衝突的 id（呼叫端跟著擱置）；
+// 否則回 null（呼叫端丟錯）。只在「引用的單位不存在」這條少見的路上才掃衝突紀錄。
 function pendingCreate(db, space, unitId) {
-  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ? AND status = 'pending'
-    AND kind IN ('unit_time_inverted', 'unit_ref_held') ORDER BY id`, nul(space));
+  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ?
+    AND kind IN ('unit_time_inverted', 'unit_time_missing', 'unit_ref_held') ORDER BY id`, nul(space));
   for (const c of rows) {
     const held = JSON.parse(c.held_json);
     if (held.type === 'create_unit' && held.data?.unitId === unitId) return c.id;
@@ -232,14 +249,16 @@ function pendingCreate(db, space, unitId) {
   return null;
 }
 
+const conflictKind = (db, op) => get(db, "SELECT kind FROM conflicts WHERE id = ? AND status = 'pending'", op.id)?.kind ?? null;
+
 // 引用的單位不存在：回 [種類, 對象, 說明]（要擱置），或丟錯（整筆略過）。
 function missingUnit(db, space, unitId, what) {
   const against = pendingCreate(db, space, unitId);
   if (against == null) throw new Error(`找不到敘事單位：${unitId}（${what}）`);
-  return ['unit_ref_held', against, `${what} ${unitId} 的建立還在待決定，這筆跟著擱置`];
+  return ['unit_ref_held', against, `${what} ${unitId} 的建立被擱置（還在待決定，或已經決定不建立），這筆跟著擱置`];
 }
 
-function createUnit(db, op) {
+function createUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
   if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
@@ -267,27 +286,36 @@ function createUnit(db, op) {
       && cur.time_from === n.time_from && cur.time_to === n.time_to && cur.status === n.status && cur.source === n.source
       && cur.present_json === presentJson && cur.based_on === n.based_on;
     if (same) return undefined;
-    return holdOp(db, op, 'unit_clash', id,
+    return hold(db, op, 'unit_clash', id,
       `敘事單位 ${id} 已經存在，內容不同；只能保留先到者，要改內容請用 update_unit、move_unit`);
   }
 
   // 先做完所有會丟錯的檢查，最後才擱置：被擱置的操作之後重試時不該才發現資料有誤。
-  let hold = null;
+  let why = null;
   if (parent !== null) {
     const p = unitRow(db, parent);
-    if (!p) hold ??= missingUnit(db, sp.id, parent, '上層單位');
+    if (!p) why ??= missingUnit(db, sp.id, parent, '上層單位');
     else if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${parent}`);
   }
   if (n.based_on !== null) {
     const b = unitRow(db, n.based_on);
-    if (!b) hold ??= missingUnit(db, sp.id, n.based_on, 'basedOn 指的作品');
+    if (!b) why ??= missingUnit(db, sp.id, n.based_on, 'basedOn 指的作品');
     else if (b.space !== sp.id || b.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${n.based_on}`);
   }
   checkPresent(db, sp.id, n.present);
-  const tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
-  if (tp?.problem === 'missing') throw new Error(tp.detail);
-  if (tp) hold ??= ['unit_time_inverted', null, `敘事單位 ${id}：${tp.detail}`];
-  if (hold) return holdOp(db, op, ...hold);
+  let tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
+  if (tp?.problem === 'missing') {
+    // 作者對「時間點不在清單」那筆衝突選了改採後到者：照樣建立，還是不在清單裡的那一端留空
+    if (opts.retry && !why && conflictKind(db, op) === 'unit_time_missing') {
+      if (unitTimeProblem(db, sp, n.time_from, null)) n.time_from = null;
+      if (unitTimeProblem(db, sp, null, n.time_to)) n.time_to = null;
+      tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
+    } else {
+      why ??= ['unit_time_missing', null, `敘事單位 ${id}：${tp.detail}`];
+    }
+  }
+  if (tp?.problem === 'inverted') why ??= ['unit_time_inverted', null, `敘事單位 ${id}：${tp.detail}`];
+  if (why) return hold(db, op, ...why);
 
   run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
     created_hlc, placed_op) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`,
@@ -308,7 +336,7 @@ function updateUnit(db, op) {
   const col = UNIT_FIELDS[field];
   const value = unitFieldValue(field, d.value);
   const u = unitRow(db, d.unitId);
-  if (!u) return holdOp(db, op, ...missingUnit(db, sp.id, d.unitId, '要改的單位'));
+  if (!u) return hold(db, op, ...missingUnit(db, sp.id, d.unitId, '要改的單位'));
   if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
   if (field === 'kind') checkKindLevel(value, u.parent == null);
   if (field === 'present') checkPresent(db, sp.id, value);
@@ -317,11 +345,7 @@ function updateUnit(db, op) {
   if (isTime) {
     tp = field === 'time_from' ? unitTimeProblem(db, sp, value, u.time_to) : unitTimeProblem(db, sp, u.time_from, value);
     // 只管這筆操作自己引用的點；另一端是先前寫入的，缺了也不是這筆的錯
-    if (tp?.problem === 'missing') {
-      const own = unitTimeProblem(db, sp, value, null);
-      if (own) throw new Error(own.detail);
-      tp = null;
-    }
+    if (tp?.problem === 'missing') tp = unitTimeProblem(db, sp, value, null);
   }
 
   // 較晚者勝；時間戳相同比 JSON 字串，結果與套用順序無關
@@ -339,8 +363,9 @@ function updateUnit(db, op) {
     if (curJ !== newJ) ow(value, curValue);
     return undefined;
   }
-  // 另一台改了另一端、或移動了時間點，這一筆會讓開始晚於結束：擱置（設計 5.9 沒有規定，先擱置）
-  if (tp) return holdOp(db, op, 'unit_time_inverted', null, `敘事單位 ${u.id}：${tp.detail}`);
+  // 另一台移除了這個時間點：擱置（重試時點還是不在就維持待決定）。
+  // 另一台改了另一端、或移動了時間點，這一筆會讓開始晚於結束：擱置（設計 5.9 沒有規定，先擱置）。
+  if (tp) return hold(db, op, tp.problem === 'missing' ? 'unit_time_missing' : 'unit_time_inverted', null, `敘事單位 ${u.id}：${tp.detail}`);
   if (curJ !== newJ) ow(curValue, value);
   run(db, `UPDATE units SET ${col} = ? WHERE id = ?`, field === 'present' ? (value ? newJ : null) : value, u.id);
   run(db, `INSERT INTO unit_fields(unit_id, field, hlc) VALUES (?,?,?)
@@ -357,28 +382,22 @@ function moveUnit(db, op, opts = {}) {
   if (d.parent === d.unitId) throw new Error(`敘事單位不能移到自己底下：${d.unitId}`);
   const ord = unitFieldValue('ord', d.ord);
   const u = unitRow(db, d.unitId);
-  if (!u) return holdOp(db, op, ...missingUnit(db, sp.id, d.unitId, '要移動的單位'));
+  if (!u) return hold(db, op, ...missingUnit(db, sp.id, d.unitId, '要移動的單位'));
   if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
   if (u.parent == null) throw new Error(`作品不能移到別的單位底下：${d.unitId}`);
   const p = unitRow(db, d.parent);
-  if (!p) return holdOp(db, op, ...missingUnit(db, sp.id, d.parent, '新的上層單位'));
+  if (!p) return hold(db, op, ...missingUnit(db, sp.id, d.parent, '新的上層單位'));
   if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${d.parent}`);
   // 寫入當下看到的擺放（上層，以及是哪一筆操作擺的）跟現在不同：另一台已經移動過它。
   // 移走又移回原來的上層也算（上層相同、擺它的操作不同）；沒帶 fromPlaced 的一律算對不上。
   if (!opts.retry && !(d.fromParent === u.parent && typeof d.fromPlaced === 'string' && d.fromPlaced === u.placed_op)) {
-    return holdOp(db, op, 'unit_moved', u.placed_op === PLACED_BY_CREATE ? null : u.placed_op,
+    return hold(db, op, 'unit_moved', u.placed_op === PLACED_BY_CREATE ? null : u.placed_op,
       `敘事單位 ${u.id} 已經被另一筆操作移動過（現在在 ${u.parent} 底下），跟這次移動寫入時看到的不同`);
   }
   if (wouldCycle(db, u.id, d.parent)) {
-    return holdOp(db, op, 'unit_cycle', p.placed_op === PLACED_BY_CREATE ? null : p.placed_op, `把 ${u.id} 移到 ${d.parent} 底下會成環（${d.parent} 已經在 ${u.id} 底下）`);
+    return hold(db, op, 'unit_cycle', p.placed_op === PLACED_BY_CREATE ? null : p.placed_op, `把 ${u.id} 移到 ${d.parent} 底下會成環（${d.parent} 已經在 ${u.id} 底下）`);
   }
   run(db, 'UPDATE units SET parent = ?, ord = ?, placed_op = ? WHERE id = ?', d.parent, ord, String(op.id), u.id);
-  // ord 的欄位時間戳只往後走：被擱置的移動之後才重試時，不把時間戳倒回去
-  const curH = get(db, 'SELECT hlc FROM unit_fields WHERE unit_id = ? AND field = ?', u.id, 'ord')?.hlc ?? u.created_hlc;
-  if (curH == null || String(op.hlc) > curH) {
-    run(db, `INSERT INTO unit_fields(unit_id, field, hlc) VALUES (?,?,?)
-      ON CONFLICT(unit_id, field) DO UPDATE SET hlc = excluded.hlc`, u.id, 'ord', nul(op.hlc));
-  }
   return undefined;
 }
 

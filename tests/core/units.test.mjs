@@ -79,14 +79,14 @@ test('title 較晚者勝並記 overwrites；present 整份較晚者勝；時間�
     uu('c1', 'title', '甲版', 20, 'A'), uu('c1', 'title', '乙版', 21, 'B'),
     uu('c1', 'present', ['e1', 'e2'], 22, 'A'), uu('c1', 'present', ['e3'], 23, 'B'),
     uu('c1', 'status', '甲稿', 30), tie,
-    uu('c1', 'source', '第一卷第三章', 32), uu('c1', 'kind', '場', 33), uu('c1', 'ord', 'k', 34)];
+    uu('c1', 'source', '第一卷第三章', 32), uu('c1', 'kind', '場', 33)];
   for (const late of [[], [opId(20)], [opId(22)], [opId(21, 'B'), opId(23, 'B')]]) {
     const d = assertThreeWay(ops, { late });
     const c1 = unit(d, 'c1');
     assert.equal(c1.title, '乙版');
     assert.equal(c1.present_json, '["e3"]');
     assert.equal(c1.status, '甲稿');
-    assert.deepEqual([c1.source, c1.kind, c1.ord], ['第一卷第三章', '場', 'k']);
+    assert.deepEqual([c1.source, c1.kind, c1.ord], ['第一卷第三章', '場', 'g']);
     const ow = d.overwrites.filter((o) => o.entity_id === 'c1').map((o) => [o.field, o.old_value, o.new_value]);
     assert.deepEqual(ow.filter((o) => o[0] === 'unit.title'), [['unit.title', 'c1', '甲版'], ['unit.title', '甲版', '乙版']]);
     assert.deepEqual(ow.filter((o) => o[0] === 'unit.present'), [['unit.present', '["e1"]', '["e1","e2"]'], ['unit.present', '["e1","e2"]', '["e3"]']]);
@@ -278,30 +278,69 @@ test('建立的資料有誤：上層不存在、上層在別的空間、basedOn 
 });
 
 // ---- 更新 ----
-test('更新的資料有誤：單位不存在、未知欄位、把作品改成別種、把章改成 work、型別不對，略過並警告；合法的 kind 更新照做', (t) => {
-  quiet(t);
+test('更新的資料有誤：單位不存在、未知欄位（含 ord）、把作品改成別種、把章改成 work、型別不對，略過並警告；合法的 kind 更新照做', (t) => {
+  const warn = quiet(t);
   const ops = [...tree(), uu('沒有', 'title', '甲', 20), uu('x', 'parent', 'y', 21), uu('x', 'route', 'r1', 22), uu('x', 'based_on', 'w', 23),
     uu('w', 'kind', '卷', 24), uu('y', 'kind', 'work', 25), uu('x', 'title', 7, 26), uu('x', 'present', ['沒有這個人'], 27), uu('x', 'present', 'e1', 28),
-    uu('x', 'ord', 'a0', 29), uu('x', 'kind', '', 30), uu('x', 'kind', null, 31), uu('x', 'time_from', '沒有這個點', 32),
+    uu('x', 'ord', 'k', 29), uu('x', 'kind', '', 30), uu('x', 'kind', null, 31), uu('x', 'time_from', 7, 32),
     uu('x', 'kind', '幕', 40), uu('x', 'present', null, 42), uu('x', 'title', null, 43)];
   const d = assertThreeWay(ops);
   assert.deepEqual(d.conflicts, []);
-  assert.deepEqual([unit(d, 'x').kind, unit(d, 'w').kind, unit(d, 'y').kind, unit(d, 'x').parent, unit(d, 'x').title, unit(d, 'x').present_json, unit(d, 'x').time_from],
-    ['幕', 'work', '卷', 'w', null, null, null]);
+  assert.deepEqual([unit(d, 'x').kind, unit(d, 'w').kind, unit(d, 'y').kind, unit(d, 'x').parent, unit(d, 'x').title, unit(d, 'x').present_json, unit(d, 'x').time_from, unit(d, 'x').ord],
+    ['幕', 'work', '卷', 'w', null, null, null, 'g']);
+  // 調順序不能用 update_unit：不帶上層的排序鍵會在另一台換過的上層裡靜默生效
+  assert.ok(warn.mock.calls.some((c) => String(c.arguments[0]).includes(opId(29)) && /未知的敘事單位欄位：ord/.test(String(c.arguments[0]))));
 });
 
 // ---- 時間引用 ----
-test('時間引用：引用的點已被另一台移除，整筆略過並警告（設計 5.9），不留衝突', (t) => {
-  const warn = quiet(t);
+test('時間引用：引用的點已被另一台移除，不略過，擱置成 unit_time_missing；底下的單位跟著擱置',(t) => {
+  quiet(t); // 晚到的那一輪，選擇先於衝突出現，會有「找不到待決定的衝突」的警告
+  // A 移除 t3；B 沒看到，建立 [t3, t4] 的章、它底下的場，並把 y 的結束改成 t3、開始改成 t2
   const ops = [...tree(), rm('t3', seedNode(3), 20, 'A'),
-    cu('c1', 'x', '章', 'g', 21, { timeFrom: 't3', timeTo: 't4' }, 'B'), uu('y', 'time_to', 't3', 22, 'B'), uu('y', 'time_from', 't2', 23, 'B')];
+    cu('c1', 'x', '章', 'g', 21, { timeFrom: 't3', timeTo: 't4' }, 'B'), cu('s1', 'c1', '場', 'g', 22, {}, 'B'),
+    uu('y', 'time_to', 't3', 23, 'B'), uu('y', 'time_from', 't2', 24, 'B')];
   const d = assertThreeWay(ops, { late: [opId(20)] });
   assert.deepEqual(ids(d), ['w', 'x', 'y']);
-  assert.deepEqual(d.conflicts, []);
+  assert.deepEqual(kinds(d), [[opId(21, 'B'), 'unit_time_missing', 'pending'], [opId(22, 'B'), 'unit_ref_held', 'pending'],
+    [opId(23, 'B'), 'unit_time_missing', 'pending']]);
+  assert.match(d.conflicts[0].detail, /引用的時間點不在清單裡：t3/);
+  assert.equal(d.conflicts[1].against, opId(21, 'B'));
   assert.deepEqual([unit(d, 'y').time_from, unit(d, 'y').time_to], ['t2', null]);
-  const msgs = warn.mock.calls.map((c) => String(c.arguments[0]));
-  assert.ok(msgs.some((m) => m.includes(opId(21, 'B')) && /引用的時間點不在清單裡：t3/.test(m)));
-  assert.ok(msgs.some((m) => m.includes(opId(22, 'B')) && /引用的時間點不在清單裡：t3/.test(m)));
+
+  // 改採後到者：建立照做，不在清單裡的那一端留空（另一端照寫）；底下的場再選一次就補回來
+  const take = [...ops, pick(opId(21, 'B'), 'take_second', 30), pick(opId(22, 'B'), 'take_second', 31)];
+  const d2 = assertThreeWay(take, { late: [opId(20)] });
+  assert.deepEqual(ids(d2), ['c1', 's1', 'w', 'x', 'y']);
+  assert.deepEqual([unit(d2, 'c1').time_from, unit(d2, 'c1').time_to, unit(d2, 's1').parent], [null, 't4', 'c1']);
+  assert.deepEqual(d2.conflicts.map((c) => c.status), ['resolved', 'resolved', 'pending']);
+  // 更新的改採後到者：點還是不在清單，維持待決定，現有的值不動
+  const d3 = assertThreeWay([...ops, pick(opId(23, 'B'), 'take_second', 30)]);
+  assert.equal(d3.conflicts.find((c) => c.id === opId(23, 'B')).status, 'pending');
+  assert.equal(unit(d3, 'y').time_to, null);
+  // 作者把點加回來之後再選：建立帶完整的時間範圍，更新也生效
+  const back = [...ops, mkOp('insert_time_point', { id: 't3', label: 't3', after: 't2' }, 30, { v: 2 }),
+    pick(opId(21, 'B'), 'take_second', 31), pick(opId(23, 'B'), 'take_second', 32)];
+  const d4 = assertThreeWay(back);
+  assert.deepEqual([unit(d4, 'c1').time_from, unit(d4, 'c1').time_to, unit(d4, 'y').time_to], ['t3', 't4', 't3']);
+  // 保留先到者：單位不建立；之後才到、掛在它底下的操作照樣留下紀錄，不會無聲消失
+  const keep = [...ops, pick(opId(21, 'B'), 'keep_first', 30), cu('s2', 'c1', '場', 'n', 40, {}, 'C'), uu('c1', 'title', '第一章', 41, 'C')];
+  const d5 = assertThreeWay(keep, { late: [opId(40, 'C')] });
+  assert.deepEqual(ids(d5), ['w', 'x', 'y']);
+  assert.deepEqual(kinds(d5).filter((c) => c[0] !== opId(23, 'B')), [[opId(40, 'C'), 'unit_ref_held', 'pending'], [opId(41, 'C'), 'unit_ref_held', 'pending'],
+    [opId(21, 'B'), 'unit_time_missing', 'resolved'], [opId(22, 'B'), 'unit_ref_held', 'pending']].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+});
+
+test('被擱置的操作重試時換了理由被擋：衝突紀錄換成新的理由（上層建好了，但自己的時間點不在清單）', () => {
+  // A 把 t3 移到 t6 之後、移除 t7；B 建立倒置的章 c1 與它底下引用 t7 的場 s1
+  const ops = [...tree(), mvp('t3', 't6', seedNode(3), 20, 'A'), rm('t7', seedNode(7), 21, 'A'),
+    cu('c1', 'x', '章', 'g', 22, { timeFrom: 't3', timeTo: 't5' }, 'B'), cu('s1', 'c1', '場', 'g', 23, { timeFrom: 't7', timeTo: 't8' }, 'B'),
+    mvp('t3', 't2', `${opId(20)}:0`, 30), pick(opId(22, 'B'), 'take_second', 31), pick(opId(23, 'B'), 'take_second', 32)];
+  const d = assertThreeWay(ops);
+  assert.deepEqual(kinds(d), [[opId(22, 'B'), 'unit_time_inverted', 'resolved'], [opId(23, 'B'), 'unit_time_missing', 'pending']]);
+  assert.match(d.conflicts[1].detail, /t7/);
+  const d2 = assertThreeWay([...ops, pick(opId(23, 'B'), 'take_second', 33)]);
+  assert.deepEqual([unit(d2, 's1').time_from, unit(d2, 's1').time_to], [null, 't8']);
+  assert.deepEqual(d2.conflicts.map((c) => c.status), ['resolved', 'resolved']);
 });
 
 test('時間引用：兩台各改一端、合起來倒置，後到者擱置；另一台移動時間點讓新單位倒置，建立擱置，底下的單位跟著擱置', () => {
