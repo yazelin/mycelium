@@ -262,12 +262,20 @@ export class UnsupportedOpError extends Error {
   }
 }
 
+// 純函式：這筆操作程式看不看得懂。只看操作本身（v、type），不看資料庫、不看 applied。
+// 看不懂（格式版本高於 OP_VERSION、類型不在處理表）丟 UnsupportedOpError；
+// v 本身不是正整數屬於資料有誤，不在這裡處理（applyOp 會丟一般 Error，重播時略過並警告）。
+export function assertSupported(op, where) {
+  const v = op.v === undefined ? 1 : op.v;
+  if (Number.isInteger(v) && v > OP_VERSION) throw new UnsupportedOpError(op, `格式版本高於程式支援的 ${OP_VERSION}`, where);
+  if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
+}
+
 export function applyOp(db, op) {
   const v = op.v === undefined ? 1 : op.v;
   if (!Number.isInteger(v) || v < 1) throw new Error(`操作格式版本要是正整數：${JSON.stringify(op.v)}`);
-  if (v > OP_VERSION) throw new UnsupportedOpError(op, `格式版本高於程式支援的 ${OP_VERSION}`);
-  const handler = Object.hasOwn(HANDLERS, op.type) ? HANDLERS[op.type] : undefined;
-  if (!handler) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`);
+  assertSupported(op);
+  const handler = HANDLERS[op.type];
   db.exec('SAVEPOINT apply_op');
   try {
     if (db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(nul(op.id))) {
