@@ -460,3 +460,30 @@ test('決議後重播：晚到一筆更早、同範圍的更正，先到者換�
   assert.deepEqual([ev(d, early.id).status, ev(d, a.id).status, ev(d, b.id).status, row(d, 'f0').corrected_by], ['ignored', 'held', 'active', b.id]);
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]).sort(), [[a.id, 'double_correct', 'pending'], [b.id, 'double_correct', 'resolved']].sort());
 });
+
+// ---- 8-7：cacheProblems 的兩條新檢查 ----
+test('cacheProblems 抓得到更正的快取錯：corrected_by 漏寫、指錯、範圍更正寫進 corrected_by；同範圍兩筆生效的更正', async (t) => {
+  quiet(t);
+  const { cacheProblems } = await import('./helpers/events-check.mjs');
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const a = cor(20, 'A', { factId: 'na' });
+  const bw = cor(21, 'B', { factId: 'nb', work: 'w', workGen: w.id });
+  const d = assertThreeWay([...baseOps(), w, base(), a, bw]);
+  assert.deepEqual(cacheProblems(d), []);
+  const clone = () => JSON.parse(JSON.stringify(d));
+  let x = clone();
+  row(x, 'f0').corrected_by = null;
+  assert.match(cacheProblems(x).join('\n'), /f0：corrected_by 是 null/);
+  x = clone();
+  row(x, 'f0').corrected_by = bw.id;
+  assert.match(cacheProblems(x).join('\n'), /corrected_by 是 op-B-0021/);
+  x = clone();
+  row(x, 'na').corrected_by = 'op-Z';
+  assert.match(cacheProblems(x).join('\n'), /na：corrected_by/);
+  x = clone();
+  x.fact_events.push({ ...ev(x, a.id), id: 'op-Z-1', op_id: 'op-Z-1' });
+  assert.match(cacheProblems(x).join('\n'), /兩筆以上生效的更正/);
+  x = clone();
+  x.fact_events.push({ ...ev(x, bw.id), id: 'op-Z-2', op_id: 'op-Z-2' });
+  assert.match(cacheProblems(x).join('\n'), /作品範圍 w 有兩筆以上生效的更正/);
+});
