@@ -13,7 +13,8 @@
 //     check    套用層做的核對
 //     held     對象的寫入被擱置、被決定不採用時的結局
 //     gone     對象被並行移除、移動、同 id 重建時的結局
-//     gap      還沒補的缺口（字串）；補完就拿掉。open 是已知但這一輪不補、要主控裁定的（字串）。
+//     open     已知、這一輪不補、要主控裁定的（字串）。每一列的狀態（status：已防護、待裁定、不適用）由下面的 statusOf 推出，
+//              ref-inventory.test 把每一列的狀態整份釘住：任何一列的狀態變了都要回來改測試。不再用「缺口為零」表示沒有漏報。
 //   plain：其餘不指向任何對象的欄位。
 // 結局的用語：擱置（留待決定衝突）、略過（丟錯、重播時警告）、較晚者勝、靜默生效（漏報）、懸空（漏報）。
 
@@ -25,18 +26,19 @@ export const INVENTORY = {
     v: { story: 'list', social: 'list' },
     creates: { space: '同 id 再建立：名稱等欄位覆寫（較晚者勝）' },
     refs: {
-      chapters: { to: 'time_point', gen: null, check: '整份清單（timepoints.mjs 的 applyList）：少了被引用的點、或換序讓版本 2 的事實變成開始晚於結束，就擱置', held: '不適用（清單本身就是擺放）',
+      chapters: { to: 'time_point', gen: null, check: '整份清單（timepoints.mjs 的 applyList）：少了被引用的點就擱置；版本 2 的清單換序讓任何事實或敘事單位新變成倒置也擱置', held: '不適用（清單本身就是擺放）',
         gone: '擱置成 time_list_overwrite；用過增量操作後只能加點',
-        open: '換序讓版本 1 的事實倒置照舊生效（舊語意，fixtures/v3-lists 有這種情況）；版本 1 的清單不帶寫入者看過什麼，分不出是不是並行', note: '清單裡有 { id, label } 物件才寫版本 2' },
+        open: '版本 1 的清單（舊程式寫的；新版 Store 建空間時不帶清單）換序可以讓區間倒置，照舊語意', note: '清單裡有 { id, label } 物件才寫版本 2' },
     },
     plain: ['name', 'kind', 'timeAxis'],
   },
   set_chapters: {
     writers: ['setChapters'], tools: ['set_chapters'],
-    v: { story: 'list', social: 'list' },
+    v: { story: 2, social: 2 },
     creates: {},
     refs: {
-      chapters: { to: 'time_point', gen: null, check: '同 create_space', held: '不適用', gone: '擱置成 time_list_overwrite' },
+      chapters: { to: 'time_point', gen: null, check: '同 create_space；Store 一律寫版本 2，換序讓任何事實或敘事單位新變成倒置就擱置', held: '不適用', gone: '擱置成 time_list_overwrite',
+        open: '版本 1 的整份覆寫（舊程式寫的）照舊語意：換序可以讓區間倒置（fixtures/v3-lists）' },
     },
     plain: [],
   },
@@ -45,7 +47,8 @@ export const INVENTORY = {
     v: { story: 2, social: 2 },
     creates: { id: '同 id 再插入：內容相同視為同一筆；不同就擱置成 time_point_clash' },
     refs: {
-      after: { to: 'time_point', gen: null, check: '錨點要在清單裡', held: '不適用（時間點的插入被擱置時它不在清單，走「不在」）',
+      after: { to: 'time_point', gen: null, check: '錨點要在清單裡；錨點 id 有一筆插入被擱置或不採用就連鎖擱置（只認 id，偏保守）',
+        held: '連鎖擱置成 time_point_ref_held（7a 第二輪；以前會接到先到者的同 id 點上、沒有紀錄）',
         gone: '錨點不在：擱置成 time_point_violation；錨點被移動：跟著錨點現在的位置（設計 5.1：位置相對於錨點）' },
     },
     plain: ['label'],
@@ -66,7 +69,8 @@ export const INVENTORY = {
     creates: {},
     refs: {
       id: { to: 'time_point', gen: 'fromNode', genIn: ['story', 'social'], check: '比對擺放（fromNode）', held: '不適用', gone: '不在：time_point_violation；被重新擺放：time_point_moved' },
-      after: { to: 'time_point', gen: null, check: '錨點要在清單裡', held: '不適用', gone: '錨點不在：time_point_violation；錨點被移動：跟著錨點現在的位置' },
+      after: { to: 'time_point', gen: null, check: '錨點要在清單裡；錨點 id 有一筆插入被擱置或不採用就連鎖擱置', held: '連鎖擱置成 time_point_ref_held',
+        gone: '錨點不在：time_point_violation；錨點被移動：跟著錨點現在的位置' },
     },
     plain: ['fromNode'],
   },
@@ -134,8 +138,7 @@ export const INVENTORY = {
   add_alias: {
     writers: ['addAlias'], tools: ['add_alias'],
     v: { story: 1, social: 1 },
-    creates: { aliasId: '同 id 再寫：保留先到者，全文索引也維持先到者的文字',
-      open: '後到者內容不同時仍是無聲忽略、沒有衝突紀錄（別名不會被別的操作用 id 引用，Store 產生的 id 不會相撞）' },
+    creates: { aliasId: '同 id 再寫：內容相同視為同一筆；不同就擱置成 alias_clash（7a 第二輪）。資料表與全文索引都留先到者' },
     refs: {
       entityId: { to: 'entity', gen: null, check: '不核對', held: '不適用', gone: '不適用', note: ENTITY_NOTE,
         open: '實體從來不存在時別名照樣寫入（Store 也沒擋）；實體不會被擱置或移除，並行造不出這種情況' },
@@ -195,7 +198,7 @@ export const INVENTORY = {
   merge: {
     writers: ['mergeEntities'], tools: ['merge_entities'],
     v: { story: 1, social: 1 },
-    creates: { mergeId: '同 id 再寫：補欄位（先到的 unmerge 留下的墓碑維持已還原）' },
+    creates: { mergeId: '同 id 再寫：內容（空間、from、to、reason）相同照舊補欄位；不同就擱置成 merge_clash（7a 第二輪；以前靜默覆寫 merges、from 的 merged_into 卻留著）。先到的 unmerge 留下的墓碑：補欄位、維持已還原' },
     refs: {
       fromId: { to: 'entity', gen: null, check: '不核對（Store 寫入前檢查存在與同空間）', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
       toId: { to: 'entity', gen: null, check: '同 fromId；同一人被併到不同對象：全部 pending，由 resolve_merge 選', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
@@ -207,7 +210,7 @@ export const INVENTORY = {
     v: { story: 1, social: 1 },
     creates: {},
     refs: {
-      mergeId: { to: 'merge', gen: null, check: '不存在就留墓碑（之後到的同 id 合併維持已還原）', held: '不適用（合併不會被擱置）', gone: '不適用（合併沒有刪除）' },
+      mergeId: { to: 'merge', gen: null, check: '不存在就留墓碑（之後到的同 id 合併維持已還原）；同 id 有合併被擱置或不採用就連鎖擱置', held: '連鎖擱置成 merge_ref_held', gone: '不適用（合併沒有刪除）' },
     },
     plain: [],
   },
@@ -216,8 +219,8 @@ export const INVENTORY = {
     v: { story: 1, social: 1 },
     creates: {},
     refs: {
-      keepMergeId: { to: 'merge', gen: null, check: '不存在就略過（不警告）', held: '不適用', gone: '不適用',
-        open: '合併從來不存在時無聲略過（資料有誤才會發生；合併不會被擱置或移除）' },
+      keepMergeId: { to: 'merge', gen: null, check: '不存在就略過（不警告）；同 id 有合併被擱置或不採用就連鎖擱置', held: '連鎖擱置成 merge_ref_held', gone: '不適用',
+        open: '合併從來不存在時無聲略過（資料有誤才會發生；合併不會被移除）' },
     },
     plain: [],
   },
@@ -233,6 +236,25 @@ export const INVENTORY = {
   },
 };
 
+// 每一列的狀態：有 open 就是「待裁定」；結局全是「不適用」（實體這類沒有建立身分、不會被擱置的對象）就是「不適用」；其餘「已防護」。
+export function statusOf(r) {
+  if (r.open) return '待裁定';
+  if (r.held?.startsWith('不適用') && r.gone?.startsWith('不適用')) return '不適用';
+  return '已防護';
+}
+
+// Store／MCP 收到之後「先轉換」才寫進操作的引用：寫出的操作裡看不到原本的欄位，所以另外列。
+//   writer：Store 方法；arg：收到的參數；becomes：轉成操作裡的什麼；protect：轉換後受什麼保護；status：同上。
+export const CONVERSIONS = [
+  { writer: 'insertTimePoint', arg: 'before', becomes: 'after（before 前一個點的 id；before 是第一個點時 after = null）',
+    protect: '轉成 after 之後同 insert_time_point.after：錨點要在、錨點 id 有被擱置的插入就連鎖擱置。before 本身不帶擺放：另一台並行在 before 前面插了點，新點會排在那個點之後、before 之前的位置就變了',
+    status: '待裁定' },
+  { writer: 'moveTimePoint', arg: 'before', becomes: 'after（同上）', protect: '同 move_time_point.after；before 不帶擺放（同上）', status: '待裁定' },
+  { writer: 'createUnit', arg: 'after', becomes: 'ord（排序鍵，用寫入當下同層單位的排序鍵算出）',
+    protect: '排序鍵是值、不指向對象：另一台並行移動或刪不掉 after 指的單位，新單位照排序鍵排（排序鍵相同時依 id）。after 指的單位被擱置或不存在時 Store 寫入前就拒絕', status: '待裁定' },
+  { writer: 'moveUnit', arg: 'after', becomes: 'ord（同上）', protect: '同 createUnit.after；移動本身另有 fromParent、fromPlaced 比對擺放', status: '待裁定' },
+];
+
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
@@ -245,18 +267,20 @@ export const TOOL_OPS = {
 
 // 盤點表攤成 Markdown（報告用）。
 export function toMarkdown() {
-  const out = ['| 操作 | 欄位 | 指向 | Store 寫的版本（小說／社交） | 身分或擺放欄位 | 套用層的核對 | 對象被擱置、不採用 | 對象被移除、移動、同 id 重建 | 缺口 |',
+  const out = ['| 操作 | 欄位 | 指向 | Store 寫的版本（小說／社交） | 身分或擺放欄位 | 套用層的核對 | 對象被擱置、不採用 | 對象被移除、移動、同 id 重建 | 狀態 |',
     '|---|---|---|---|---|---|---|---|---|'];
   const ver = (v) => (v === undefined ? '不能寫' : v === 'refs' ? '有身分欄位就 2，否則 1' : v === 'list' ? '清單有物件就 2，否則 1' : String(v));
   for (const [type, e] of Object.entries(INVENTORY)) {
     const v = `${ver(e.v.story)}／${ver(e.v.social)}`;
     for (const [f, why] of Object.entries(e.creates)) {
-      if (f === 'gap' || f === 'open') continue;
-      out.push(`| ${type} | ${f}（建立） | — | ${v} | — | ${why} | — | — | ${e.creates.gap ? `未補：${e.creates.gap}` : e.creates.open ? `待裁定：${e.creates.open}` : ''} |`);
+      if (f === 'open') continue;
+      out.push(`| ${type} | ${f}（建立） | — | ${v} | — | ${why} | — | — | ${e.creates.open ? `待裁定：${e.creates.open}` : '已防護'} |`);
     }
     for (const [f, r] of Object.entries(e.refs)) {
-      out.push(`| ${type} | ${f} | ${r.to} | ${v} | ${r.gen ?? '無'} | ${r.check}${r.note ? `（${r.note}）` : ''} | ${r.held} | ${r.gone} | ${r.gap ? `未補：${r.gap}` : r.open ? `待裁定：${r.open}` : ''} |`);
+      out.push(`| ${type} | ${f} | ${r.to} | ${v} | ${r.gen ?? '無'} | ${r.check}${r.note ? `（${r.note}）` : ''} | ${r.held} | ${r.gone} | ${statusOf(r)}${r.open ? `：${r.open}` : ''} |`);
     }
   }
+  out.push('', '先轉換才寫進操作的引用：', '', '| Store 方法 | 參數 | 轉成 | 轉換後的保護 | 狀態 |', '|---|---|---|---|---|');
+  for (const c of CONVERSIONS) out.push(`| ${c.writer} | ${c.arg} | ${c.becomes} | ${c.protect} | ${c.status} |`);
   return out.join('\n');
 }

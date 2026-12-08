@@ -7,9 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { HANDLERS } from '../../core/apply.mjs';
-import { openStore, WRITERS } from '../../core/store.mjs';
+import { openStore, WRITERS, READONLY, INTERNAL } from '../../core/store.mjs';
 import { TOOLS } from '../../core/mcp.mjs';
-import { INVENTORY, TOOL_OPS, toMarkdown } from './helpers/ref-inventory.mjs';
+import { INVENTORY, TOOL_OPS, CONVERSIONS, statusOf, toMarkdown } from './helpers/ref-inventory.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -135,7 +135,7 @@ test('Store 實際寫出的操作：每個欄位都登記過；登記了身分�
     const kind = op.type === 'create_space' ? op.data.kind : kindOf[op.space];
     seenTypes[kind].add(op.type);
     const d = op.data;
-    const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'gap' && k !== 'open'), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]);
+    const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'open'), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]);
     if (op.type === 'create_space') known.delete('space');
     for (const k of Object.keys(d)) assert.ok(known.has(k), `${op.type} 寫出了盤點表沒登記的欄位：${k}（${JSON.stringify(d)}）`);
     // 版本
@@ -161,22 +161,54 @@ test('Store 實際寫出的操作：每個欄位都登記過；登記了身分�
   }
 });
 
-// 盤點表裡不可以留著沒補的缺口（gap）。已知但這一輪不補、等主控裁定的（open）要列在這裡，新增一條就得回來改這份清單。
-test('盤點表沒有未補的缺口；待裁定的項目跟這份清單一致', () => {
-  const gaps = [];
-  const open = [];
-  for (const [type, e] of Object.entries(INVENTORY)) {
-    for (const [f, r] of [...Object.entries(e.refs), ['（建立）', e.creates]]) {
-      if (r.gap) gaps.push(`${type}.${f}`);
-      if (r.open) open.push(`${type}.${f}`);
-    }
+// Store 物件上的每個方法都要分類：寫入（WRITERS，上面那條測試逐一跑過、核對寫出的操作）、只讀、內部。沒分類就紅。
+test('Store 上的每個方法都歸進 WRITERS、READONLY、INTERNAL 其中一份（互不重疊）', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inv-'));
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  const fns = Object.keys(s).filter((k) => typeof s[k] === 'function');
+  s.close();
+  fs.rmSync(root, { recursive: true, force: true });
+  const all = [...WRITERS, ...READONLY, ...INTERNAL];
+  assert.equal(new Set(all).size, all.length, '三份清單有重疊');
+  assert.deepEqual(sorted(fns), sorted(all), 'Store 上的方法沒有分類（會寫操作的要加進 WRITERS 與盤點表）');
+});
+
+// 靜態掃描：store.mjs 裡每個寫進 data 的欄位名（data.X = …、const data = { … }），都要在盤點表某一種操作登記過。
+// 只在少見分支才寫出的欄位，上面跑一遍抓不到，靠這條擋。
+test('store.mjs 裡寫進操作 data 的每個欄位名都登記在盤點表', () => {
+  const src = fs.readFileSync(new URL('../../core/store.mjs', import.meta.url), 'utf8');
+  const known = new Set();
+  for (const e of Object.values(INVENTORY)) {
+    for (const k of [...Object.keys(e.creates), ...Object.keys(e.refs), ...e.plain, ...Object.values(e.refs).map((r) => r.gen).filter(Boolean)]) known.add(k);
   }
-  assert.deepEqual(gaps, [], `還有沒補的缺口：${gaps.join('、')}`);
-  assert.deepEqual(open.sort(), [
-    'add_alias.entityId', 'add_alias.（建立）',
-    'create_space.chapters',
+  const names = new Set();
+  for (const m of src.matchAll(/\bdata\.([A-Za-z_$][\w$]*)\s*=(?!=)/g)) names.add(m[1]);
+  for (const m of src.matchAll(/\bdata\[\s*'([^']+)'\s*\]\s*=(?!=)/g)) names.add(m[1]);
+  for (const m of src.matchAll(/\bconst data = \{([^}]*)\}/g)) {
+    for (const part of m[1].split(',')) { const k = part.trim().split(/[:\s]/)[0]; if (/^[A-Za-z_$][\w$]*$/.test(k)) names.add(k); }
+  }
+  assert.ok(names.size > 20, `掃到的欄位太少，掃描規則可能壞了：${[...names].join('、')}`);
+  const missing = [...names].filter((k) => !known.has(k));
+  assert.deepEqual(missing, [], `store.mjs 寫進 data 的欄位沒有登記在盤點表：${missing.join('、')}`);
+});
+
+// 每一列的狀態整份釘住（已防護、待裁定、不適用）。任何一列的狀態變了、或新增一列，都要回來改這份清單並寫明理由。
+test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一致', () => {
+  const got = {};
+  for (const [type, e] of Object.entries(INVENTORY)) {
+    for (const [f, r] of Object.entries(e.refs)) got[`${type}.${f}`] = statusOf(r);
+    for (const f of Object.keys(e.creates)) if (f !== 'open') got[`${type}.${f}（建立）`] = e.creates.open ? '待裁定' : '已防護';
+  }
+  for (const c of CONVERSIONS) got[`${c.writer}(${c.arg})`] = c.status;
+  const pending = Object.entries(got).filter(([, v]) => v === '待裁定').map(([k]) => k).sort();
+  assert.deepEqual(pending, [
+    'add_alias.entityId',
+    'create_space.chapters', 'set_chapters.chapters',
     'create_unit.timeFrom', 'create_unit.timeTo', 'update_unit.value',
+    'createUnit(after)', 'insertTimePoint(before)', 'moveTimePoint(before)', 'moveUnit(after)',
     'invalidate.at', 'log_episode.at', 'remember.validFrom', 'remember.validTo',
     'resolve_merge.keepMergeId', 'update_time_point.id',
   ].sort());
+  assert.ok(Object.values(got).every((v) => ['已防護', '待裁定', '不適用'].includes(v)));
+  assert.ok(Object.keys(got).length > 40, `盤點的列數太少：${Object.keys(got).length}`);
 });
