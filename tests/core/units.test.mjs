@@ -9,10 +9,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { openDb, DERIVED } from '../../core/sqlite.mjs';
 import { applyOp } from '../../core/apply.mjs';
 import { opVersion } from '../../core/registry.mjs';
-import { openStore, rebuildAll, TABLES } from '../../core/store.mjs';
+import { openStore, rebuildAll, catchUp, TABLES } from '../../core/store.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
 import { unitOrder, workOf, workChain } from '../../core/units.mjs';
-import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
+import { mkOp, baseOps, assertThreeWay, dumpDb } from './helpers/threeway.mjs';
 
 const mkdirs = () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'units-'));
@@ -45,6 +45,24 @@ const order = (ops) => { const db = openDb(':memory:'); rebuildAll(db, ops); con
 const quiet = (t) => t.mock.method(console, 'warn', () => {});
 // 一部作品 w、兩卷 x 與 y
 const tree = () => [...baseOps(), cu('w', null, 'work', 'a', 10), cu('x', 'w', '卷', 'g', 11), cu('y', 'w', '卷', 'n', 12)];
+
+// 到達排列：base 先到，tail 的每一種到達順序都一筆一筆補套（catchUp：晚到的較早操作會觸發整份重建），
+// 每一種的結果都要跟整份依排序重播相同。回傳那份結果與排列數。
+function assertEveryArrival(base, tail) {
+  const mem = openDb(':memory:'); rebuildAll(mem, [...base, ...tail]);
+  const want = dumpDb(mem); mem.close();
+  const perms = (xs) => (xs.length <= 1 ? [xs] : xs.flatMap((x, i) => perms(xs.filter((_, j) => j !== i)).map((p) => [x, ...p])));
+  const all = perms(tail);
+  for (const order of all) {
+    const db = openDb(':memory:');
+    const have = base.slice();
+    rebuildAll(db, have);
+    for (const op of order) { have.push(op); catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } }); }
+    assert.deepEqual(dumpDb(db), want, `到達順序 ${order.map((o) => o.id).join('、')}`);
+    db.close();
+  }
+  return { d: want, count: all.length };
+}
 
 // ---- 計畫指定的測試 ----
 test('倒敘：書裡的先後跟故事時間無關', () => {
@@ -341,6 +359,96 @@ test('跨空間撞 id：後到那筆建立擱置，它底下的建立、對它�
       [opId(13, 'B'), 'unit_ref_held', 'pending'], [opId(30, 'B'), 'unit_ref_held', 'pending']]);
     assert.ok(d.conflicts.every((c) => c.space === 's2'));
   }
+});
+
+test('重複的建立也要核對上層的建立身分：撞 id 的上層底下各自建內容相同的子單位，後到那台的子單位與對它的更新都擱置（120 種到達順序）', (t) => {
+  quiet(t);
+  const base = [...baseOps(), cu('w', null, 'work', 'a', 10)];
+  const W = opId(10);
+  const mk = (k, dev, data) => mkOp('create_unit', { kind: '章', ord: 'i', ...data }, k, { dev, v: 2 });
+  const a20 = mk(20, 'A', { unitId: 'p', parent: 'w', parentGen: W, title: '甲' });
+  const b21 = mk(21, 'B', { unitId: 'p', parent: 'w', parentGen: W, title: '乙' });
+  const a22 = mk(22, 'A', { unitId: 'c', parent: 'p', parentGen: a20.id, title: 'child' });
+  const b23 = mk(23, 'B', { unitId: 'c', parent: 'p', parentGen: b21.id, title: 'child' });
+  const b24 = uu('c', 'source', '乙的出處', 24, 'B', b23.id);
+  const { d, count } = assertEveryArrival(base, [a20, b21, a22, b23, b24]);
+  assert.equal(count, 120);
+  assert.deepEqual([unit(d, 'p').title, unit(d, 'c').created_op, unit(d, 'c').source], ['甲', a22.id, null]);
+  assert.deepEqual(d.unit_alias, []);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[b21.id, 'unit_clash', 'pending', a20.id],
+    [b23.id, 'unit_ref_held', 'pending', b21.id], [b24.id, 'unit_ref_held', 'pending', b23.id]]);
+  assertThreeWay([...base, a20, b21, a22, b23, b24], { late: [a20.id, a22.id] });
+  // 重複的建立沒帶 parentGen：一樣擱置，不成別名
+  const noGen = mk(23, 'B', { unitId: 'c', parent: 'p', title: 'child' });
+  const d2 = assertThreeWay([...base, a20, a22, noGen], { late: [a22.id] });
+  assert.deepEqual(d2.unit_alias, []);
+  assert.deepEqual(kinds(d2), [[noGen.id, 'unit_ref_held', 'pending']]);
+  // 作品的重複建立，basedOnGen 對不上：一樣擱置
+  const w1b = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '另一個 w', ord: 'a' }, 11, { dev: 'B', v: 2 });
+  const w2a = mkOp('create_unit', { unitId: 'w2', parent: null, kind: 'work', title: 'w2', ord: 'n', basedOn: 'w', basedOnGen: W }, 30, { dev: 'A', v: 2 });
+  const w2b = mkOp('create_unit', { unitId: 'w2', parent: null, kind: 'work', title: 'w2', ord: 'n', basedOn: 'w', basedOnGen: w1b.id }, 31, { dev: 'B', v: 2 });
+  const w2c = mkOp('create_unit', { unitId: 'w2', parent: null, kind: 'work', title: 'w2', ord: 'n', basedOn: 'w' }, 32, { dev: 'C', v: 2 });
+  const d3 = assertThreeWay([...base, w1b, w2a, w2b, w2c], { late: [w2a.id] });
+  assert.deepEqual(d3.unit_alias, []);
+  assert.deepEqual(d3.conflicts.map((c) => [c.id, c.kind, c.against]), [[w1b.id, 'unit_clash', W], [w2b.id, 'unit_ref_held', w1b.id], [w2c.id, 'unit_ref_held', W]]);
+  // 對照：上層帶的是別名（內容相同的重複建立），子單位的重複建立照樣併成同一筆
+  const a21 = mk(21, 'B', { unitId: 'p', parent: 'w', parentGen: W, title: '甲' });
+  const c23 = mk(23, 'B', { unitId: 'c', parent: 'p', parentGen: a21.id, title: 'child' });
+  const d4 = assertThreeWay([...base, a20, a21, a22, c23, uu('c', 'source', '乙的出處', 24, 'B', c23.id)], { late: [a20.id] });
+  assert.deepEqual(d4.conflicts, []);
+  assert.deepEqual(d4.unit_alias, [{ alias: a21.id, unit_id: 'p' }, { alias: c23.id, unit_id: 'c' }]);
+  assert.equal(unit(d4, 'c').source, '乙的出處');
+});
+
+test('是不是同一筆建立，比的是建立當時寫的內容，不看單位後來被改成什麼樣（24 種到達順序）', (t) => {
+  quiet(t);
+  const base = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('x', 'w', '卷', 'g', 11)];
+  const W = opId(10);
+  const mk = (k, dev, data) => mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: W, kind: '章', title: 'same', ord: 'i', ...data }, k, { dev, v: 2 });
+  // 漏報的方向：原始內容不同，被另一台改到碰巧相同。後到的建立擱置，它之後的更新跟著擱置
+  const a20 = mk(20, 'A', { source: '甲' });
+  const c21 = uu('c', 'source', '乙', 21, 'C', a20.id);
+  const b22 = mk(22, 'B', { source: '乙' });
+  const b23 = uu('c', 'title', '乙改的標題', 23, 'B', b22.id);
+  const { d, count } = assertEveryArrival(base, [a20, c21, b22, b23]);
+  assert.equal(count, 24);
+  assert.deepEqual([unit(d, 'c').title, unit(d, 'c').source, unit(d, 'c').created_op], ['same', '乙', a20.id]);
+  assert.deepEqual(d.unit_alias, []);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[b22.id, 'unit_clash', 'pending', a20.id], [b23.id, 'unit_ref_held', 'pending', b22.id]]);
+  assertThreeWay([...base, a20, c21, b22, b23], { late: [a20.id, c21.id] });
+  // 誤報的方向：原始內容相同，先到的已經被改過、被移動過。後到的建立照樣是同一筆，它之後的更新生效
+  const same = mk(22, 'B', { source: '甲' });
+  const moved = mkOp('move_unit', { unitId: 'c', unitGen: a20.id, parent: 'x', parentGen: opId(11), fromParent: 'w', fromPlaced: a20.id, ord: 'i' }, 21, { dev: 'A', v: 2 });
+  const upd = uu('c', 'title', '乙改的標題', 23, 'B', same.id);
+  const r2 = assertEveryArrival(base, [a20, c21, moved, same, upd]);
+  assert.deepEqual(r2.d.conflicts, []);
+  assert.deepEqual(r2.d.unit_alias, [{ alias: same.id, unit_id: 'c' }]);
+  assert.deepEqual([unit(r2.d, 'c').title, unit(r2.d, 'c').source, unit(r2.d, 'c').parent], ['乙改的標題', '乙', 'x']);
+  // 每個建立欄位都算進去：任何一個不同就不是同一筆
+  const full = { source: '甲', status: '草稿', timeFrom: 't1', timeTo: 't2', present: ['e1', 'e2'] };
+  const first = mk(20, 'A', full);
+  for (const [name, change] of Object.entries({ title: { title: '別的' }, kind: { kind: '場' }, source: { source: '丙' }, status: { status: '定稿' },
+    timeFrom: { timeFrom: 't0' }, timeTo: { timeTo: 't3' }, present: { present: ['e1'] }, present的順序: { present: ['e2', 'e1'] }, parent: { parent: 'x', parentGen: opId(11) } })) {
+    const other = mk(21, 'B', { ...full, ...change });
+    const dd = assertThreeWay([...base, first, other], { late: [first.id] });
+    assert.deepEqual(kinds(dd), [[other.id, 'unit_clash', 'pending']], name);
+    assert.deepEqual(dd.unit_alias, [], name);
+  }
+  // 排序鍵不算：其餘相同就是同一筆，位置以先到者為準
+  const ordOnly = mk(21, 'B', { ...full, ord: 'q' });
+  const d5 = assertThreeWay([...base, first, ordOnly], { late: [first.id] });
+  assert.deepEqual(d5.conflicts, []);
+  assert.deepEqual([d5.unit_alias, unit(d5, 'c').ord], [[{ alias: ordOnly.id, unit_id: 'c' }], 'i']);
+  // basedOn 也算：一筆有、一筆沒有，不是同一筆
+  const v1 = mkOp('create_unit', { unitId: 'v', parent: null, kind: 'work', title: 'v', ord: 'n', basedOn: 'w', basedOnGen: W }, 20, { dev: 'A', v: 2 });
+  const v2 = mkOp('create_unit', { unitId: 'v', parent: null, kind: 'work', title: 'v', ord: 'n' }, 21, { dev: 'B', v: 2 });
+  assert.deepEqual(kinds(assertThreeWay([...base, v1, v2], { late: [v1.id] })), [[v2.id, 'unit_clash', 'pending']]);
+  // 空間也算：另一個空間用同一個 id 建內容一模一樣的作品，不是同一筆
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0'] }, 6, { space: 's2' });
+  const z1 = mkOp('create_unit', { unitId: 'z', parent: null, kind: 'work', title: 'z', ord: 'n' }, 20, { dev: 'A', v: 2 });
+  const z2 = mkOp('create_unit', { unitId: 'z', parent: null, kind: 'work', title: 'z', ord: 'n' }, 21, { dev: 'B', v: 2, space: 's2' });
+  const d6 = assertThreeWay([...base, s2, z1, z2], { late: [z1.id] });
+  assert.deepEqual([kinds(d6), d6.unit_alias, unit(d6, 'z').space], [[[z2.id, 'unit_clash', 'pending']], [], 's1']);
 });
 
 test('沒帶建立身分、或帶錯的操作：不套用，擱置成 unit_ref_held（改採後到者也不套）', () => {

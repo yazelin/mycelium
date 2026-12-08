@@ -16,8 +16,9 @@
 //   凡是用 id 指向既有單位的操作都要帶它寫入當下看到的建立身分：unitGen（要改、要移的單位）、
 //   parentGen（上層）、basedOnGen（為本的作品）。Store 自動帶，呼叫端不用填。
 //   套用時對不上、或沒帶：擱置成 unit_ref_held，不套到別人的單位上，也不略過。改採後到者也不套（只能保留先到者）。
-//   兩台各自建立內容完全相同的同一個單位視為同一筆：後到那筆的操作 id 記進 unit_alias，當成同一個建立身分
-//   （只有這一種別名）。
+//   兩台各自建立同一個單位（建立當時寫的內容相同，見 createSig；不看單位後來被改成什麼樣）視為同一筆：
+//   後到那筆的操作 id 記進 unit_alias，當成同一個建立身分（只有這一種別名）。
+//   重複的建立一樣先核對 parentGen、basedOnGen，對不上就擱置，不會成為別名。
 //
 // 不變的性質（靠套用層的檢查維持，所以跟操作到達的順序無關）：
 //   - 最上層的單位一定是 work，非最上層的一定不是 work。「是不是最上層」建立後不會變：
@@ -33,7 +34,7 @@
 //     作者選改採後到者時跳過這項比對。
 //   unit_cycle：移動後沿 parent 會走回自己，擱置（改採後到者時照查，環還在就維持待決定）。
 //   unit_clash：同一個 id 被建立兩次而且內容不同，後到者擱置；只能保留先到者（要後到者的內容，用 update_unit、move_unit 改）。
-//     內容與目前完全相同的重複建立視為同一筆。
+//     比的是兩筆建立的原始內容（units.created_sig），相同就是同一筆。
 //   unit_time_inverted：time_from 晚於 time_to（另一台改了另一端、或移動了時間點）。設計 5.9 沒有規定，先擱置。
 //   unit_time_missing：引用的時間點不在清單裡（另一台移除了它）。主控 2026-12-08 裁定，偏離設計 5.9 的「整筆略過」，
 //     待作者確認：單位一略過，底下整章的子單位會跟著消失而沒有待決定紀錄。事實類的操作仍照 5.9 略過。
@@ -52,6 +53,7 @@
 //   - unit_clash 比的是目前的狀態：先到的建立之後被改過，再到一筆跟原始建立相同的重複建立會被擱置。
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
+import { createHash } from 'node:crypto';
 import { nul, holdOp, V2_TYPES } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
@@ -293,6 +295,16 @@ export function refUnit(db, sp, unitId, gen, what) {
   return { why: ['unit_ref_held', against, `${what} ${unitId} 的建立被擱置（還在待決定，或已經決定不建立），這筆跟著擱置`] };
 }
 
+// 建立內容的指紋：兩筆 create_unit 指紋相同，才算建立同一個單位（後到的記成別名）。
+// 涵蓋建立寫的每個語意欄位：空間、id、上層與上層的建立身分、kind、title、source、status、basedOn 與它的建立身分、
+// present（照寫的順序）、timeFrom、timeTo。上層與 basedOn 用解析後的建立身分（別名都歸到同一筆），所以帶別名的也算相同。
+// 不含 ord：兩台各自建同一個單位時，排序鍵是各自照當時看到的同層算的，常常不同；算同一筆，位置以先到者為準
+// （後到那台想要別的位置，之後的 move_unit 會帶著它的建立身分照常生效）。也不含 route（第 2 步才開放，現在一律是空的）。
+function createSig(c) {
+  return createHash('sha256').update(JSON.stringify([c.space, c.id, c.parent, c.parentGen, c.kind, c.title, c.source, c.status,
+    c.basedOn, c.basedGen, c.present ?? null, c.timeFrom, c.timeTo])).digest('hex');
+}
+
 function createUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
@@ -314,29 +326,40 @@ function createUnit(db, op, opts = {}) {
   }
   const presentJson = n.present ? JSON.stringify(n.present) : null;
 
-  const cur = unitRow(db, id);
-  if (cur) {
-    // 同一個 id 被建立兩次：內容與目前完全相同視為同一筆；否則擱置，而且重試也不套用（只能保留先到者）。
-    const same = cur.space === sp.id && cur.parent === n.parent && cur.kind === n.kind && cur.title === n.title && cur.ord === n.ord
-      && cur.time_from === n.time_from && cur.time_to === n.time_to && cur.status === n.status && cur.source === n.source
-      && cur.present_json === presentJson && cur.based_on === n.based_on;
-    if (same) {
-      // 內容相同的重複建立：這筆操作的 id 也是這個單位的建立身分（寫它的那台之後帶的是這個 id）
-      if (op.id !== cur.created_op) run(db, 'INSERT OR REPLACE INTO unit_alias(alias, unit_id) VALUES (?,?)', String(op.id), id);
-      return undefined;
-    }
-    return hold(db, op, 'unit_clash', cur.created_op,
-      `敘事單位 ${id} 已經存在，內容不同；只能保留先到者，要改內容請用 update_unit、move_unit`);
-  }
-
-  // 先做完所有會丟錯的檢查，最後才擱置：被擱置的操作之後重試時不該才發現資料有誤。
+  // 先核對引用的建立身分（上層、basedOn），再看是不是重複的建立：重複的建立也不能跳過這一步，
+  // 不然「上層是另一次建立的單位」的子單位會因為自己的內容相同，被併進別人的子單位。
+  // 會丟錯的檢查都排在擱置之前：被擱置的操作之後重試時不該才發現資料有誤。
   let why = null;
-  if (parent !== null) why ??= refUnit(db, sp, parent, d.parentGen, '上層單位').why ?? null;
+  let parentGen = null;
+  let basedGen = null;
+  if (parent !== null) {
+    const p = refUnit(db, sp, parent, d.parentGen, '上層單位');
+    why ??= p.why ?? null;
+    parentGen = p.u?.created_op ?? null;
+  }
   if (n.based_on !== null) {
     const b = refUnit(db, sp, n.based_on, d.basedOnGen, 'basedOn 指的作品');
     if (b.u && b.u.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${n.based_on}`);
     why ??= b.why ?? null;
+    basedGen = b.u?.created_op ?? null;
   }
+  const cur = unitRow(db, id);
+  if (cur && why) return hold(db, op, ...why);
+  // 這筆建立的內容指紋：操作寫的原樣（時間點缺了而留空之前的值），上層與 basedOn 換成它們的建立身分。
+  const sig = createSig({ space: sp.id, id, parent, parentGen, kind: n.kind, title: n.title, source: n.source, status: n.status,
+    basedOn: n.based_on, basedGen, present: n.present, timeFrom: n.time_from, timeTo: n.time_to });
+  if (cur) {
+    // 同一個 id 被建立兩次：比的是兩筆建立的原始內容，不看單位後來被改成什麼樣。
+    // 指紋相同是同一筆（位置以先到者為準）；不同就擱置，而且重試也不套用（只能保留先到者）。
+    if (sig === cur.created_sig) {
+      // 這筆操作的 id 也是這個單位的建立身分（寫它的那台之後帶的是這個 id）
+      if (op.id !== cur.created_op) run(db, 'INSERT OR REPLACE INTO unit_alias(alias, unit_id) VALUES (?,?)', String(op.id), id);
+      return undefined;
+    }
+    return hold(db, op, 'unit_clash', cur.created_op,
+      `敘事單位 ${id} 已經存在，跟這筆建立的內容不同；只能保留先到者，要改內容請用 update_unit、move_unit`);
+  }
+
   checkPresent(db, sp.id, n.present);
   let tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
   if (tp?.problem === 'missing') {
@@ -353,9 +376,9 @@ function createUnit(db, op, opts = {}) {
   if (why) return hold(db, op, ...why);
 
   run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
-    created_hlc, created_op, placed_op) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)`,
+    created_hlc, created_op, placed_op, created_sig) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?)`,
   id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, n.status, n.source, presentJson, n.based_on,
-  nul(op.hlc), String(op.id), String(op.id));
+  nul(op.hlc), String(op.id), String(op.id), sig);
   return undefined;
 }
 

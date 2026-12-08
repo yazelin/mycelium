@@ -6,8 +6,11 @@
 //   3. 規格斷言（獨立於實作的比對方式，用產生器記下的「寫這筆操作的裝置當時看過哪些操作」）：
 //      一筆 move_unit 生效時，上一筆擺放這個單位的操作一定是寫的人看過的。沒看過就該擱置。
 //   5. 規格斷言（建立身分）：幾台會各自用同一個 id 建立內容不同的單位（含不同空間），再各自對「自己那個」移動、更新、建子單位。
-//      生效的操作指向的單位，寫的人看過的操作裡要有一筆內容跟「目前生效的那筆建立」相同的建立；
-//      建立之後，那個 id 的單位內容就是這筆建立寫的，否則要有衝突紀錄。
+//      「兩筆建立是不是同一個身分」由測試自己從操作內容算（ident：建立寫的每個欄位，加上它帶的上層、basedOn 那筆建立的身分，
+//      一路往上；不讀 unit_alias，也不讀 created_sig）。
+//      生效的操作帶的 unitGen／parentGen／basedOnGen 所指的那筆建立，跟目前生效的那筆建立要是同一個身分；
+//      unit_alias 的每一列，兩筆建立要是同一個身分；一筆建立之後，單位是它建的、或併進同一個身分的那筆，否則要有衝突紀錄。
+//      產生器會產出兩種容易漏報的型態：撞 id 的上層底下各自建內容相同的子單位；另一台把先到的單位改到跟後到的建立碰巧相同。
 //   4. 規格斷言：不得無紀錄消失。每筆 create_unit 之後，單位存在或留下一筆衝突紀錄；
 //      每筆改時間範圍的 update_unit 之後，生效、較晚者勝輸了（有 overwrites）、或留下衝突紀錄。
 // 產生器用各裝置自己的資料庫視圖挑大多合法的操作；斷言不依賴那個視圖。內容全是虛構的甲乙丙丁與 u1、u2…。
@@ -86,14 +89,29 @@ function generate(seed) {
     const roll = r.next();
     let op;
     const free = SHARED.filter((id) => !units.some((u) => u.id === id));
-    if (free.length && r.next() < 0.1) {
+    // 這台看得到的共用 id 單位底下，還沒有那個固定內容的子單位
+    const sharedSeen = units.filter((u) => SHARED.includes(u.id));
+    const childless = sharedSeen.filter((u) => !units.some((x) => x.id === `${u.id}c`));
+    if (childless.length && r.next() < 0.3) {
+      // 各台在「自己看到的那個」共用 id 單位底下，建一個內容完全相同的子單位（上層的建立身分可能不同）
+      const p = r.pick(childless);
+      op = mk('create_unit', { unitId: `${p.id}c`, parent: p.id, parentGen: p.created_op, kind: '場', title: '共用子', ord: 'k' }, k, name, p.space);
+    } else if (sharedSeen.length && r.next() < 0.15) {
+      // 把看得到的共用 id 單位的出處改成另一個值：還沒看過它的那台，之後可能建出內容跟「改過之後」碰巧相同的單位
+      const u = r.pick(sharedSeen);
+      op = mk('update_unit', { unitId: u.id, unitGen: u.created_op, field: 'source', value: u.source === '甲' ? '乙' : '甲' }, k, name, u.space);
+    } else if (free.length && r.next() < 0.2) {
       // 共用 id：這台還沒看過別人建的，自己建一個。一半內容固定（各台相同），一半各寫各的；空間也隨機
       const space = r.pick(['s1', 's1', 's2']);
       const root = units.find((u) => u.id === ROOT[space]);
       const id = r.pick(free);
-      const fixed = r.next() < 0.5;
-      op = mk('create_unit', { unitId: id, parent: root.id, parentGen: root.created_op, kind: '章',
-        title: fixed ? `共用${id}` : `${name}的${id}`, ord: fixed ? 'k' : ordIn(space, root.id) }, k, name, space);
+      const fixed = r.next() < 0.7;
+      const data = { unitId: id, parent: root.id, parentGen: root.created_op, kind: '章',
+        title: fixed ? `共用${id}` : `${name}的${id}`, ord: fixed ? r.pick(['k', 'k', 'm']) : ordIn(space, root.id) };
+      // 出處只有兩種值：另一台的更新有機會把先到的單位改到跟後到的建立碰巧相同
+      if (r.next() < 0.8) data.source = r.pick(['甲', '乙']);
+      if (r.next() < 0.1) data.status = '草稿';
+      op = mk('create_unit', data, k, name, space);
     } else if (roll < 0.3 || units.length < 4) {
       const top = r.next() < 0.1;
       const p = top ? null : r.pick(units);
@@ -101,17 +119,21 @@ function generate(seed) {
       const points = pointsOf(space);
       const data = { unitId: `u${++uid}`, parent: p?.id ?? null, kind: top ? 'work' : r.pick(['卷', '章', '場']), title: `單位${uid}`, ord: ordIn(space, p?.id ?? null) };
       if (p) data.parentGen = p.created_op;
+      const works = units.filter((u) => u.space === space && u.parent == null);
+      if (top && works.length && r.next() < 0.5) { const b = r.pick(works); data.basedOn = b.id; data.basedOnGen = b.created_op; }
       if (r.next() < 0.4 && points.length) { const a = r.int(points.length); data.timeFrom = points[a]; data.timeTo = points[a + r.int(points.length - a)]; }
       if (r.next() < 0.2 && space === 's1') data.present = [r.pick(['e1', 'e2', 'e3'])];
-      if (r.next() < 0.03) { const hit = r.pick(units).id; if (hit !== data.parent) data.unitId = hit; } // 偶爾撞已經看過的 id（撞到自己的上層是格式錯誤，不產）
+      if (r.next() < 0.03) { const hit = r.pick(units).id; if (hit !== data.parent && hit !== data.basedOn) data.unitId = hit; } // 偶爾撞已經看過的 id（撞到自己的上層是格式錯誤，不產）
       if (p && r.next() < 0.03) delete data.parentGen;
       op = mk('create_unit', data, k, name, space);
     } else if (roll < 0.5) {
       const u = r.pick(units);
-      const field = r.pick(['title', 'status', 'present', 'time_from', 'time_to', 'time_from', 'time_to', 'kind']);
+      const field = SHARED.includes(u.id) && r.next() < 0.7 ? 'source'
+        : r.pick(['title', 'status', 'present', 'time_from', 'time_to', 'time_from', 'time_to', 'kind', 'source']);
       const value = field === 'present' ? r.pick(u.space === 's1' ? [null, ['e1'], ['e2', 'e3']] : [null, []])
         : field === 'time_from' || field === 'time_to' ? r.pick([null, ...pointsOf(u.space), 't9'])
-          : field === 'kind' ? r.pick(u.parent == null ? ['work'] : ['卷', '章', '場', 'work']) : `${field}${k}`;
+          : field === 'kind' ? r.pick(u.parent == null ? ['work'] : ['卷', '章', '場', 'work'])
+            : field === 'source' ? r.pick(['甲', '乙']) : `${field}${k}`;
       const data = { unitId: u.id, unitGen: u.created_op, field, value };
       if (r.next() < 0.03) delete data.unitGen;
       op = mk('update_unit', data, k, name, u.space);
@@ -170,25 +192,67 @@ function invariants(db, where) {
   }
 }
 
-// 建立的內容（不含寫的人看到的建立身分）：兩筆建立「內容相同」的判準。
-const content = (o) => JSON.stringify([o.space, o.data.unitId, o.data.parent ?? null, o.data.kind, o.data.title, o.data.ord,
-  o.data.timeFrom ?? null, o.data.timeTo ?? null, o.data.present ?? null]);
+// 測試自己判定的「建立身分」：兩筆 create_unit 的 ident 相同，才算建立同一個單位。只看操作內容，不讀實作的任何表。
+// 內容＝空間、id、kind、title、source、status、present、timeFrom、timeTo，加上它帶的 parentGen、basedOnGen 那筆建立的 ident（遞迴）；
+// 有上層或 basedOn 卻沒帶、或帶的不是建立那個 id 的操作，身分誰都不等（用自己的操作 id 當記號）。
+// ord 不算：兩台各自建同一個單位時算出的排序鍵常常不同，位置以先到者為準（這是規格，不是從實作讀來的）。
+function identities(byId) {
+  const memo = new Map();
+  const ref = (o, id, gen) => {
+    if (id == null) return null;
+    const g = typeof gen === 'string' ? byId.get(gen) : undefined;
+    return g && g.type === 'create_unit' && g.data.unitId === id ? ident(g) : `認不出:${o.id}`;
+  };
+  const norm = (v) => (v == null || v === '' ? null : v); // 時間的空字串等於沒填
+  function ident(o) {
+    if (!memo.has(o.id)) {
+      const d = o.data;
+      memo.set(o.id, JSON.stringify([o.space, d.unitId, d.kind, d.title ?? null, d.source ?? null, d.status ?? null, d.present ?? null,
+        norm(d.timeFrom), norm(d.timeTo), ref(o, d.parent ?? null, d.parentGen), ref(o, d.basedOn ?? null, d.basedOnGen)]));
+    }
+    return memo.get(o.id);
+  }
+  return ident;
+}
+
+const newStats = () => ({ moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0, refHeld: 0, sawChecks: 0,
+  aliasChecks: 0, dupRefHeld: 0, clashSameNow: 0, basedChecks: 0 });
 
 // 依排序逐筆套用，檢查性質與規格斷言。回傳統計。
 function stepCheck({ ops, seen }) {
   const db = openDb(':memory:');
-  const stats = { moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0, refHeld: 0, sawChecks: 0 };
+  const stats = newStats();
   const byId = new Map(ops.map((o) => [o.id, o]));
+  const ident = identities(byId);
   const row = (id) => (id == null ? undefined : db.prepare('SELECT * FROM units WHERE id = ?').get(id));
-  // 規格斷言：生效的操作指向單位 X 時，寫的人看過的操作裡，要有一筆建立 X 的操作，內容跟「目前生效的那筆建立」相同。
-  // 「目前生效的那筆建立」取自 created_op；它是哪一筆由下面的建立斷言另外核對（內容要對得上資料列）。
-  const assertSaw = (op, x, what) => {
-    stats.sawChecks++;
+  // 目前生效的那筆建立。created_op 是哪一筆由下面的建立斷言另外核對（第一次建出單位的那筆，created_op 要是它自己）。
+  const effective = (op, x) => {
     const eff = byId.get(x.created_op);
     assert.ok(eff && eff.type === 'create_unit' && eff.data.unitId === x.id, `${op.id}：${x.id} 的 created_op 不是建立它的操作`);
+    return eff;
+  };
+  // 規格斷言：生效的操作指向單位 X 時，
+  //   它帶的建立身分（gen）要是一筆建立 X 的操作，而且跟目前生效的那筆建立是同一個身分；
+  //   寫的人看過的操作裡，也要有一筆同一個身分的建立。
+  const assertSaw = (op, x, gen, what) => {
+    stats.sawChecks++;
+    const eff = effective(op, x);
+    const g = typeof gen === 'string' ? byId.get(gen) : undefined;
+    assert.ok(g && g.type === 'create_unit' && g.data.unitId === x.id, `${op.id} 生效了（${what}），但沒帶 ${x.id} 的建立身分，或帶的不是建立它的操作`);
+    assert.equal(ident(g), ident(eff), `${op.id} 生效了（${what}），但它指的那筆建立（${g.id}）跟 ${x.id} 目前生效的建立（${eff.id}）不是同一個身分`);
     const mine = [...seen.get(op.id)].map((id) => byId.get(id)).filter((o) => o.type === 'create_unit' && o.data.unitId === x.id);
-    assert.ok(mine.some((o) => content(o) === content(eff)),
+    assert.ok(mine.some((o) => ident(o) === ident(eff)),
       `${op.id} 生效了（${what}），但寫它的裝置看到的 ${x.id} 不是目前生效的那一個（生效的建立是 ${eff.id}）`);
+  };
+  // 規格斷言：unit_alias 的每一列，兩筆建立要是同一個身分。
+  const assertAliases = (where) => {
+    for (const a of db.prepare('SELECT alias, unit_id FROM unit_alias').all()) {
+      stats.aliasChecks++;
+      const x = row(a.unit_id);
+      const o = byId.get(a.alias);
+      assert.ok(x && o && o.type === 'create_unit' && o.data.unitId === x.id, `${where}：別名 ${a.alias} 不是建立 ${a.unit_id} 的操作`);
+      assert.equal(ident(o), ident(effective(o, x)), `${where}：${a.alias} 被當成 ${x.id}（${x.created_op} 建的）的同一筆建立，但兩筆建立的內容或上層的建立身分不同`);
+    }
   };
   const quiet = console.warn; console.warn = () => {};
   try {
@@ -196,8 +260,10 @@ function stepCheck({ ops, seen }) {
       const d = op.data;
       const target = ['update_unit', 'move_unit', 'create_unit'].includes(op.type) ? row(d.unitId) : undefined;
       const parentBefore = (op.type === 'create_unit' || op.type === 'move_unit') ? row(d.parent) : undefined;
+      const basedBefore = op.type === 'create_unit' ? row(d.basedOn) : undefined;
       replayOp(db, op);
       invariants(db, op.id);
+      assertAliases(op.id);
       if (!seen.has(op.id)) continue; // 基底
       const conflict = () => !!db.prepare('SELECT 1 AS x FROM conflicts WHERE id = ?').get(op.id);
       const after = ['update_unit', 'move_unit', 'create_unit'].includes(op.type) ? row(d.unitId) : undefined;
@@ -205,18 +271,30 @@ function stepCheck({ ops, seen }) {
       if (op.type === 'create_unit') {
         stats.creates++;
         // 規格斷言：建立不得無紀錄消失，也不得冒認別人的單位。
-        // 這個 id 的單位存在而且內容就是這筆建立寫的（這筆生效，或併進內容相同的那一筆），否則要留下衝突紀錄。
-        const isMine = !!after && after.space === op.space && after.title === d.title && after.parent === (d.parent ?? null) && after.kind === d.kind && after.ord === d.ord;
+        // 這個 id 的單位是這筆建的、或這筆跟生效的那筆建立是同一個身分（併進去），否則要留下衝突紀錄。
+        const isMine = !!after && (after.created_op === op.id || ident(op) === ident(effective(op, after)));
         if (!isMine) stats.createsHeld++;
-        assert.ok(isMine || conflict(), `${op.id} 建立的單位 ${d.unitId} 不存在或內容是別筆建立的，也沒有留下衝突紀錄`);
+        assert.ok(isMine || conflict(), `${op.id} 建立的單位 ${d.unitId} 不存在或是別筆建立的，也沒有留下衝突紀錄`);
         assert.ok(!(target && changed), `${op.id}：重複的建立改動了既有的單位 ${d.unitId}`);
+        if (target) {
+          // 重複的建立：同一個身分就併進去、不留衝突；不是同一個身分就要留衝突
+          assert.equal(conflict(), ident(op) !== ident(effective(op, target)), `${op.id}：重複建立 ${d.unitId}，是不是同一個身分跟有沒有留衝突對不上`);
+          const kind = db.prepare('SELECT kind FROM conflicts WHERE id = ?').get(op.id)?.kind;
+          if (kind === 'unit_ref_held') stats.dupRefHeld++;
+          // 內容跟單位目前的樣子一模一樣，卻不是同一個身分（別台把先到的改成碰巧相同）
+          if (kind === 'unit_clash' && target.space === op.space && target.title === (d.title ?? null) && target.source === (d.source ?? null)
+            && target.status === (d.status ?? null) && target.parent === d.parent && target.kind === d.kind
+            && target.time_from === (d.timeFrom ?? null) && target.time_to === (d.timeTo ?? null) && target.present_json === (d.present ? JSON.stringify(d.present) : null)
+            && ident(byId.get(d.parentGen) ?? op) === ident(effective(op, row(d.parent)))) stats.clashSameNow++;
+        }
         if (!target && after) {
           assert.equal(after.created_op, op.id);
-          if (d.parent != null) assertSaw(op, parentBefore, '建在它底下');
+          if (d.parent != null) assertSaw(op, parentBefore, d.parentGen, '建在它底下');
+          if (d.basedOn != null) { stats.basedChecks++; assertSaw(op, basedBefore, d.basedOnGen, '以它為本'); }
         }
       }
       if (op.type === 'update_unit') {
-        if (changed) assertSaw(op, target, '更新');
+        if (changed) assertSaw(op, target, d.unitGen, '更新');
         if (d.field === 'time_from' || d.field === 'time_to') {
           // 規格斷言：改時間範圍的更新只能是「生效」「較晚者勝輸了（有 overwrites）」「留下衝突紀錄」三者之一。
           stats.timeUpdates++;
@@ -230,8 +308,8 @@ function stepCheck({ ops, seen }) {
         stats.moves++;
         if (after && after.placed_op === op.id) {
           stats.applied++;
-          assertSaw(op, target, '移動');
-          if (d.parent != null) assertSaw(op, parentBefore, '移到它底下');
+          assertSaw(op, target, d.unitGen, '移動');
+          if (d.parent != null) assertSaw(op, parentBefore, d.parentGen, '移到它底下');
           // 規格斷言：生效的移動，寫的人一定看過上一筆擺放它的操作（還沒被移動過的：看過內容相同的建立，上面已核對）
           if (target.placed_op !== target.created_op) {
             assert.ok(seen.get(op.id).has(target.placed_op), `${op.id} 生效了，但寫它的裝置沒看過上一筆擺放（${target.placed_op}）`);
@@ -249,7 +327,7 @@ function stepCheck({ ops, seen }) {
 
 test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} 組逐筆性質與規格斷言（種子 ${SEED}）`, (t) => {
   t.mock.method(console, 'warn', () => {});
-  const total = { moves: 0, applied: 0, held: 0, creates: 0, createsHeld: 0, timeUpdates: 0, timeHeld: 0, refHeld: 0, sawChecks: 0 };
+  const total = newStats();
   for (let i = 0; i < FULL + SPEC_ONLY; i++) {
     const g = generate(SEED + i);
     let stats;
@@ -272,4 +350,10 @@ test(`敘事單位性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   assert.ok(total.timeHeld > 30, `被擱置的時間更新太少：${JSON.stringify(total)}`);
   assert.ok(total.refHeld > 100, `因為認不出單位而擱置的操作太少：${JSON.stringify(total)}`);
   assert.ok(total.sawChecks > 1500, `建立身分的規格斷言跑得太少：${JSON.stringify(total)}`);
+  assert.ok(total.aliasChecks > 300, `別名的規格斷言跑得太少：${JSON.stringify(total)}`);
+  assert.ok(total.basedChecks > 30, `basedOn 的建立身分斷言跑得太少：${JSON.stringify(total)}`);
+  // 兩種容易漏報的型態，產生器要真的產出來
+  assert.ok(total.dupRefHeld >= 5, `「重複的建立，上層的建立身分對不上」太少：${JSON.stringify(total)}`);
+  assert.ok(total.clashSameNow >= 3, `「內容跟目前碰巧相同、但不是同一個身分的建立」太少：${JSON.stringify(total)}`);
+  if (process.env.UNITS_PROP_STATS) console.log(JSON.stringify(total));
 });

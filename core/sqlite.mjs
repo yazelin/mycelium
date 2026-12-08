@@ -55,10 +55,12 @@ CREATE TABLE IF NOT EXISTS conflicts(
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
 -- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；created_op 是建立身分（讓它生效的那筆建立操作的 id）；
 -- placed_op 是目前這個位置是哪一筆操作擺的（建立操作或移動操作的 id）。見 units.mjs。
+-- created_sig 是那筆建立的內容指紋（原始內容，不隨之後的更新變）：同一個 id 再被建立時用它判斷是不是同一筆。
 CREATE TABLE IF NOT EXISTS units(
   id TEXT PRIMARY KEY, space TEXT, parent TEXT, kind TEXT, title TEXT, ord TEXT, time_from TEXT, time_to TEXT,
-  route TEXT, status TEXT, source TEXT, present_json TEXT, based_on TEXT, created_hlc TEXT, created_op TEXT, placed_op TEXT);
--- 建立身分的別名：兩台各自建立內容完全相同的同一個單位，後到那筆的操作 id 指向既有的單位。
+  route TEXT, status TEXT, source TEXT, present_json TEXT, based_on TEXT, created_hlc TEXT, created_op TEXT, placed_op TEXT,
+  created_sig TEXT);
+-- 建立身分的別名：兩台各自建立同一個單位（建立內容的指紋相同），後到那筆的操作 id 指向既有的單位。
 CREATE TABLE IF NOT EXISTS unit_alias(alias TEXT PRIMARY KEY, unit_id TEXT);
 -- 單位各欄位最後一次被 update_unit 寫入的時間戳（逐欄位較晚者勝）；沒有列的欄位用 units.created_hlc。
 CREATE TABLE IF NOT EXISTS unit_fields(unit_id TEXT, field TEXT, hlc TEXT, PRIMARY KEY(unit_id, field));
