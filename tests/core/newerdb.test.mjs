@@ -10,9 +10,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { openDb, SCHEMA_VERSION, NewerDbError, _hooks } from '../../core/sqlite.mjs';
 import { openStore, catchUp, replayOp } from '../../core/store.mjs';
 import { rebuild } from '../../core/sync.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const BIN = path.resolve('bin/mycelium.mjs');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'newerdb-'));
+const tmp = () => mkTmp('newerdb-');
 const hash = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const setVer = (f, v) => { const d = new DatabaseSync(f); d.exec(`PRAGMA user_version = ${v}`); d.close(); };
 // 邏輯內容快照：user_version、所有資料表（含 applied、FTS 影子表）逐列內容、表清單。不含檔案位元組。

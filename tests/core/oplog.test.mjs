@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { OpLog, loadDevice, LOCK_HOST } from '../../core/oplog.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
 process.env.GIT_COMMITTER_NAME = '測試';
 process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'oplog-'));
+const tmp = () => mkTmp('oplog-');
 const mk = (dir) => new OpLog({ dir, device: 'DEV1', deviceName: 'pc' });
 const op = (id, type = 'note') => ({ id, dev: 'DEV1', hlc: `0-0-${id}`, type, space: 's', data: { v: id } });
 const git = (dir, ...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' });
@@ -151,7 +152,7 @@ test('沒有 git 身分時也能初始化並 append（改用 mycelium 預設身�
 
 // ---- 鎖檔加固 ----
 const mkLog = () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lk-'));
+  const dir = mkTmp('lk-');
   return new OpLog({ dir, device: 'd1', deviceName: 'h' });
 };
 

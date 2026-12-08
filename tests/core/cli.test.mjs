@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { openStore } from '../../core/store.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const BIN = path.resolve('bin/mycelium.mjs');
 const env = (root) => ({ ...process.env, MYCELIUM_DB: path.join(root, 'c.db'), MYCELIUM_OPS: path.join(root, 'ops'),
   GIT_AUTHOR_NAME: '測試', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: '測試', GIT_COMMITTER_EMAIL: 't@example.com' });
 const run = (root, ...args) => spawnSync(process.execPath, [BIN, ...args], { env: env(root), encoding: 'utf8' });
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cli-'));
+const tmp = () => mkTmp('cli-');
 
 test('init 後 export 行數等於操作數，且依 hlc 排序', () => {
   const root = tmp();

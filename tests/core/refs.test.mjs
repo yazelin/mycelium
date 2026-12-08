@@ -11,9 +11,10 @@ import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { REF_KINDS } from '../../core/query.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival, dumpDb } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'refs-'));
+  const root = mkTmp('refs-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 const POINTS = Array.from({ length: 11 }, (_, i) => `t${i}`);

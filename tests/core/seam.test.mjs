@@ -9,9 +9,10 @@ import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival, assertFtsConsistent } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'seam-'));
+  const root = mkTmp('seam-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 // 開一個已經收到 ops 的 Store（當成同步進來的操作檔）

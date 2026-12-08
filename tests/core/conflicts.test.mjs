@@ -8,9 +8,10 @@ import { applyOp, HANDLERS, OP_VERSION, UnsupportedOpError } from '../../core/ap
 import { holdOp, RESOLVERS, opVersion, V2_FIELDS } from '../../core/registry.mjs';
 import { openStore } from '../../core/store.mjs';
 import { mkOp, baseOps, dumpDb, threeWay, assertThreeWay } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'conflicts-'));
+  const root = mkTmp('conflicts-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 

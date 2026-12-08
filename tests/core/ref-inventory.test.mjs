@@ -11,6 +11,7 @@ import { openStore, WRITERS, READONLY, INTERNAL } from '../../core/store.mjs';
 import { TOOLS } from '../../core/mcp.mjs';
 import { INVENTORY, TOOL_OPS, CONVERSIONS, statusOf, toMarkdown } from './helpers/ref-inventory.mjs';
 import { checkOp } from './helpers/op-check.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -39,7 +40,7 @@ test('盤點表涵蓋每一種操作類型、每一個 Store 寫入方法、每�
 
 // 用真的 Store 把每個寫入方法都跑過一遍，小說空間（章節軸）與社交空間（日期軸）各一輪，收集寫出的操作。
 function exercise() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inv-'));
+  const root = mkTmp('inv-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   let s = openStore(cfg);
   const used = new Set();
@@ -136,7 +137,7 @@ test('Store 實際寫出的操作：每個欄位都登記在「這一種操作�
 
 // Store 物件上的每個方法都要分類：寫入（WRITERS，上面那條測試逐一跑過、核對寫出的操作）、只讀、內部。沒分類就紅。
 test('Store 上的每個方法都歸進 WRITERS、READONLY、INTERNAL 其中一份（互不重疊）', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inv-'));
+  const root = mkTmp('inv-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   const fns = Object.keys(s).filter((k) => typeof s[k] === 'function');
   s.close();
@@ -190,7 +191,7 @@ test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一�
 // 第三輪 3：全套測試都要在 emit 的盤點表核對下跑（npm run test:core 用 --import 預載 op-check-hook.mjs）。
 test('盤點表核對鉤子掛在 Store 的 emit 上：寫出沒登記的欄位、借用別種操作的欄位，寫入都會丟錯', () => {
   assert.equal(typeof globalThis.__myceliumOpCheck, 'function', '沒有預載 tests/core/helpers/op-check-hook.mjs：請用 npm run test:core 跑');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inv-hook-'));
+  const root = mkTmp('inv-hook-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   try {
     s.createSpace({ id: 'so', name: '社交', kind: 'social' });

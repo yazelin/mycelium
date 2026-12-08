@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../../../core/sqlite.mjs';
 import { openStore, rebuildAll, catchUp, TABLES } from '../../../core/store.mjs';
+import { mkTmp } from './tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -67,7 +68,7 @@ export function threeWay(ops, { late = [] } = {}) {
   const sorted = dumpDb(mem);
   mem.close();
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'threeway-'));
+  const root = mkTmp('threeway-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   fs.mkdirSync(cfg.opsDir, { recursive: true });
   writeOps(cfg.opsDir, 'first.jsonl', ops.filter((o) => !lateIds.has(o.id)));

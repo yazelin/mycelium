@@ -6,6 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { openStore } from '../../core/store.mjs';
 import { runMcp } from '../../core/mcp.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -14,7 +15,7 @@ process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 
 // 開一個 store 與 MCP 連線，送出若干行，等輸入結束後收回所有回應
 async function session(lines) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-'));
+  const root = mkTmp('mcp-');
   const store = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops') });
   store.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
   const input = new PassThrough();

@@ -10,6 +10,7 @@ import { openStore } from '../../core/store.mjs';
 import { rebuild } from '../../core/sync.mjs';
 import { snapshotStore, digest } from '../../scripts/compat-snapshot.mjs';
 import { buildOps, serialize, DROP_OP_ID } from './fixtures/v3/make.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -23,7 +24,7 @@ const want = () => JSON.parse(fs.readFileSync(SNAP, 'utf8'));
 
 // 把夾具的操作檔複製到暫存目錄；dropOpId 指定時略過那一筆操作。
 function copyFixture({ dropOpId } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-'));
+  const root = mkTmp('compat-');
   const opsDir = path.join(root, 'ops');
   fs.mkdirSync(opsDir);
   for (const f of fs.readdirSync(path.join(FIX, 'ops'))) {

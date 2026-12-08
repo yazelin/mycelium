@@ -13,9 +13,10 @@ import { openStore, rebuildAll, catchUp, TABLES } from '../../core/store.mjs';
 import { pointRefs } from '../../core/timepoints.mjs';
 import { unitOrder, workOf, workChain } from '../../core/units.mjs';
 import { mkOp, baseOps, assertThreeWay, dumpDb } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'units-'));
+  const root = mkTmp('units-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 const opId = (k, dev = 'A') => `op-${dev}-${String(k).padStart(4, '0')}`;

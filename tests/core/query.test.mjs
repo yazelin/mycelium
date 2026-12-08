@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore } from '../../core/store.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -13,7 +14,7 @@ process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 const SP = 'social';
 const CH = 'story';
 function fresh() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: SP, name: '社群', kind: 'social', timeAxis: 'date' });
   const ent = (name, type = 'person') => s.upsertEntity(SP, { type, name }).entityId;
@@ -97,7 +98,7 @@ test('時間：at 早於失效時間拿得到舊事實，現在拿不到', () =>
 });
 
 test('章節軸：ch01 時「林小雨 知道 某事實」尚未生效，ch02 有', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['ch01', 'ch02', 'ch03'] });
   const a = s.upsertEntity(CH, { type: 'person', name: '林小雨' }).entityId;
@@ -206,7 +207,7 @@ test('timeline 依 valid_from 排序且濾掉不可見事實', () => {
 });
 
 test('recall 的 episodes 也受 at 限制（章節軸）', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['ch01', 'ch02', 'ch05', 'ch10'] });
   const a = s.upsertEntity(CH, { type: 'person', name: '林小雨' }).entityId;
@@ -258,7 +259,7 @@ test('search 的 MATCH 路徑不回傳不可見的事實與紀錄；引用隱藏
 });
 
 test('舊資料含未知章節：recall／timeline／getEntity 不丟錯，該筆略過並 warn', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   const s = openStore(cfg);
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['c1', 'c2'] });

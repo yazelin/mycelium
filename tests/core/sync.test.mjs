@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openStore } from '../../core/store.mjs';
 import { sync, rebuild, defaultCheckPrivate } from '../../core/sync.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -17,7 +18,7 @@ const SP = 'demo';
 
 // 甲先建立空間並第一次 sync（推上空的遠端）；乙 clone 後開啟
 async function setup() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'remote.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openStore({ dbPath: path.join(root, 'a.db'), opsDir: path.join(root, 'a-ops') });
@@ -129,7 +130,7 @@ test('requirePrivate 預設檢查：非 GitHub 遠端拒絕', async () => {
 });
 
 test('第一次同步：遠端分支還不存在也不報錯', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openStore({ dbPath: path.join(root, 'a.db'), opsDir: path.join(root, 'ops') });
@@ -211,7 +212,7 @@ test('fetch 階段不持鎖：onFetched 回呼裡另一個 Store 可寫入', asy
 });
 
 test('遠端追蹤分支已存在但與遠端沒有共同歷史（上次第一次同步失敗）：仍能合併', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   // 乙先推上一段自己的歷史（初始化 commit 換個時間，不跟甲的撞成同一個 commit）
@@ -248,7 +249,7 @@ function openAt(root, name, date) {
 }
 
 test('第二台裝置用 init＋remote add（不是 clone）加入：第一次同步成功', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openAt(root, 'a', '2020-01-01T00:00:00Z');

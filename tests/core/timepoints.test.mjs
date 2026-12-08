@@ -12,9 +12,10 @@ import { openStore } from '../../core/store.mjs';
 import { rankOf, cmpTime } from '../../core/time.mjs';
 import { orderedIds, pointRefs, timeRefProblem, REF_COUNTERS, ORDER_CHECKS } from '../../core/timepoints.mjs';
 import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'timepoints-'));
+  const root = mkTmp('timepoints-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 

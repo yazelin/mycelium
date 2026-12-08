@@ -7,6 +7,7 @@ import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { UnsupportedOpError, OP_VERSION } from '../../core/apply.mjs';
 import { rebuild } from '../../core/sync.mjs';
 import { openDb } from '../../core/sqlite.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -14,7 +15,7 @@ process.env.GIT_COMMITTER_NAME = '測試';
 process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'store-'));
+  const root = mkTmp('store-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 const SP = 'demo';

@@ -11,6 +11,7 @@ import { openDb } from '../../core/sqlite.mjs';
 import { openStore, rebuildAll } from '../../core/store.mjs';
 import { buildCases } from './fixtures/v3-lists/cases.mjs';
 import { dumpV3 } from './fixtures/v3-lists/make.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const expected = JSON.parse(fs.readFileSync(path.join(HERE, 'fixtures', 'v3-lists', 'expected.json'), 'utf8'));
@@ -31,7 +32,7 @@ for (const [name, ops] of Object.entries(cases)) {
     assert.deepEqual(mem.prepare('SELECT * FROM conflicts').all(), []);
     mem.close();
     // 經過操作檔與 Store：後半先到、前半晚到（觸發整份重建），再重開
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'compat-lists-'));
+    const root = mkTmp('compat-lists-');
     const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
     fs.mkdirSync(cfg.opsDir, { recursive: true });
     const half = Math.floor(ops.length / 2);

@@ -21,7 +21,7 @@ const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 
 const want = () => JSON.parse(fs.readFileSync(path.join(FIX, 'snapshot.json'), 'utf8'));
 
 function fixtureCfg() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'upgrade-'));
+  const root = mkTmp('upgrade-');
   const opsDir = path.join(root, 'ops');
   fs.mkdirSync(opsDir);
   for (const f of fs.readdirSync(path.join(FIX, 'ops'))) fs.copyFileSync(path.join(FIX, 'ops', f), path.join(opsDir, f));
@@ -144,11 +144,12 @@ test('重播到一半當機（只套用了前幾筆）：下次開啟補完，�
 // 只做 CREATE TABLE IF NOT EXISTS 補不了新欄位，applied 也不會清，新操作就不會重播。
 import { _hooks, SCHEMA_DERIVED, SCHEMA_VECTORS, SCHEMA_FINGERPRINT, schemaFingerprints, NewerDbError, REPLAY_REV } from '../../core/sqlite.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 // 做出「只有待決定衝突、還沒有時間點」那個開發版本開過的庫檔：
 // 沒有 time_points、spaces 沒有 tp_incremental、沒有 meta（所以沒有指紋）；applied 記著全部操作、清單裡沒有 x。
 function makeEarlierDevFile() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'upgrade-dev-'));
+  const root = mkTmp('upgrade-dev-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   fs.mkdirSync(cfg.opsDir);
   const ops = [...baseOps(), mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 })];
@@ -252,7 +253,7 @@ test('結構指紋：用建表文字原文算，改任何一個字（含註解�
 
 // 做一個正常的庫檔，放一列向量，再把庫檔記的某個指紋改掉（等於「程式那邊的建表文字變了」）。
 function storeWithVector(staleKey, { marker = true } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'upgrade-vec-'));
+  const root = mkTmp('upgrade-vec-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   fs.mkdirSync(cfg.opsDir);
   const ops = [...baseOps(), mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 })];
