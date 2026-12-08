@@ -16,6 +16,7 @@
 // 版本 2 的 remember（操作帶 v: 2；Store 在用到非實體的主體或 object 欄位時寫出）：
 //   { factId, subjectId, subjectKind?, subjectGen?, predicate, object?, objectGen?, validFrom?, validTo?, audience, … }
 //   object：{ kind, id }，或 { kind: 'text', text }。subjectKind 省略是 entity。
+//   supersedes 帶 supersedesGen（等長的陣列，每條要取代的舊事實的建立身分）。
 //   舊的三個客體欄（objectEntity、objectFact、objectText）跟 object 擇一；只帶舊欄時依 entity、fact、text 的順序取第一個非空的，
 //   跟帶 object 走同一套檢查。
 //
@@ -28,11 +29,18 @@
 //   fact_time_moved：客體是時間點，它已經被另一筆操作重新擺放過。改採後到者時只要這個點還在清單裡就生效。
 //   fact_time_missing：引用的時間點（客體、validFrom、validTo）不在清單裡。主控 2026-12-08 裁定，偏離設計 5.9 的「整筆略過」，
 //     待作者確認：這個點可能是被另一台並行移除的，略過就是合法的事實無紀錄消失。改採後到者時點還是不在就維持待決定。
-//   fact_time_inverted：validFrom 晚於 validTo（另一台移動了時間點）。設計 5.9 沒有規定，先擱置，待作者確認。
+//   fact_time_inverted：validFrom 晚於 validTo（另一台移動了時間點）；或取代之後舊事實會變成開始晚於結束
+//     （對象欄是被取代的那條事實的 id）。設計 5.9 沒有規定，先擱置，待作者確認。
 //   fact_clash：同一個事實 id 已經有另一筆建立。事實 id 由 Store 產生，正常不會撞；撞了只能保留先到者（重試也不套用）。
 //     不做「內容相同就合併」：兩筆內容相同也擱置（保守）。
 //   其餘「引用的對象不存在」（從來沒被建立過的實體、單位、事實，或確實在別的空間）照設計 5.9 整筆略過（丟一般的 Error）。
-//   引用種類不在登記表裡：這個程式看不懂（可能是較新版寫的），不略過、不記成已處理，停下來提示升級（見 unknownRefKind）。
+//   fact_kind_unknown：引用種類不在登記表裡（較新版的程式寫的，或打錯字）。整筆擱置、完整的操作留在衝突紀錄裡，
+//     Store 照常開啟、其他操作不受影響；引用這條事實的後續操作照連鎖擱置（fact_ref_held）。
+//     庫檔記著建它時登記的種類清單（sqlite.mjs 的 refKindsTag）；程式之後登記了這個種類，開啟時清單不同就重播，這筆照常生效。
+//     打錯字的永遠留在待決定清單，作者選保留先到者結案。改採後到者時種類還是不認得就維持待決定。
+//     跟操作格式版本檢查的分工：v 高於程式支援、或操作類型不認得，照舊拒絕開啟（UnsupportedOpError）；
+//     引用種類是同一個格式版本裡可以往上加的值，不認得只擱置那一筆。
+//     Store 寫入端在寫入前就拒絕不認得的種類，所以只有較新版寫的、或繞過 Store 的操作會走到這裡。
 //
 // 被引用的對象之後怎麼辦：
 //   - 時間點：已登記進 timepoints.mjs 的 REF_COUNTERS，被事實當客體引用的點不能移除（另一台並行移除會被擱置）。
@@ -53,7 +61,7 @@ const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
 
 // 被擱置的 remember 會用到的衝突種類。
-export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash'];
+export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash', 'fact_kind_unknown'];
 
 function isRememberOf(conflict, factId) {
   const held = JSON.parse(conflict.held_json);
@@ -140,8 +148,8 @@ export const REF_KINDS = {
 export const knownKind = (kind) => typeof kind === 'string' && Object.hasOwn(REF_KINDS, kind);
 
 // 這筆操作用了登記表裡沒有的引用種類：回那個種類的名稱，否則回 null。只看操作本身與登記表，不看資料庫。
-// 引用種類是可以往上加的（較新版的程式會多登記幾種）：不認得的種類等於看不懂這筆操作，
-// 要停下來（UnsupportedOpError），不可以當成資料有誤略過並記成已處理，否則升級之後這條事實補不回來。
+// 引用種類是可以往上加的（較新版的程式會多登記幾種）：不認得的種類不可以當成資料有誤略過並記成已處理
+// （升級之後這條事實補不回來），套用層把整筆擱置成 fact_kind_unknown。
 export function unknownRefKind(op) {
   if (op?.type !== 'remember' || op.v !== 2) return null;
   const d = op.data;

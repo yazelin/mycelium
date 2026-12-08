@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
@@ -689,6 +689,13 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       checkTime(db, space, validFrom, validTo);
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
+      // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
+      const oldFacts = (supersedes ?? []).map((oldId) => get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space));
+      const spRow = oldFacts.length ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
+      for (const old of oldFacts) {
+        const bad = supersedeProblem(db, spRow, old, validFrom);
+        if (bad) throw new Error(`這樣取代之後時間先後會矛盾：${bad}`);
+      }
       const factId = ulid();
       const data = { factId, subjectId: subjId, predicate, validFrom, audience, author };
       const opt = { objectEntity, objectText, objectFact, validTo, sourceEpisode, confidence, supersedes };
@@ -713,6 +720,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
           const og = obj.kind === 'text' ? null : REF_KINDS[obj.kind].gen?.(db, space, obj.id);
           if (og != null) data.objectGen = og;
         }
+        if (oldFacts.length) data.supersedesGen = oldFacts.map((f) => f.created_op);
       }
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。

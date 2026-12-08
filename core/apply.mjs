@@ -30,7 +30,7 @@ import { nameKey } from './names.mjs';
 import { nul, RESOLVERS } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
-import { REF_KINDS, knownKind, checkRef, refFact, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
+import { REF_KINDS, checkRef, refFact, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -192,6 +192,15 @@ function remember(db, op, opts = {}) {
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
 }
 
+// 用 validFrom 取代舊事實 old（還沒失效的才會被改）之後，old 會不會變成開始晚於結束。回說明或 null。
+// Store 寫入前也用它（單機就能觸發，當下拒絕）。時間點不在清單裡的比不出先後，不算。
+export function supersedeProblem(db, sp, old, validFrom) {
+  const blank = (v) => v == null || v === '';
+  if (!blank(old.valid_to) || blank(old.valid_from) || blank(validFrom)) return null;
+  const tp = unitTimeProblem(db, sp, old.valid_from, validFrom);
+  return tp?.problem === 'inverted' ? `取代之後事實 ${old.id} 會變成開始（${old.valid_from}）晚於結束（${validFrom}）` : null;
+}
+
 // 版本 2 的 remember（設計 5.10，欄位與衝突種類見 refs.mjs）。
 // 先做會丟錯的檢查（格式、從來不存在的引用），再判斷要不要擱置；被擱置的操作之後重試時不該才發現資料有誤。
 // opts.retry：作者對被擱置的這筆選了改採後到者，只跳過「時間點被重新擺放過」那項比對，其餘照查。
@@ -201,8 +210,13 @@ function rememberV2(db, op, opts = {}) {
   const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
   if (!sp) throw new Error(`找不到空間：${op.space}`);
   if (typeof d.factId !== 'string' || d.factId === '') throw new Error(`事實的 id 要是非空字串：${JSON.stringify(d.factId)}`);
+  // 引用種類不在登記表裡：可能是較新版的程式寫的，也可能是打錯字。不略過（升級後補不回來）、也不讓 Store 開不起來
+  // （一筆錯字會鎖死所有裝置）：整筆擱置，完整的操作留在衝突紀錄裡。之後程式登記了這個種類，開啟時會重播，這筆就照常生效；
+  // 錯字則留在待決定清單，作者選保留先到者結案。改採後到者時種類還是不認得就維持待決定。
+  const unknown = unknownRefKind(op);
+  if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
   const subjectKind = d.subjectKind ?? 'entity';
-  if (!knownKind(subjectKind)) throw new Error(`未知的引用種類：${subjectKind}`);
+  if (typeof subjectKind !== 'string') throw new Error(`subjectKind 要是字串：${JSON.stringify(subjectKind)}`);
   if (!REF_KINDS[subjectKind].asSubject) throw new Error(`這種引用不能當主體：${subjectKind}`);
   const obj = objectOf(d);
   const blank = (v) => v == null || v === '';
@@ -212,23 +226,32 @@ function rememberV2(db, op, opts = {}) {
   if (d.supersedes != null && (!Array.isArray(d.supersedes) || d.supersedes.some((x) => typeof x !== 'string' || x === ''))) {
     throw new Error(`supersedes 要是事實 id 的陣列：${JSON.stringify(d.supersedes)}`);
   }
+  if (d.supersedesGen != null && (!Array.isArray(d.supersedesGen) || d.supersedesGen.length !== (d.supersedes ?? []).length)) {
+    throw new Error(`supersedesGen 要是跟 supersedes 等長的陣列：${JSON.stringify(d.supersedesGen)}`);
+  }
 
   let why = checkRef(db, sp, subjectKind, d.subjectId, d.subjectGen, '主體', opts);
   if (obj && obj.kind !== 'text') {
     const w = checkRef(db, sp, obj.kind, obj.ref, d.objectGen, '客體', opts);
     why ??= w;
   }
-  // 要取代的舊事實：要在這個空間。它的寫入被擱置的話跟著擱置（照舊語意它「不存在就不影響任何列」，取代的效果會無聲消失）。
-  // 這一欄沿用舊語意、只認 id；帶建立身分的取代是 Task 7 的 supersede 操作。
-  for (const oldId of d.supersedes ?? []) {
-    const old = db.prepare('SELECT space, created_op FROM facts WHERE id = ?').get(oldId);
-    if (old && old.space !== sp.id) throw new Error(`要取代的事實不在這個空間：${oldId}`);
-    const w = old ? null : refFact(db, sp, oldId, undefined, '要取代的事實').why;
-    why ??= w;
-  }
+  // 要取代的舊事實：每一條都帶建立身分（supersedesGen，跟 supersedes 等長），用 refFact 核對。
+  // 對不上、沒帶、或它的寫入被擱置：整筆擱置，不取代別人的事實；從來不存在或在別的空間：丟錯。
+  // 取代的效果沿用舊語意（還沒失效的舊事實，valid_to 設成這筆的 validFrom）。
+  const olds = [];
+  (d.supersedes ?? []).forEach((oldId, i) => {
+    const r = refFact(db, sp, oldId, d.supersedesGen?.[i], '要取代的事實');
+    why ??= r.why ?? null;
+    if (r.f) olds.push(r.f);
+  });
   // 時間：引用的點要在清單裡、開始不晚於結束（另一台可能並行移除或移動了時間點）
   const tp = unitTimeProblem(db, sp, blank(d.validFrom) ? null : d.validFrom, blank(d.validTo) ? null : d.validTo);
   if (tp) why ??= [tp.problem === 'missing' ? 'fact_time_missing' : 'fact_time_inverted', null, `事實 ${d.factId}：${tp.detail}`];
+  // 取代會改舊事實的結束點：改完之後舊事實不能變成開始晚於結束（這筆的 validFrom 早於舊事實的 valid_from）
+  for (const old of olds) {
+    const bad = supersedeProblem(db, sp, old, d.validFrom);
+    if (bad) why ??= ['fact_time_inverted', old.id, bad];
+  }
   // 同一個 id 已經有事實：只能保留先到者（不比內容、不合併）
   const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
   if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
@@ -386,9 +409,6 @@ export function assertSupported(op, where) {
     throw new UnsupportedOpError(op, `操作格式版本 ${JSON.stringify(v)} 不在支援的範圍（1 到 ${OP_VERSION} 的整數）`, where);
   }
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
-  // 引用種類是可以往上加的登記表：操作用了這個程式沒登記的種類，一樣是看不懂（可能是較新版寫的）
-  const kind = unknownRefKind(op);
-  if (kind !== null) throw new UnsupportedOpError(op, `未知的引用種類：${kind}`, where);
 }
 
 export function applyOp(db, op, opts = {}) {

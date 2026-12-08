@@ -9,6 +9,7 @@ process.emitWarning = function (warning, ...args) {
 };
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { REF_KINDS } from './refs.mjs';
 let DatabaseSync;
 try {
   ({ DatabaseSync } = await import('node:sqlite'));
@@ -111,14 +112,19 @@ export const SCHEMA_VERSION = 4;
 const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 export const schemaFingerprints = (derived, vectors) => ({ schema: hash(derived), vectors: hash(vectors) });
 export const SCHEMA_FINGERPRINT = schemaFingerprints(SCHEMA_DERIVED, SCHEMA_VECTORS);
-// 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）兩個都是 null。
+// 引用種類的清單（refs.mjs 的 REF_KINDS，可以往上加）也記在庫檔裡（meta 的 ref_kinds）：開啟時跟程式現在登記的不同，
+// 就跟結構指紋不同一樣清空衍生表後重播。用途：較舊的程式遇到它不認得的引用種類會把那筆 remember 擱置成 fact_kind_unknown；
+// 升級到登記了那個種類的程式之後，重播一次，那筆操作就照常生效。每次開啟時現算（測試會臨時登記種類）。
+export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
+// 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
-  const rows = has ? db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors')").all() : [];
+  const rows = has ? db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors', 'ref_kinds')").all() : [];
   const by = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  return { schema: by.schema ?? null, vectors: by.vectors ?? null };
+  return { schema: by.schema ?? null, vectors: by.vectors ?? null, refKinds: by.ref_kinds ?? null };
 }
-const sameFingerprints = (f) => f.schema === SCHEMA_FINGERPRINT.schema && f.vectors === SCHEMA_FINGERPRINT.vectors;
+const sameFingerprints = (f) => f.schema === SCHEMA_FINGERPRINT.schema && f.vectors === SCHEMA_FINGERPRINT.vectors
+  && f.refKinds === refKindsTag();
 // 表的實際欄位（名稱、型別、非空、預設值、主鍵）攤成字串，用來核對沒記過指紋的 vectors 表。
 const columnsOf = (db, table) => JSON.stringify(db.prepare(`PRAGMA table_info(${table})`).all()
   .map((c) => [c.name, c.type, c.notnull, c.dflt_value, c.pk]));
@@ -203,11 +209,12 @@ export function openDb(path, { beforeCommit } = {}) {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
     const hasTables = tables.size > 0;
     const sameVersion = ver === SCHEMA_VERSION;
-    const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null };
+    const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null, refKinds: null };
     // 缺任何一張裝衍生資料的表也算結構過期：只補一張空表的話，applied 還記著那些操作套用過，內容永遠補不回來。
     // 只缺索引不算，下面的建表文字會補上。
     const missing = REPLAYED.filter((t) => !tables.has(t));
-    const staleSchema = !sameVersion || (hasTables && (stored.schema !== SCHEMA_FINGERPRINT.schema || missing.length > 0));
+    const kindsChanged = stored.schema === SCHEMA_FINGERPRINT.schema && stored.refKinds !== refKindsTag();
+    const staleSchema = !sameVersion || (hasTables && (stored.schema !== SCHEMA_FINGERPRINT.schema || kindsChanged || missing.length > 0));
     // vectors：版本不同照舊清掉。版本相同時只有它自己的定義變了才清：記過指紋就比指紋；
     // 沒記過（較早的開發版本建的）就核對實際欄位，跟現在的定義相同才留著。
     // 界線：這只核對欄位（名稱、型別、非空、預設值、主鍵），用來認出已知的舊版 vectors 表；
@@ -224,6 +231,8 @@ export function openDb(path, { beforeCommit } = {}) {
         ? `資料庫格式版本 ${ver} 與程式的 ${SCHEMA_VERSION} 不同，清空重建（資料會從操作紀錄重播）`
         : missing.length && stored.schema === SCHEMA_FINGERPRINT.schema
           ? `資料庫缺少資料表（${missing.join('、')}），清空重建（資料會從操作紀錄重播）`
+          : kindsChanged && !missing.length
+            ? '程式登記的引用種類跟建這個資料庫時不同，清空重建（資料會從操作紀錄重播）'
           : `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`);
       for (const t of DERIVED) if (t !== 'vectors') db.exec(`DROP TABLE IF EXISTS ${t}`);
     }
@@ -236,6 +245,7 @@ export function openDb(path, { beforeCommit } = {}) {
     const put = db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
     put.run('schema', SCHEMA_FINGERPRINT.schema);
     put.run('vectors', SCHEMA_FINGERPRINT.vectors);
+    put.run('ref_kinds', refKindsTag());
     if (!sameVersion) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     if (stale) beforeCommit?.(db);
     db.exec('COMMIT');

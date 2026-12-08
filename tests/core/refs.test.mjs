@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
-import { UnsupportedOpError } from '../../core/apply.mjs';
 import { opVersion, TIME_REF_OPS } from '../../core/registry.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { REF_KINDS } from '../../core/query.mjs';
@@ -282,9 +281,64 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
     assert.equal(lines(s2), n + 1);
     s2.close();
   } finally { delete REF_KINDS.demo; }
-  // 操作檔裡留著這個程式不認得的引用種類：不能略過、不能記成已處理，開啟要停下來提示升級
-  assert.throws(() => openStore({ ...cfg, dbPath: path.join(path.dirname(cfg.dbPath), 'fresh.db') }),
-    (e) => e instanceof UnsupportedOpError && /未知的引用種類：demo/.test(e.message));
+});
+
+// 操作裡出現這個程式沒登記的引用種類（較新版的程式寫的，或打錯字）：不略過、也不讓 Store 開不起來，整筆擱置。
+test('不認得的引用種類：開庫正常、其他操作不受影響、整筆擱置成 fact_kind_unknown；之後登記了那個種類，重開就重播生效', (t) => {
+  quiet(t);
+  const asObj = rf('f1', 20, { predicate: '定稿圖是', object: { kind: 'demo', id: '圖一' } }, 'B');
+  const asSub = rf('f2', 21, { subjectKind: 'demo', subjectId: '圖一', object: { kind: 'text', text: '甲的立繪' } }, 'B');
+  const typo = rf('f3', 22, { object: { kind: 'tiem_point', id: 't2' }, objectGen: seedNode(2) }, 'B');
+  const dep = rf('f4', 23, { predicate: '知道', object: { kind: 'fact', id: 'f1' }, objectGen: asObj.id }, 'B');
+  const other = rf('f5', 24, { object: { kind: 'entity', id: 'e2' } }, 'A');
+  const sup = rf('f6', 25, { object: { kind: 'text', text: '乙' }, supersedes: ['f1'], supersedesGen: [asObj.id] }, 'B');
+  const tail = [asObj, asSub, typo, dep, other, sup];
+  const { d, count } = assertEveryArrival([...baseOps(), other], tail.filter((o) => o !== other));
+  assert.equal(count, 120);
+  assert.deepEqual(factIds(d), ['f5']);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[asObj.id, 'fact_kind_unknown', 'pending', null],
+    [asSub.id, 'fact_kind_unknown', 'pending', null], [typo.id, 'fact_kind_unknown', 'pending', null],
+    [dep.id, 'fact_ref_held', 'pending', asObj.id], [sup.id, 'fact_ref_held', 'pending', asObj.id]]);
+  assert.deepEqual(JSON.parse(d.conflicts[0].held_json), asObj); // 完整的操作留著
+  assertThreeWay([...baseOps(), ...tail], { late: [asObj.id, other.id] });
+  // 改採後到者：種類還是不認得，維持待決定；保留先到者：結案（打錯字的就這樣處理）
+  const d2 = assertThreeWay([...baseOps(), ...tail, pick(asObj.id, 'take_second', 30), pick(typo.id, 'keep_first', 31)]);
+  assert.deepEqual(kinds(d2).filter((k) => [asObj.id, typo.id].includes(k[0])), [[asObj.id, 'fact_kind_unknown', 'pending'], [typo.id, 'fact_kind_unknown', 'resolved']]);
+  // 沒帶身分的引用：那條事實不存在，但它的寫入被擱置著，跟著擱置（不當成從來不存在而略過）
+  const bare = rf('f7', 26, { predicate: '知道', object: { kind: 'fact', id: 'f1' } }, 'C');
+  const d3 = assertThreeWay([...baseOps(), ...tail, bare], { late: [asObj.id] });
+  assert.deepEqual(d3.conflicts.filter((c) => c.id === bare.id).map((c) => [c.kind, c.status, c.against]), [['fact_ref_held', 'pending', asObj.id]]);
+  // 真的 Store：開得起來、照常讀寫；之後這個程式登記了 demo，重開時重播
+  const cfg = mkdirs();
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), [...baseOps(), ...tail].map((o) => JSON.stringify(o)).join('\n') + '\n');
+  let s = openStore(cfg);
+  assert.deepEqual(s.listConflicts('s1', { status: 'pending' }).map((c) => c.kind),
+    ['fact_kind_unknown', 'fact_kind_unknown', 'fact_kind_unknown', 'fact_ref_held', 'fact_ref_held']);
+  const mine = s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
+  assert.equal(s.getEntity('s1', 'e1', { audiences: ['public'] }).activeFacts.length, 2);
+  s.close();
+  REF_KINDS.demo = { exists: () => true, label: (db, id) => `示範圖（${id}）`, asSubject: true };
+  try {
+    s = openStore(cfg);
+    // 重播時那兩筆照常生效，原本跟著擱置的（引用它、取代它的）也在同一次重播裡照常生效；打錯字的還在待決定
+    assert.deepEqual(s.db.prepare('SELECT id FROM facts ORDER BY id').all().map((r) => r.id).sort(), ['f1', 'f2', 'f4', 'f5', 'f6', mine].sort());
+    assert.deepEqual(s.listConflicts('s1').map((c) => [c.conflictId, c.kind, c.status]), [[typo.id, 'fact_kind_unknown', 'pending']]);
+    assert.deepEqual(s.db.prepare("SELECT subject_kind, object_kind, object_ref, superseded_by FROM facts WHERE id IN ('f1', 'f2', 'f4') ORDER BY id").all().map((r) => Object.values(r)),
+      [['entity', 'demo', '圖一', 'f6'], ['demo', 'text', null, null], ['entity', 'fact', 'f1', null]]);
+    const again = dumpDb(s.db);
+    s.close();
+    s = openStore(cfg); // 種類清單沒再變：不重播，內容相同
+    assert.deepEqual(dumpDb(s.db), again);
+    rebuildAll(s.db, s.oplog.readAll());
+    assert.deepEqual(dumpDb(s.db), again);
+    s.close();
+  } finally { delete REF_KINDS.demo; }
+  // 登記拿掉（等於換回舊版程式）：重開又重播，那兩筆回到待決定，其他資料還在
+  s = openStore(cfg);
+  assert.deepEqual(s.db.prepare('SELECT id FROM facts ORDER BY id').all().map((r) => r.id).sort(), ['f5', mine].sort());
+  assert.equal(s.listConflicts('s1', { status: 'pending' }).length, 5);
+  s.close();
 });
 
 // ---- 建立身分：只憑 id 會認錯對象 ----
@@ -489,13 +543,71 @@ test('同一個事實 id 被寫入兩次：後到的擱置成 fact_clash（不�
 
 test('版本 2 的 remember 帶 supersedes：舊事實在就照舊語意取代；舊事實的寫入被擱置，這筆跟著擱置', () => {
   const old = rf('f0', 20, { predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't1' });
-  const next = rf('f1', 21, { predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't4', supersedes: ['f0'] });
+  const next = rf('f1', 21, { predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't4', supersedes: ['f0'], supersedesGen: [old.id] });
   const d = assertThreeWay([...baseOps(), old, next], { late: [old.id] });
   assert.deepEqual(d.facts.map((f) => [f.id, f.valid_to, f.superseded_by]), [['f0', 't4', 'f1'], ['f1', null, null]]);
   const gone = rm('t1', seedNode(1), 19, 'B');
   const r = assertEveryArrival(baseOps(), [gone, old, next]);
   assert.deepEqual(r.d.facts, []);
   assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[old.id, 'fact_time_missing', null], [next.id, 'fact_ref_held', old.id]]);
+});
+
+test('版本 2 的 supersedes 核對建立身分：同 id 的事實被兩台各自寫入，後到那台接著取代「自己那條」，不得取代到先到的那條', () => {
+  const a = rf('f0', 20, { predicate: '住在', object: { kind: 'text', text: '城裡' } }, 'A');
+  const b = rf('f0', 21, { predicate: '住在', object: { kind: 'text', text: '山上' } }, 'B');
+  const b1 = rf('f1', 22, { predicate: '住在', object: { kind: 'text', text: '船上' }, validFrom: 't3', supersedes: ['f0'], supersedesGen: [b.id] }, 'B');
+  const { d, count } = assertEveryArrival(baseOps(), [a, b, b1]);
+  assert.equal(count, 6);
+  assert.deepEqual(d.facts.map((f) => [f.id, f.object_text, f.valid_to, f.superseded_by]), [['f0', '城裡', null, null]]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[b.id, 'fact_clash', 'pending', a.id], [b1.id, 'fact_ref_held', 'pending', b.id]]);
+  // 沒帶身分、身分數目對不上的一筆、帶別人的身分：都不取代
+  const bare = rf('f1', 22, { object: { kind: 'text', text: '船上' }, validFrom: 't3', supersedes: ['f0'] }, 'B');
+  const d2 = assertThreeWay([...baseOps(), a, bare], { late: [a.id] });
+  assert.deepEqual([fact(d2, 'f0').valid_to, kinds(d2)], [null, [[bare.id, 'fact_ref_held', 'pending']]]);
+  // 改採後到者：身分還是對不上，維持待決定，先到的那條不動
+  const d3 = assertThreeWay([...baseOps(), a, b, b1, pick(b1.id, 'take_second', 30)]);
+  assert.deepEqual([fact(d3, 'f0').valid_to, d3.conflicts.find((c) => c.id === b1.id).status], [null, 'pending']);
+  // 對照：A 取代自己那條（身分對得上）照常生效；一次取代兩條，其中一條對不上就整筆擱置、兩條都不動
+  const a1 = rf('f1', 22, { object: { kind: 'text', text: '船上' }, validFrom: 't3', supersedes: ['f0'], supersedesGen: [a.id] }, 'A');
+  const d4 = assertThreeWay([...baseOps(), a, b, a1], { late: [a.id] });
+  assert.deepEqual([fact(d4, 'f0').valid_to, fact(d4, 'f0').superseded_by], ['t3', 'f1']);
+  const g = rf('g0', 19, { object: { kind: 'text', text: '另一條' } }, 'A');
+  const both = rf('f1', 22, { object: { kind: 'text', text: '船上' }, validFrom: 't3', supersedes: ['g0', 'f0'], supersedesGen: [g.id, b.id] }, 'B');
+  const d5 = assertThreeWay([...baseOps(), g, a, b, both], { late: [g.id] });
+  assert.deepEqual([fact(d5, 'g0').valid_to, fact(d5, 'f0').valid_to, factIds(d5)], [null, null, ['f0', 'g0']]);
+});
+
+test('取代不得讓舊事實變成開始晚於結束：Store 寫入時直接拒絕；重播時擱置成 fact_time_inverted（對象是被取代的那條）', (t) => {
+  quiet(t);
+  // 單機：兩種寫法都在寫入前擋下，操作檔沒有新行
+  const { s, 甲, c1 } = story();
+  const f0 = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't5', audience: 'public', author: 't' }).factId;
+  const n = lines(s);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't2', audience: 'public', author: 't', supersedes: [f0] }), /時間先後會矛盾.*t5.*t2/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', object: { kind: 'unit', id: c1 }, validFrom: 't2', audience: 'public', author: 't', supersedes: [f0] }), /時間先後會矛盾/);
+  assert.equal(lines(s), n);
+  // 同一個時間點、較晚的時間點可以；版本 2 的操作帶著被取代那條的建立身分
+  const f1 = s.remember('s1', { subjectId: 甲, predicate: '住在', object: { kind: 'unit', id: c1 }, validFrom: 't5', audience: 'public', author: 't', supersedes: [f0] }).factId;
+  assert.deepEqual(lastOp(s).data.supersedesGen, [s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f0).created_op]);
+  assert.deepEqual({ ...s.db.prepare('SELECT valid_to, superseded_by FROM facts WHERE id = ?').get(f0) }, { valid_to: 't5', superseded_by: f1 });
+  s.close();
+  // 重播：手寫的操作（或別台並行移動了時間點）
+  const old = rf('f0', 20, { predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't5' });
+  const next = rf('f1', 21, { predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't2', supersedes: ['f0'], supersedesGen: [old.id] });
+  const { d } = assertEveryArrival(baseOps(), [old, next]);
+  assert.deepEqual(d.facts.map((f) => [f.id, f.valid_from, f.valid_to, f.superseded_by]), [['f0', 't5', null, null]]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status, c.against]), [[next.id, 'fact_time_inverted', 'pending', 'f0']]);
+  // 並行：B 寫的時候 t2 在 t5 之後（A 的移動 B 沒看到……反過來：A 把 t2 移到 t5 之前，B 當時看到的合法取代合併後會倒置）
+  const mv = mvp('t5', 't8', seedNode(5), 19, 'A'); // t5 移到 t8 之後
+  const o6 = rf('f0', 20, { object: { kind: 'text', text: '城裡' }, validFrom: 't5' }, 'B');
+  const n7 = rf('f1', 21, { object: { kind: 'text', text: '山上' }, validFrom: 't7', supersedes: ['f0'], supersedesGen: [o6.id] }, 'B');
+  const r = assertEveryArrival(baseOps(), [mv, o6, n7]);
+  assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind, c.against]), [[n7.id, 'fact_time_inverted', 'f0']]);
+  assert.deepEqual(fact(r.d, 'f0').valid_to, null);
+  // 已經失效的舊事實不會被改，不算倒置
+  const ended = rf('f0', 20, { object: { kind: 'text', text: '城裡' }, validFrom: 't5', validTo: 't6' });
+  const d2 = assertThreeWay([...baseOps(), ended, rf('f1', 21, { object: { kind: 'text', text: '山上' }, validFrom: 't2', supersedes: ['f0'], supersedesGen: [ended.id] })]);
+  assert.deepEqual([d2.conflicts, fact(d2, 'f0').valid_to, factIds(d2)], [[], 't6', ['f0', 'f1']]);
 });
 
 // ---- Store ----

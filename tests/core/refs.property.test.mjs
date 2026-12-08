@@ -155,6 +155,22 @@ function generate(seed) {
         if (r.next() < 0.8) data.validFrom = points[a];
         if (r.next() < 0.8) data.validTo = points[a + r.int(points.length - a)];
       }
+      // 其他欄位也隨機，生效時逐欄核對
+      if (r.next() < 0.5) data.predicate = r.pick(['住在', '知道', '揭露']);
+      if (r.next() < 0.2) data.audience = 'person:e1';
+      if (r.next() < 0.3) data.confidence = r.pick([0.25, 0.5]);
+      if (r.next() < 0.2) data.sourceEpisode = `紀錄${k}`;
+      // 取代舊事實（舊語意：把舊事實的 valid_to 設成這筆的 validFrom）。目標多挑共用 id 的事實（別台可能寫了同 id 的另一條）；
+      // validFrom 隨機挑，可能早於舊事實的開始（會讓舊事實倒置）。帶上這台看到的建立身分。
+      if (r.next() < 0.3) {
+        const sharedF = facts.filter((f) => SHARED_FACTS.includes(f.id));
+        const picks = [sharedF.length && r.next() < 0.6 ? r.pick(sharedF) : r.pick(facts)];
+        if (r.next() < 0.2) { const more = r.pick(facts); if (more.id !== picks[0].id) picks.push(more); }
+        data.supersedes = picks.map((f) => f.id);
+        data.supersedesGen = picks.map((f) => f.created_op);
+        if (points.length && r.next() < 0.9) { data.validFrom = r.pick(points); delete data.validTo; }
+        if (r.next() < 0.05) delete data.supersedesGen;
+      }
       if (r.next() < 0.05) { delete data.subjectGen; delete data.objectGen; } // 偶爾不帶身分
       op = rem(data);
     }
@@ -169,7 +185,7 @@ function generate(seed) {
 }
 
 const newStats = () => ({ remembers: 0, applied: 0, held: 0, rejected: 0, unitRefs: 0, unitHeld: 0, pointRefs: 0, pointHeld: 0, pointAfterEvent: 0,
-  factRefs: 0, factHeld: 0, clash: 0, timeChecks: 0, timeHeld: 0, viaResolve: 0, noGenHeld: 0, byKind: {} });
+  factRefs: 0, factHeld: 0, clash: 0, supersedes: 0, supersedeEffects: 0, supersedeHeld: 0, timeChecks: 0, timeHeld: 0, viaResolve: 0, noGenHeld: 0, byKind: {} });
 
 function stepCheck({ ops, seen, invalid }) {
   const db = openDb(':memory:');
@@ -218,9 +234,27 @@ function stepCheck({ ops, seen, invalid }) {
     assert.ok(known, `${op.id} 生效了，但寫它的裝置沒看過時間點 ${id} 目前這次擺放（${last.needs.join('、')}）`);
   };
   // 這筆 remember 寫出了事實：內容與每個引用的身分。saw 為 null 表示是作者選了改採後到者才生效的。
-  const checkApplied = (op, saw, before) => {
+  const checkApplied = (op, saw, before, olds) => {
     const d = op.data;
     const row = one('SELECT * FROM facts WHERE id = ?', d.factId);
+    assert.deepEqual([row.predicate, row.audience, row.author, row.confidence, row.source_episode, row.superseded_by],
+      [d.predicate, d.audience, d.author ?? null, d.confidence ?? 1, d.sourceEpisode ?? null, null], `${op.id} 生效了，謂語、可見範圍、作者、信心或來源紀錄卻不是它寫的`);
+    // 取代：被取代的那條要是寫的人看過的那一條（建立身分對得上），效果照舊語意（還沒失效的才改）
+    (d.supersedes ?? []).forEach((oldId, i) => {
+      stats.supersedes++;
+      const eff = factMaker.get(oldId);
+      assert.ok(eff && eff.space === op.space, `${op.id}：要取代的事實 ${oldId} 不在這個空間，這筆卻生效了`);
+      assert.equal(d.supersedesGen?.[i], eff.id, `${op.id} 生效了，但它要取代的 ${oldId} 帶的身分不是寫出那條事實的操作（${eff.id}）：取代到別人的事實上`);
+      if (saw) assert.ok(saw.has(eff.id) || !seen.has(eff.id), `${op.id} 生效了，但寫它的裝置沒看過寫出事實 ${oldId} 的那筆操作`);
+      const was = olds.get(oldId);
+      const now = one('SELECT valid_to, superseded_by FROM facts WHERE id = ?', oldId);
+      if (was.valid_to == null || was.valid_to === '') {
+        stats.supersedeEffects++;
+        assert.deepEqual([now.valid_to, now.superseded_by], [d.validFrom ?? null, d.factId], `${op.id} 生效了，被取代的 ${oldId} 卻沒有照它寫的結束`);
+      } else {
+        assert.deepEqual([now.valid_to, now.superseded_by], [was.valid_to, was.superseded_by], `${op.id}：已經失效的 ${oldId} 不該再被改`);
+      }
+    });
     const o = d.object;
     assert.deepEqual([row.space, row.subject_kind, row.subject_id, row.object_kind, row.object_ref, row.object_text, row.valid_from, row.valid_to, row.hlc],
       [op.space, d.subjectKind ?? 'entity', d.subjectId, o.kind, o.kind === 'text' ? null : o.id, o.kind === 'text' ? o.text : null,
@@ -270,6 +304,9 @@ function stepCheck({ ops, seen, invalid }) {
       const pendingBefore = op.type === 'resolve_conflict' ? one("SELECT held_json FROM conflicts WHERE id = ? AND status = 'pending'", d.conflictId) : undefined;
       const held = pendingBefore ? JSON.parse(pendingBefore.held_json) : null;
       const heldFactExisted = held?.type === 'remember' ? !!one('SELECT 1 AS x FROM facts WHERE id = ?', held.data.factId) : false;
+      // 套用前的事實（被取代的那幾條改之前的樣子；被擱置或被拒絕的操作不得改到任何事實）
+      const factsBefore = new Map(db.prepare('SELECT id, valid_to, superseded_by FROM facts').all().map((f) => [f.id, f]));
+      const factsDump = isRem ? J(db.prepare('SELECT * FROM facts ORDER BY id').all()) : null;
       const heldUnitExisted = held?.type === 'create_unit' ? !!one('SELECT 1 AS x FROM units WHERE id = ?', held.data.unitId) : false;
       replayOp(db, op);
       const after = listOf('s1');
@@ -291,7 +328,7 @@ function stepCheck({ ops, seen, invalid }) {
       // 作者選了改採後到者，被擱置的 remember 生效
       if (held?.type === 'remember' && !heldFactExisted && one('SELECT 1 AS x FROM facts WHERE id = ?', held.data.factId)) {
         stats.viaResolve++;
-        checkApplied(byId.get(held.id), null, before);
+        checkApplied(byId.get(held.id), null, before, factsBefore);
       }
       if (isRem && op.v === 2 && seen.has(op.id)) {
         stats.remembers++;
@@ -301,7 +338,7 @@ function stepCheck({ ops, seen, invalid }) {
         assert.equal(rejected, invalid.has(op.id), `${op.id}（${J(d)}）${rejected ? '被當成無效輸入略過，但它不是產生器故意產的無效輸入' : '是故意的無效輸入，卻沒有被拒絕'}`);
         if (mine) {
           stats.applied++;
-          checkApplied(op, seen.get(op.id), before);
+          checkApplied(op, seen.get(op.id), before, factsBefore);
         } else if (conflict) {
           stats.held++;
           stats.byKind[conflict.kind] = (stats.byKind[conflict.kind] ?? 0) + 1;
@@ -312,9 +349,11 @@ function stepCheck({ ops, seen, invalid }) {
           if (conflict.kind === 'fact_time_moved' || (conflict.kind === 'fact_time_missing' && o.kind === 'time_point')) stats.pointHeld++;
           if (conflict.kind === 'fact_time_missing' || conflict.kind === 'fact_time_inverted') stats.timeHeld++;
           if ((d.subjectKind === 'unit' && d.subjectGen === undefined) || (['unit', 'fact', 'time_point'].includes(o.kind) && d.objectGen === undefined)) stats.noGenHeld++;
-          assert.equal(one('SELECT 1 AS x FROM facts WHERE created_op = ?', op.id), undefined, `${op.id} 被擱置卻寫出了事實`);
+          if (d.supersedes) stats.supersedeHeld++;
+          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被擱置卻改了事實（寫出新的，或取代了舊的）`);
         } else {
           stats.rejected++;
+          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被拒絕卻改了事實`);
         }
       }
       invariants(op.id);
@@ -352,6 +391,7 @@ test(`引用種類性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   assert.ok(total.factRefs > 150 && total.factHeld > 15 && total.clash > 30, `事實引用的斷言、擱置或撞 id 太少：${J(total)}`);
   assert.ok(total.timeChecks > 60 && total.timeHeld > 15, `時間範圍的斷言或擱置太少：${J(total)}`);
   assert.ok(total.viaResolve > 20 && total.noGenHeld > 20, `改採後到者而生效、沒帶身分而擱置的太少：${J(total)}`);
+  assert.ok(total.supersedes > 150 && total.supersedeEffects > 80 && total.supersedeHeld > 60, `取代的斷言或擱置太少：${J(total)}`);
   for (const kind of ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash']) {
     assert.ok((total.byKind[kind] ?? 0) > 0, `沒有產出 ${kind}：${J(total)}`);
   }

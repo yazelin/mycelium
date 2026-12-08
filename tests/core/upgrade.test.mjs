@@ -166,7 +166,7 @@ function makeEarlierDevFile() {
 }
 const fingerprint = (dbPath) => {
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  try { return Object.fromEntries(db.prepare('SELECT key, value FROM meta ORDER BY key').all().map((r) => [r.key, r.value])); } finally { db.close(); }
+  try { return Object.fromEntries(db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors') ORDER BY key").all().map((r) => [r.key, r.value])); } finally { db.close(); }
 };
 
 test('同版本、結構較舊的庫檔（較早的開發版本開過）：開啟時清空重建，新表新欄都在，操作整份重播', (t) => {
