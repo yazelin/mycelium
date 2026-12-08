@@ -174,7 +174,7 @@ export const INVENTORY = {
         open: '章節軸的社交空間仍寫版本 1（全域約束），點被並行移除時事實會指向不存在的時間點' },
       validTo: { to: 'time_point', gen: 'validToGen', check: '同 validFrom', held: '不適用', gone: '同 validFrom', open: '同 validFrom' },
       sourceEpisode: { to: 'episode', gen: 'sourceEpisodeGen', check: 'Store 寫入前要在這個空間；版本 2：refEpisode 核對建立身分；版本 1：那筆紀錄有寫入被擱置、不採用就連鎖擱置',
-        held: '連鎖擱置成 fact_ref_held', gone: '紀錄沒有刪除；同 id 相撞：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）' },
+        held: '連鎖擱置成 fact_ref_held', gone: '紀錄沒有刪除；同 id 相撞：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）並警告' },
     },
     plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind'],
   },

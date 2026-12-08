@@ -429,3 +429,16 @@ test('整份清單覆寫（還沒用過增量操作）會讓版本 2 的事實�
   s.setChapters('s1', ['t0', 't2', 't1', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10']);
   s.close();
 });
+
+test('版本 1 的 sourceEpisode 指向從來不存在的紀錄：照舊寫入（歷史重播結果不變），但留警告', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const lost = v1('f1', 10, { objectText: '城裡', sourceEpisode: '沒有這筆' });
+  const d = assertThreeWay([...baseOps(), lost]);
+  assert.deepEqual([fact(d, 'f1')?.source_episode, d.conflicts], ['沒有這筆', []]);
+  assert.ok(warn.mock.calls.some((x) => String(x.arguments[0]).includes(lost.id) && String(x.arguments[0]).includes('沒有這筆')), '要留警告');
+  // 對照：紀錄存在就沒有警告
+  warn.mock.resetCalls();
+  const ep = mkOp('log_episode', { episodeId: 'ep', at: 't1', source: '對話', audience: 'public', body: '甲說的' }, 9);
+  assertThreeWay([...baseOps(), ep, { ...lost, data: { ...lost.data, sourceEpisode: 'ep' } }]);
+  assert.equal(warn.mock.calls.filter((x) => String(x.arguments[0]).includes('來源紀錄')).length, 0);
+});

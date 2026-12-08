@@ -220,6 +220,11 @@ function remember(db, op, opts = {}) {
   }
   const ce = heldEpisodeWrite(db, op.space, d.sourceEpisode);
   if (ce !== null) return hold(db, op, 'fact_ref_held', ce, `來源紀錄 ${d.sourceEpisode} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
+  // 來源紀錄從來不存在（較早的程式寫入時不檢查）：結果照舊（寫入，查詢時看不到來源），留警告讓人知道資料有懸空的引用
+  if (typeof d.sourceEpisode === 'string' && d.sourceEpisode !== ''
+    && !db.prepare('SELECT 1 AS x FROM episodes WHERE id = ? AND space IS ?').get(d.sourceEpisode, nul(op.space))) {
+    console.warn(`事實的來源紀錄不存在，照舊寫入：${d.sourceEpisode}（${op.id}）`);
+  }
   db.prepare(`INSERT OR IGNORE INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
     subject_kind, object_kind, object_ref, created_op, created_sig, created_v)
