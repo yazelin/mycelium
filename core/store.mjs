@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -516,12 +516,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         throw new Error(g.by_fact ? `${what}的事實 ${id} 已經被更正成 ${g.by_fact}（事件 ${g.id}），它不再呈現；請改對更正後的新事實 ${g.by_fact} 操作`
           : `${what}的事實 ${id} 已經被更正（事件 ${g.id}，只撤回），它不再呈現，沒有可以接著改的事實`);
       }
-      if (ends !== 'supersede') continue;
-      const h = heirSupersede(db, id);
-      if (h) {
-        if (!seen) throw new Error(`${what}的事實的更正後的新事實已經被取代，再取代它會讓之後的時間點有兩種說法`);
-        throw new Error(`${what}的事實 ${id} 的更正後的新事實 ${h.fact} 已經被取代（事件 ${h.event.id}）；再取代舊事實會讓之後的時間點有兩種說法`);
-      }
+      // 第四輪 I-a：heirSupersede 只看不分作品的更正，而不分作品已被更正在上面就拒絕了，Store 這裡不必再查
+      // （套用層的 corrected_target 改採後到者放行「已被更正」之後仍會查，canon.mjs 的 correctedTargetWhy）。
+      void ends;
     }
   };
 

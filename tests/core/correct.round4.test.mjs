@@ -200,7 +200,7 @@ test('第四輪：續作的事實不能用原作範圍更正（新事實會出�
   quiet(t);
   const { s, 甲, W1, W2 } = story();
   const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W2, audience: 'public', author: 't' }).factId;
-  assert.throws(() => s.correct('s1', y, { work: W1, fact: { objectText: '村裡', canon: 'source' }, reason: '改', audience: 'public' }), /更正的範圍.*舊事實的作品/);
+  assert.throws(() => s.correct('s1', y, { work: W1, fact: { objectText: '村裡', canon: 'source' }, reason: '改', audience: 'public' }), /不然新事實會出現在舊事實本來看不到的作品/);
   assert.ok(s.correct('s1', y, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '改', audience: 'public' }).factId);
   s.close();
   const y0 = mkOp('remember', { factId: 'y0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, work: 'w2', workGen: w2.id,
@@ -209,4 +209,17 @@ test('第四輪：續作的事實不能用原作範圍更正（新事實會出�
     fact: { factId: 'n1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source', work: 'w1', workGen: w1.id } }, 20, { v: 4 });
   const d = assertThreeWay([...wBase(), y0, bad]);
   assert.deepEqual([d.facts.find((f) => f.id === 'n1'), d.fact_events.filter((e) => e.kind === 'correct'), d.conflicts], [undefined, [], []]);
+});
+
+test('I-a：原作、續作都有範圍內的更正時，取作品鏈上最具體的那筆看它有沒有自己的時間線', () => {
+  const { s, 甲, W1, W2 } = story();
+  const X = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  s.supersede('s1', X, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+  const h1 = s.correct('s1', X, { work: W1, fact: { objectText: '村裡', canon: 'source' }, reason: '原作勘誤', audience: 'public' }).factId;
+  s.supersede('s1', h1, { at: 't4', objectText: '河邊', audience: 'public', author: 't' });
+  s.correct('s1', X, { work: W2, fact: { objectText: '鎮上', canon: 'source' }, reason: '續作', audience: 'public' });
+  // W1：原作勘誤有自己的時間線（t4 搬到河邊），原事實往下的山上不呈現；W2：續作那筆沒有自己的取代，沿用原事實 t6 的山上
+  assert.deepEqual(['t3', 't5', 't7'].map((t) => ask(s, W1, t)), [['村裡'], ['河邊'], ['河邊']]);
+  assert.deepEqual(['t3', 't5', 't7'].map((t) => ask(s, W2, t)), [['鎮上'], ['鎮上'], ['山上']]);
+  s.close();
 });
