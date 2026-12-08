@@ -63,6 +63,24 @@ export const TOOLS = [
     run: (st, a) => { st.invalidate(a.space, a.factId, a.at, a.by, a.audience ?? 'public'); return { ok: true }; },
   },
   {
+    name: 'supersede',
+    description: `從 at 起用一條新事實取代舊事實（舊事實保留、在 at 之前照樣查得到）。新事實沒給的主詞、謂詞沿用舊事實，受詞要給。`
+      + `at 要晚於舊事實的開始；同一時間點的改寫是更正，不是取代。舊事實已被取代、或在 at 已不成立就會被拒絕。`
+      + `兩台裝置各自取代同一條事實時，後到者會被擱置成待決衝突（list_conflicts）。${NARROW}${AUD_WRITE}`,
+    inputSchema: obj({ space, oldFactId: S, at: { ...S, description: '從什麼時候起被取代（必填）' }, predicate: S, subjectId: S,
+      subject: { type: 'object', description: '新事實的主詞引用（跟 subjectId 擇一，可省）' },
+      objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
+      validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S },
+    ['space', 'oldFactId', 'at', 'audience', 'author']),
+    run: (st, a) => st.supersede(a.space, a.oldFactId, a),
+  },
+  {
+    name: 'list_events',
+    description: `列出一條事實的失效與取代事件（依寫入先後），含被擱置、不採用的。status：active 生效、held 被擱置待決、ignored 不採用。`,
+    inputSchema: obj({ space, factId: S }, ['space', 'factId']),
+    run: (st, a) => st.listEvents(a.space, a.factId),
+  },
+  {
     name: 'merge_entities',
     description: `確定兩個人物是同一人時，把 fromId 併入 toId（可用 unmerge 復原）。${PUBLIC_ONLY}`,
     inputSchema: obj({ space, fromId: S, toId: S, reason: S }, ['space', 'fromId', 'toId']),

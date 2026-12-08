@@ -211,7 +211,7 @@ export const INVENTORY = {
   // 7b：版本 2 的取代（計畫 Task 7「7b 設計補充」）。新事實 fact 的形狀同 remember 的 data，裡面的引用（主體、客體、validTo、sourceEpisode）
   // 跟版本 2 的 remember 一樣帶身分、由 factV2Check 核對（Store 寫入時一律帶；ref-inventory.test 另外核對巢狀的身分欄位）。
   supersede: {
-    writers: ['supersede'], tools: [],
+    writers: ['supersede'], tools: ['supersede'],
     v: { story: 2, social: 2 },
     creates: { fact: '新事實：同 id 已存在擱置成 fact_clash；被擱置（任何種類）時衝突表登記它的 id（HELD_TARGET），之後只憑 id 的引用連鎖擱置；被 double_supersede 擱置時資料列在、status = held，帶身分的引用由 refFact 擋下' },
     refs: {
@@ -286,7 +286,7 @@ export const CONVERSIONS = [
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
-  invalidate: ['invalidate'], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
+  invalidate: ['invalidate'], supersede: ['supersede'], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
   list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],

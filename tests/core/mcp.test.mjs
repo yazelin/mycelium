@@ -42,9 +42,9 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
+  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_spaces',
     'list_time_points', 'list_units', 'log_episode', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
-    'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
+    'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'supersede', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -76,7 +76,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 28);
+  assert.equal(out[1].result.tools.length, 30);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -95,6 +95,26 @@ test('remember 與 log_episode 寫入並回傳同類事實', async () => {
   const r = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.equal(JSON.parse(r[1].result.content[0].text).sameKindActive.length, 1);
   assert.equal(r[2].result.isError, undefined);
+});
+
+test('supersede 與 list_events：取代寫入、缺 at 回錯、列出事件', async () => {
+  const { out, store } = await session([call(1, 'upsert_entity', { space: 'demo', type: 'person', name: '白衣客' })]);
+  const id = JSON.parse(out[0].result.content[0].text).entityId;
+  const old = store.remember('demo', { subjectId: id, predicate: 'wields', objectText: '木劍', validFrom: '一', audience: 'public', author: 'test' }).factId;
+  const input = new PassThrough(); const output = new PassThrough(); let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const p = runMcp(store, { input, output });
+  input.write(JSON.stringify(call(1, 'supersede', { space: 'demo', oldFactId: old, audience: 'public', author: 'test', objectText: '落雨劍' })) + '\n');
+  input.write(JSON.stringify(call(2, 'supersede', { space: 'demo', oldFactId: old, at: '二', audience: 'public', author: 'test', objectText: '落雨劍' })) + '\n');
+  input.write(JSON.stringify(call(3, 'list_events', { space: 'demo', factId: old })) + '\n');
+  input.end(); await p;
+  const r = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(r[0].result.isError, true);
+  assert.match(r[0].result.content[0].text, /at/);
+  const g = JSON.parse(r[1].result.content[0].text).factId;
+  assert.ok(g && g !== old);
+  assert.deepEqual(JSON.parse(r[2].result.content[0].text).map((e) => [e.kind, e.at, e.byFact, e.status]), [['supersede', '二', g, 'active']]);
+  assert.equal(store.recall('demo', { names: ['白衣客'], audiences: ['public'], at: '二' }).text.includes('落雨劍'), true);
 });
 
 // ---- 接入前：MCP 層的負控制 ----
