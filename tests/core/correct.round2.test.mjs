@@ -110,3 +110,100 @@ test('C1：cacheProblems 抓得到新事實沒沿用舊事實的終止', () => {
   Object.assign(bad.facts.find((f) => f.id === 'n1'), { valid_to: null, superseded_by: null });
   assert.ok(cacheProblems(bad).some((p) => p.startsWith('n1')), JSON.stringify(cacheProblems(bad)));
 });
+
+// ---- C1-2：已被更正的事實不能再取代、失效（Store 入口拒絕；同步進來的後到者擱置成 corrected_target）----
+
+test('C1（審查 e2）：Store 對不分作品已被更正的事實拒絕 supersede、invalidate、remember.supersedes，指引改對新事實操作；不寫操作', () => {
+  const { s, 甲 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作寫錯', audience: 'public' });
+  const n = s.oplog.readAll().length;
+  const guide = new RegExp(`已經被更正.*${r.factId}`);
+  assert.throws(() => s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }), guide);
+  assert.throws(() => s.invalidate('s1', x, 't5', null, 'public'), guide);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't6', supersedes: [x], audience: 'public', author: 't' }), guide);
+  assert.equal(s.oplog.readAll().length, n);
+  // 改對新事實操作：照常生效，t7 只有一種說法
+  s.supersede('s1', r.factId, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+  assert.match(recallText(s, 't7'), /山上/);
+  assert.doesNotMatch(recallText(s, 't7'), /村裡|城裡/);
+  // 只撤回的更正：也拒絕，說明已被撤回
+  const g = s.remember('s1', { subjectId: 甲, predicate: '有', objectText: '一把刀', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  s.correct('s1', g, { reason: '寫錯了', canon: 'source', audience: 'public' });
+  assert.throws(() => s.invalidate('s1', g, 't5', null, 'public'), /已經被更正.*撤回/);
+  s.close();
+});
+
+test('C1（審查 e1）：更正與取代並行，後到的取代擱置成 corrected_target（不寫事實與事件）；先取代後更正則新事實沿用；每種到達順序相同', (t) => {
+  quiet(t);
+  const c = cor(20, 'A', { factId: 'n1' });
+  const s1 = sup(21, 'B', { factId: 'y1', at: 't6', text: '山上' });
+  const { d } = assertEveryArrival([...baseOps(), base()], [c, s1]);
+  assert.deepEqual(d.conflicts.map((x) => [x.id, x.kind, x.against, x.status]), [[s1.id, 'corrected_target', c.id, 'pending']]);
+  assert.deepEqual([row(d, 'y1'), ev(d, s1.id), row(d, 'n1').valid_to], [undefined, undefined, null]);
+  assert.deepEqual(cacheProblems(d), []);
+  // 反過來（取代較早）：更正照常生效，新事實沿用 t6
+  const s0 = sup(19, 'B', { factId: 'y1', at: 't6', text: '山上' });
+  const r = assertEveryArrival([...baseOps(), base()], [c, s0]);
+  assert.deepEqual([r.d.conflicts, row(r.d, 'n1').valid_to, row(r.d, 'n1').superseded_by], [[], 't6', 'y1']);
+});
+
+test('C1：corrected_target 的決議。take_second 整筆重查後套到被更正的事實上（新事實沿用終止）；keep_both 不適用；keep_first 永久；每種到達順序相同', (t) => {
+  quiet(t);
+  const c = cor(20, 'A', { factId: 'n1' });
+  const s1 = sup(21, 'B', { factId: 'y1', at: 't6', text: '山上' });
+  const { d } = assertEveryArrival([...baseOps(), base()], [c, s1, pick(s1.id, 'take_second')]);
+  assert.deepEqual([d.conflicts[0].status, row(d, 'y1').status, ev(d, s1.id).status, row(d, 'n1').valid_to, row(d, 'n1').superseded_by], ['resolved', 'active', 'active', 't6', 'y1']);
+  assert.deepEqual(cacheProblems(d), []);
+  const k = assertThreeWay([...baseOps(), base(), c, s1, pick(s1.id, 'keep_both')]);
+  assert.deepEqual([k.conflicts[0].status, row(k, 'y1')], ['pending', undefined]);
+  const p = assertThreeWay([...baseOps(), base(), c, s1, pick(s1.id, 'keep_first'), pick(s1.id, 'take_second', 91, 'B')]);
+  assert.deepEqual([p.conflicts[0].resolution, row(p, 'y1')], ['keep_first', undefined]);
+  // 整筆重查：新事實已經自己被取代（t8），再把舊事實取代在 t6 會讓 t9 有兩種說法：維持待決
+  const n1sup = sup(22, 'C', { factId: 'z1', at: 't8', oldFactId: 'n1', oldFactGen: c.id });
+  const q = assertThreeWay([...baseOps(), base(), c, s1, n1sup, pick(s1.id, 'take_second')]);
+  assert.deepEqual([q.conflicts.find((x) => x.id === s1.id).status, row(q, 'y1')], ['pending', undefined]);
+  assert.match(q.conflicts.find((x) => x.id === s1.id).detail, /新事實.*已經被取代/);
+});
+
+test('C1：失效（版本 1、2）、remember 的 supersedes（版本 1、4）指向不分作品已被更正的事實，都擱置成 corrected_target；沒有更正時照舊', (t) => {
+  quiet(t);
+  const c = cor(20, 'A', { factId: 'n1' });
+  const v2inv = inv(21, 'B', { at: 't5' });
+  const v1inv = mkOp('invalidate', { factId: 'f0', at: 't5' }, 21, { dev: 'B' });
+  const v4rem = mkOp('remember', { factId: 'r1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't6', validFromGen: seedNode('t6'),
+    supersedes: ['f0'], supersedesGen: ['op-A-0010'], audience: 'public', canon: 'source' }, 21, { dev: 'B', v: 4 });
+  const v1rem = mkOp('remember', { factId: 'r1', subjectId: 'e1', predicate: '住在', objectText: '山上', validFrom: 't6', supersedes: ['f0'], audience: 'public' }, 21, { dev: 'B' });
+  for (const [name, op] of [['版本 2 失效', v2inv], ['版本 1 失效', v1inv], ['版本 4 remember', v4rem], ['版本 1 remember', v1rem]]) {
+    const d = assertThreeWay([...baseOps(), base(), c, op]);
+    assert.deepEqual(d.conflicts.map((x) => [x.id, x.kind, x.against]), [[op.id, 'corrected_target', c.id]], name);
+    assert.deepEqual([row(d, 'f0').valid_to, row(d, 'n1').valid_to, row(d, 'r1')], [null, null, undefined], name);
+    // 改採後到者：整筆重查後套用，新事實沿用終止
+    const r = assertThreeWay([...baseOps(), base(), c, op, pick(op.id, 'take_second')]);
+    assert.deepEqual([r.conflicts[0].status, row(r, 'n1').valid_to], ['resolved', op.type === 'invalidate' ? 't5' : 't6'], name);
+    assert.deepEqual(cacheProblems(r), [], name);
+  }
+  // 沒有更正時照舊（對照）
+  const d0 = assertThreeWay([...baseOps(), base(), v1inv]);
+  assert.deepEqual([d0.conflicts, row(d0, 'f0').valid_to], [[], 't5']);
+});
+
+test('C1：只在作品範圍內被更正的事實仍可取代（原作的時間線要能往下走），範圍內的新事實沿用終止；新事實自己已被取代時，取代舊事實擱置', (t) => {
+  quiet(t);
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '續作', ord: 'a' }, 8, { v: 2 });
+  const c = cor(20, 'A', { factId: 'n1', work: 'w', workGen: w.id });
+  const s1 = sup(21, 'B', { factId: 'y1', at: 't6', text: '山上' });
+  const { d } = assertEveryArrival([...baseOps(), w, base()], [c, s1]);
+  assert.deepEqual([d.conflicts, row(d, 'y1').status, row(d, 'n1').valid_to], [[], 'active', 't6']);
+  const n1sup = sup(21, 'C', { factId: 'z1', at: 't8', oldFactId: 'n1', oldFactGen: c.id });
+  const s2 = sup(22, 'B', { factId: 'y1', at: 't6', text: '山上' });
+  const q = assertThreeWay([...baseOps(), w, base(), c, n1sup, s2]);
+  assert.deepEqual(q.conflicts.map((x) => [x.id, x.kind, x.against]), [[s2.id, 'corrected_target', n1sup.id]]);
+  const { s, 甲 } = story();
+  const W2 = s.createUnit('s1', { kind: 'work', title: '續作' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  s.supersede('s1', r.factId, { at: 't8', objectText: '海邊', audience: 'public', author: 't' });
+  assert.throws(() => s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }), /更正後的新事實.*已經被取代/);
+  s.close();
+});

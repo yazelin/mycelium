@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -252,6 +252,7 @@ const ENTRY_ADVICE = {
   time_point_violation: '引用的時間點不在清單裡，或已被移動。先用 list_time_points 確認現在的清單再重新寫入',
   double_supersede: '這條事實已經被取代，或在這個時間點已經不成立。用 list_events 看它的事件；要接著改，取代取代它的那條事實',
   double_correct: '這條事實在這個範圍已經被更正。用 list_events 看它的事件；要再改，更正那筆更正的新事實',
+  corrected_target: '要改的事實已經被更正（或它的更正後的新事實已經被取代）。用 list_events 看它的事件；要接著改，對更正後的新事實操作',
   canon_downgrade: '這次更正的等級低於事實目前的等級。要用同等或更高等級的根據（例如原作明文 source）再更正',
   default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
 };
@@ -480,6 +481,29 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const f = get('SELECT status, held_by FROM facts WHERE id = ? AND space IS ?', id, space ?? null);
       if (f && f.status != null && f.status !== 'active') {
         throw new Error(`${what}的事實 ${id} 目前沒有生效（${f.status}${f.held_by ? `，衝突 ${f.held_by}` : ''}），不能引用；先用 list_conflicts 處理那筆衝突，或改引用別的事實`);
+      }
+    }
+  };
+
+  // Task 8 第二輪 C1：不分作品已被更正的事實不能再取代、失效（查不到它，新事實也不會跟著變）；
+  // 取代類另外不能在更正它的新事實已被取代之後再取代它（之後的時間點會有兩種說法）。套用層同樣擱置成 corrected_target。
+  // 舊事實呼叫者看不到時（較私下）不帶事件與新事實的 id（審查 I2）。
+  const assertNotCorrected = (space, ids, audience, { what, ends }) => {
+    for (const id of ids) {
+      if (typeof id !== 'string' || id === '') continue;
+      const f = get('SELECT audience FROM facts WHERE id = ? AND space IS ?', id, space ?? null);
+      const seen = f && (f.audience === 'public' || f.audience === audience);
+      const g = globalCorrect(db, id);
+      if (g) {
+        if (!seen) throw new Error(`${what}的事實已經被更正，不能再取代或失效；請改對更正後的新事實操作`);
+        throw new Error(g.by_fact ? `${what}的事實 ${id} 已經被更正成 ${g.by_fact}（事件 ${g.id}），它不再呈現；請改對更正後的新事實 ${g.by_fact} 操作`
+          : `${what}的事實 ${id} 已經被更正（事件 ${g.id}，只撤回），它不再呈現，沒有可以接著改的事實`);
+      }
+      if (ends !== 'supersede') continue;
+      const h = heirSupersede(db, id);
+      if (h) {
+        if (!seen) throw new Error(`${what}的事實的更正後的新事實已經被取代，再取代它會讓之後的時間點有兩種說法`);
+        throw new Error(`${what}的事實 ${id} 的更正後的新事實 ${h.fact} 已經被取代（事件 ${h.event.id}）；再取代舊事實會讓之後的時間點有兩種說法`);
       }
     }
   };
@@ -855,6 +879,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       assertFactLive(space, [objectFact, obj?.kind === 'fact' ? obj.id : null], '客體');
       assertFactLive(space, supersedes ?? [], '要取代');
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
+      assertNotCorrected(space, supersedes ?? [], audience, { what: '要取代', ends: 'supersede' });
       // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
       const oldFacts = (supersedes ?? []).map((oldId) => get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space));
       const spRow = oldFacts.length ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
@@ -930,6 +955,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkWidth(space, audience, factId);
       assertFactLive(space, [factId], '要失效');
       assertFactLive(space, [by], '取代它');
+      assertNotCorrected(space, [factId], audience, { what: '要失效', ends: 'end' });
       const data = { factId, at };
       // by（取代它的事實）要在這個空間（所有空間都查；以前不查，superseded_by 會指向不存在的事實）
       const byFact = by != null ? get('SELECT created_op FROM facts WHERE id = ? AND space = ?', by, space ?? null) : null;
@@ -968,6 +994,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (!old) throw new Error(`找不到事實：${oldFactId}`);
       assertFactLive(space, [oldFactId], '要取代');
       checkWidth(space, audience, oldFactId);
+      assertNotCorrected(space, [oldFactId], audience, { what: '要取代', ends: 'supersede' });
       if (typeof at !== 'string' || at === '') throw new Error('取代要給時間（at）');
       checkTime(db, space, at, validTo);
       if (old.valid_from === at) throw new Error('同一時間點的改寫是更正，請用 correct');

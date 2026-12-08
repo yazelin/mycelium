@@ -33,7 +33,7 @@ import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, refreshHeirs, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf } from './canon.mjs';
+import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -280,6 +280,11 @@ function remember(db, op, opts = {}) {
     && !db.prepare('SELECT 1 AS x FROM episodes WHERE id = ? AND space IS ?').get(d.sourceEpisode, nul(op.space))) {
     console.warn(`事實的來源紀錄不存在，照舊寫入：${d.sourceEpisode}（${op.id}）`);
   }
+  // Task 8 第二輪 C1：要取代的事實已被更正（不分作品），或更正它的新事實已被取代：整筆擱置成 corrected_target
+  for (const oldId of Array.isArray(d.supersedes) ? d.supersedes : []) {
+    const ct = correctedTargetWhy(db, oldId, opts, { what: '要取代', ends: 'supersede' });
+    if (ct) return hold(db, op, ...ct);
+  }
   // 7b 第三輪 1：要取代的事實已有版本 2（以上）寫的生效取代（不論有沒有時間）：版本 1 的例外只限相關事件全是版本 1，
   // 這裡整筆擱置成 double_supersede（新事實與事件 held），作者在待決清單決議。全是版本 1 的照 7a 的 UPDATE。
   const olds1 = Array.isArray(d.supersedes) ? d.supersedes : [];
@@ -347,6 +352,10 @@ function rememberV2(db, op, opts = {}) {
   const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
   if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
   if (chk.why) return hold(db, op, ...chk.why);
+  for (const oldId of d.supersedes ?? []) {
+    const ct = correctedTargetWhy(db, oldId, opts, { what: '要取代', ends: 'supersede' });
+    if (ct) return hold(db, op, ...ct);
+  }
 
   // 第二輪 I4：要取代的事實已經有生效的取代（不論有沒有時間）：跟 supersede 一樣整筆擱置成 double_supersede，
   // 新事實與每一條取代事件都留成 held（against 是第一筆擋住它的取代事件）。其餘照 7a 的 UPDATE（已結束的記 ignored）。
@@ -478,6 +487,8 @@ function supersede(db, op, opts = {}) {
   const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(nf.factId);
   if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${nf.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
   if (why) return hold(db, op, ...why);
+  const ct = correctedTargetWhy(db, old.f.id, opts, { what: '要取代', ends: 'supersede' });
+  if (ct) return hold(db, op, ...ct);
 
   const event = (status) => addEvent(db, { id: op.id, space: sp.id, factId: old.f.id, kind: 'supersede', at: d.at, byFact: nf.factId, status, op });
   const blocker = supersedeBlocker(db, old.f, d.at);
@@ -607,6 +618,8 @@ function invalidate(db, op, opts = {}) {
   const end = (status) => addEvent(db, { id: op.id, space: op.space, factId: d.factId, kind: 'end', at: d.at, byFact: d.by, status, op });
   const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ? AND space IS ?').get(nul(d.factId), nul(op.space));
   if (!f) { end('ignored'); return undefined; }
+  const ct = correctedTargetWhy(db, d.factId, opts, { what: '要失效', ends: 'end' }); // Task 8 第二輪 C1（沒有更正事件時不會發生）
+  if (ct) return hold(db, op, ...ct);
   const re = v1ReinsertWhy(db, op, opts, [[d.at, `事實 ${d.factId} 失效的時間點`]]);
   if (re) return hold(db, op, ...re); // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
   if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) { end('ignored'); return undefined; }
@@ -630,6 +643,8 @@ function invalidateV2(db, op, opts) {
   if (d.by != null) why ??= refFact(db, sp, d.by, d.byGen, '取代它的事實').why ?? null;
   why ??= pointWhy(db, sp, d.at, d.atGen, `事實 ${d.factId} 失效的時間點`, opts, { missing: 'fact_time_missing', moved: 'fact_time_moved' });
   if (why) return hold(db, op, ...why);
+  const ct = correctedTargetWhy(db, target.f.id, opts, { what: '要失效', ends: 'end' });
+  if (ct) return hold(db, op, ...ct);
   const f = target.f;
   const blank = (v) => v == null || v === '';
   const end = (status) => addEvent(db, { id: op.id, space: sp.id, factId: f.id, kind: 'end', at: d.at, byFact: d.by, status, op });
@@ -763,6 +778,38 @@ export const HANDLERS = {
   unmerge,
   resolve_merge: resolveMerge,
   resolve_conflict: resolveConflict,
+};
+
+// corrected_target 的決議（Task 8 第二輪 C1；決議限制表）：keep_both 不適用。take_second 在 SAVEPOINT 裡把整筆操作重新套一次
+// （所有檢查照常重查；取代、失效、remember.supersedes 對不分作品已被更正的事實放行，新事實沿用這次的終止），
+// 又被擱置（任何理由）或資料有誤就整個退回、維持待決並把理由寫進說明。
+RESOLVERS.corrected_target = (db, row, choice) => {
+  if (choice !== 'take_second') return false;
+  const held = JSON.parse(row.held_json);
+  const note = (msg) => {
+    db.prepare('UPDATE conflicts SET detail = ? WHERE id = ?').run(msg, row.id);
+    return false;
+  };
+  db.exec('SAVEPOINT ct_resolve');
+  // 重套時又被擱置的理由要讀得到：hold 只在種類不同時改寫說明，先把種類換成暫時值（退回或成功後都還原）
+  db.prepare("UPDATE conflicts SET kind = '_retry' WHERE id = ?").run(row.id);
+  let r;
+  try {
+    r = HANDLERS[held.type](db, held, { retry: true, acceptCorrected: true });
+  } catch (e) {
+    db.exec('ROLLBACK TO ct_resolve');
+    db.exec('RELEASE ct_resolve');
+    return note(`重查時發現資料有誤（${e.message}），這次選擇不生效（維持待決）`);
+  }
+  if (r === 'held') {
+    const c = db.prepare('SELECT kind, detail FROM conflicts WHERE id = ?').get(row.id);
+    db.exec('ROLLBACK TO ct_resolve');
+    db.exec('RELEASE ct_resolve');
+    return note(`重查沒過（${c?.kind}）：${c?.detail ?? ''}；這次選擇不生效（維持待決）`);
+  }
+  db.prepare('UPDATE conflicts SET kind = ? WHERE id = ?').run(row.kind, row.id);
+  db.exec('RELEASE ct_resolve');
+  return true;
 };
 
 // 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。版本 3 是版本 2 加上新的引用欄位（registry.mjs 的 V3_FIELDS），

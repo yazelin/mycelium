@@ -152,8 +152,25 @@ const CASES = [];
   CASES.push(['canon_downgrade（同範圍已有別的更正）', [...baseOps(), h0, low, co('ok', 21, 'A')], low.id, 'pending']);
 }
 
-test('只有 double_supersede、double_correct、canon_downgrade 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
-  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'double_correct', 'double_supersede']);
+// ---- Task 8 第二輪：corrected_target 有專屬的 RESOLVERS（SAVEPOINT 裡整筆重套；keep_both 不適用）----
+{
+  const k0 = mkOp('remember', { factId: 'k0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't2', validFromGen: 'op-A-0001:2',
+    audience: 'public', canon: 'source' }, 10, { v: 4 });
+  const kc = mkOp('correct', { oldFactId: 'k0', oldFactGen: k0.id, reason: '寫錯', audience: 'public',
+    fact: { factId: 'kn', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source' } }, 20, { v: 4 });
+  const ksup = (factId, oldFactId, oldFactGen, at, k, dev) => mkOp('supersede', { oldFactId, oldFactGen, at, atGen: `op-A-0001:${at.slice(1)}`, route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon: 'source' } }, k, { dev, v: 4 });
+  const ks = ksup('ks', 'k0', k0.id, 't6', 21, 'B');
+  // 取代不分作品已被更正的事實：改採後到者套到舊事實上，新事實沿用終止
+  CASES.push(['corrected_target', [...baseOps(), k0, kc, ks], ks.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'ks').status, fact(db, 'kn').valid_to, fact(db, 'kn').superseded_by], ['active', 't6', 'ks'])]);
+  // 新事實自己已經被取代：重套仍被擋（會有兩種說法），維持待決
+  const kns = ksup('kz', 'kn', kc.id, 't8', 22, 'C');
+  CASES.push(['corrected_target（新事實已被取代）', [...baseOps(), k0, kc, kns, ks], ks.id, 'pending']);
+}
+
+test('只有 double_supersede、double_correct、canon_downgrade、corrected_target 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'corrected_target', 'double_correct', 'double_supersede']);
 });
 
 for (const [kind, ops, heldId, want, check] of CASES) {

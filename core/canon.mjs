@@ -11,7 +11,7 @@
 // 處理函式不讀系統時間、亂數、檔案系統。
 import { REF_KINDS } from './refs.mjs';
 import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts, nul } from './registry.mjs';
-import { factDependents, refreshCache } from './events.mjs';
+import { factDependents, refreshCache, activeSupersedes } from './events.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -61,6 +61,45 @@ V4_WHEN.correct = () => true;
 // correct（Task 8）：被擱置時，它要建立的新事實（只撤回的沒有）是連鎖擱置的對象；新事實帶時間點的引用（validFrom、validTo）。
 HELD_TARGET.correct = (d) => ['fact', d.fact?.factId];
 TIME_REF_OPS.add('correct');
+
+// ---- 已被更正的對象（Task 8 第二輪 C1，衝突種類 corrected_target）----
+// 不分作品的生效更正：那條事實在每部作品都不再呈現，之後對它的取代、失效沒有意義（查不到它、新事實不會跟著變）。
+export function globalCorrect(db, factId) {
+  return db.prepare(`SELECT * FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NULL
+    ORDER BY hlc, id LIMIT 1`).get(nul(factId)) ?? null;
+}
+// 更正這條事實的新事實（一路往下，含更正的更正）有沒有自己生效的取代：有的話再取代舊事實，新事實沿用的終止跟它自己的取代
+// 會同時接上兩條後續，某些時間點就有兩種說法。回那筆取代事件與它的事實，或 null。
+export function heirSupersede(db, factId, seen = new Set()) {
+  for (const e of db.prepare(`SELECT by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND by_fact IS NOT NULL
+      ORDER BY hlc, id`).all(nul(factId))) {
+    if (seen.has(e.by_fact)) continue;
+    seen.add(e.by_fact);
+    const sup = activeSupersedes(db, e.by_fact)[0];
+    if (sup) return { event: sup, fact: e.by_fact };
+    const deeper = heirSupersede(db, e.by_fact, seen);
+    if (deeper) return deeper;
+  }
+  return null;
+}
+// 取代、失效、remember.supersedes 指向 factId 時要不要擱置成 corrected_target。回 [種類, 對象, 說明] 或 null。
+//   不分作品已被更正：擱置；作者選改採後到者（opts.acceptCorrected）時放行（新事實沿用這次的終止）。
+//   取代類（ends = 'supersede'）：更正它的新事實自己已被取代，放行也不行（會有兩種說法）。
+export function correctedTargetWhy(db, factId, opts, { what, ends }) {
+  const g = globalCorrect(db, factId);
+  if (g && !opts?.acceptCorrected) {
+    return ['corrected_target', g.id, `${what}的事實 ${factId} 已經被更正（事件 ${g.id}${g.by_fact ? `，新事實 ${g.by_fact}` : '，只撤回'}），`
+      + '對它的取代或失效查不到效果；這筆擱置。改採後到者會把這筆套到被更正的事實上（新事實沿用這次的終止）'];
+  }
+  if (ends === 'supersede') {
+    const h = heirSupersede(db, factId);
+    if (h) {
+      return ['corrected_target', h.event.id, `${what}的事實 ${factId} 被更正成新事實 ${h.fact}，而新事實已經被取代（事件 ${h.event.id}）；`
+        + '再取代舊事實會讓之後的時間點有兩種說法，這筆擱置'];
+    }
+  }
+  return null;
+}
 
 // ---- 決議（計畫 Task 8「7b 之後的更新」第 5 點；決議限制表與 tests/core/resolution-limits.test.mjs）----
 // 兩種都在 SAVEPOINT 裡整筆重查，不過就退回、維持待決並更新說明（回 false）；keep_both 不適用（回 false）。
