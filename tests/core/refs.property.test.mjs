@@ -297,7 +297,13 @@ function stepCheck({ ops, seen, invalid }) {
   const episodeMaker = new Map(); // 紀錄 id → 把它寫出來的那筆 log_episode
   const writes = new Map(); // 事實 id → 到目前為止（依排序）寫過這個 id 的各種內容（測試自己比內容，不讀 created_sig）
   const contentOf = (o) => J([o.space, Object.keys(o.data).sort().map((k) => [k, o.data[k]])]);
-  let v1ListApplied = false; // s1 有沒有生效過版本 1 的整份覆寫（舊語意可以讓區間倒置，之後 s1 不檢查倒置）
+  // 歷史版本 1 的整份覆寫（舊語意可以讓區間倒置）實際造成倒置的事實：只豁免這些；之後的操作新造成的倒置照樣要紅（第三輪 4）
+  const legacyInverted = new Set();
+  const invertedS1 = () => {
+    const list = listOf('s1');
+    return new Set(db.prepare("SELECT id, valid_from AS a, valid_to AS b FROM facts WHERE space = 's1' AND valid_from IS NOT NULL AND valid_to IS NOT NULL").all()
+      .filter((f) => list.indexOf(f.a) > list.indexOf(f.b)).map((f) => f.id));
+  };
   let usedIncremental = false; // s1 有沒有生效過時間點的增量操作（之後的整份清單不再重建節點）
   const axisOf = (space) => one('SELECT time_axis FROM spaces WHERE id = ?', space)?.time_axis;
   // 單位的建立身分：只看操作內容（空間、id、kind、title、上層與上層帶的建立身分）。這個產生器的單位都直接建在基底的作品底下。
@@ -409,7 +415,7 @@ function stepCheck({ ops, seen, invalid }) {
       if (f.object_kind === 'time_point') assert.ok(list.includes(f.object_ref), `${where}：事實 ${f.id} 引用的時間點 ${f.object_ref} 不在清單裡`);
       if (chapter) for (const t of [f.valid_from, f.valid_to]) if (t != null) assert.ok(list.includes(t), `${where}：事實 ${f.id} 的時間 ${t} 不在清單裡`);
       if (f.valid_from != null && f.valid_to != null) {
-        if (!(chapter && f.space === 's1' && v1ListApplied)) {
+        if (!(chapter && f.space === 's1' && legacyInverted.has(f.id))) {
           assert.ok(chapter ? list.indexOf(f.valid_from) <= list.indexOf(f.valid_to) : f.valid_from <= f.valid_to, `${where}：事實 ${f.id} 的開始晚於結束`);
         }
       }
@@ -444,6 +450,7 @@ function stepCheck({ ops, seen, invalid }) {
       const epExisted = op.type === 'log_episode' ? !!one('SELECT 1 AS x FROM episodes WHERE id = ?', d.episodeId) : false;
       const heldEpExisted = held?.type === 'log_episode' ? !!one('SELECT 1 AS x FROM episodes WHERE id = ?', held.data.episodeId) : false;
       const allFactsBefore = ['invalidate', 'set_chapters', 'log_episode'].includes(op.type) ? J(db.prepare('SELECT * FROM facts ORDER BY id').all()) : null;
+      const invBefore = op.type === 'set_chapters' && op.space === 's1' && op.v !== 2 ? invertedS1() : null;
       const epsBefore = op.type === 'log_episode' ? J(db.prepare('SELECT * FROM episodes ORDER BY id').all()) : null;
       // 版本 1 的引用只憑 id：到這筆為止，它引用的每個 id 被寫過幾種內容（版本 2 的寫入一律算各自一種）
       const kinds = (id) => writes.get(id)?.size ?? 0;
@@ -531,7 +538,7 @@ function stepCheck({ ops, seen, invalid }) {
       }
       // 整份清單覆寫：不改事實（被引用的點不能被拿掉，拿掉的話整筆擱置）
       if (op.type === 'set_chapters' && op.space === 's1') {
-        if (op.v !== 2 && !conflict && !rejected) v1ListApplied = true;
+        if (invBefore && !conflict && !rejected) for (const id of invertedS1()) if (!invBefore.has(id)) legacyInverted.add(id);
         stats.lists++;
         if (!conflict && !rejected) stats.listApplied++;
         assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), allFactsBefore, `${op.id}：整份清單覆寫改到了事實`);
@@ -643,4 +650,19 @@ test(`引用種類性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   for (const kind of ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash']) {
     enough((total.byKind[kind] ?? 0) > 0, `沒有產出 ${kind}：${J(total)}`);
   }
+});
+
+// 第三輪 4：歷史版本 1 的清單只豁免它自己造成的倒置。先送一筆順序沒變的版本 1 清單、再送會倒置的版本 2 清單：
+// 版本 2 那筆要被擱置；若套用層漏了這道防線，stepCheck 要紅（負控制：拿掉 applyList 的 newlyInverted）。
+test('性質測試的倒置豁免只涵蓋歷史版本 1 清單實際造成的倒置（定向序列）', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const g = generate(SEED);
+  const base = g.ops.slice(0, g.baseCount);
+  const mk = (type, data, k, v) => ({ id: `op-Z-${String(k).padStart(4, '0')}-0000`, dev: 'Z', hlc: `${String(1000 + k).padStart(13, '0')}-0000-Z`,
+    type, space: 's1', data, ...(v ? { v } : {}) });
+  const ops = [...base,
+    mk('remember', { factId: 'fz', subjectId: 'e1', predicate: '住在', audience: 'public', objectText: '海邊', validFrom: 't1', validTo: 't2' }, 20),
+    mk('set_chapters', { chapters: BASE_POINTS }, 21),
+    mk('set_chapters', { chapters: ['t0', 't2', 't1', 't3', 't4', 't5'] }, 22, 2)];
+  stepCheck({ ops, seen: new Map(), invalid: new Set() });
 });
