@@ -409,14 +409,17 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const sp = tpSpace(space);
       const ids = currentIds(db, sp);
       if (!ids.includes(id)) throw new Error(`找不到時間點：${id}`);
-      const anchor = resolveAnchor(ids, { after, before });
-      if (anchor === id) throw new Error(`時間點不能排在自己之後：${id}`);
+      if (after === id || before === id) throw new Error(`時間點不能以自己為基準移動：${id}`);
+      // 錨點在「拿掉這個點之後」的清單裡找：before 指到緊接在它後面的點時，換算出來的才不會是它自己
       const next = ids.filter((x) => x !== id);
+      const anchor = resolveAnchor(next, { after, before });
       next.splice(anchor == null ? 0 : next.indexOf(anchor) + 1, 0, id);
       const bad = orderViolation(db, space, next, id);
       if (bad) throw new Error(`這樣移動之後時間先後會矛盾，不能移動：${bad}`);
-      const from = get('SELECT after_id FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).after_id;
-      emit('move_time_point', space, { id, after: anchor, from }, { strict: true });
+      // 目的地就是現在的位置：不做事、不寫操作（寫了只會讓別台並行的移動多一筆衝突）
+      if (next.every((x, i) => x === ids[i])) return;
+      const fromNode = get('SELECT node FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).node;
+      emit('move_time_point', space, { id, after: anchor, fromNode }, { strict: true });
     },
 
     removeTimePoint(space, id) {

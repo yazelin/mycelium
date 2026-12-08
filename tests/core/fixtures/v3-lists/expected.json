@@ -1,0 +1,295 @@
+{
+ "清單裡有物件（set_chapters）": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "示範故事",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"a\",{\"id\":\"b\",\"label\":\"乙日\"}]"
+   }
+  ],
+  "entities": [],
+  "facts": [],
+  "episodes": []
+ },
+ "清單裡有物件（create_space），之後換回字串清單": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "示範故事",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"a\",\"b\",\"c\"]"
+   }
+  ],
+  "entities": [
+   {
+    "id": "e1",
+    "space": "nov",
+    "type": "person",
+    "name": "甲",
+    "summary": null,
+    "merged_into": null,
+    "name_hlc": "1770000002000-0000-A",
+    "summary_hlc": null,
+    "created_hlc": "1770000002000-0000-A"
+   }
+  ],
+  "facts": [
+   {
+    "id": "f1",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "b",
+    "valid_to": null,
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000003000-0000-A"
+   },
+   {
+    "id": "f2",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "a",
+    "valid_to": "c",
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000005000-0000-A"
+   }
+  ],
+  "episodes": []
+ },
+ "重複、空字串、數字、空值、巢狀陣列": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "示範故事",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"a\",\"b\",\"a\",\"\",7,null,[\"c\"],\"c\",\"b\"]"
+   }
+  ],
+  "entities": [
+   {
+    "id": "e1",
+    "space": "nov",
+    "type": "person",
+    "name": "甲",
+    "summary": null,
+    "merged_into": null,
+    "name_hlc": "1770000002000-0000-A",
+    "summary_hlc": null,
+    "created_hlc": "1770000002000-0000-A"
+   }
+  ],
+  "facts": [
+   {
+    "id": "f1",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "a",
+    "valid_to": "b",
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000003000-0000-A"
+   }
+  ],
+  "episodes": [
+   {
+    "id": "p1",
+    "space": "nov",
+    "at": "b",
+    "source": "示範",
+    "audience": "public",
+    "body": "甲出門",
+    "entity_ids_json": "[]",
+    "hlc": "1770000004000-0000-A"
+   }
+  ]
+ },
+ "set_chapters 寫在空間建立之前；不帶 chapters 的 set_chapters": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "示範故事",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"b\",\"a\"]"
+   }
+  ],
+  "entities": [],
+  "facts": [],
+  "episodes": []
+ },
+ "重送 create_space：不帶清單保留舊清單，帶清單整份換掉": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "改名二",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"c\",\"a\",\"a\"]"
+   }
+  ],
+  "entities": [
+   {
+    "id": "e1",
+    "space": "nov",
+    "type": "person",
+    "name": "甲",
+    "summary": null,
+    "merged_into": null,
+    "name_hlc": "1770000002000-0000-A",
+    "summary_hlc": null,
+    "created_hlc": "1770000002000-0000-A"
+   }
+  ],
+  "facts": [
+   {
+    "id": "f1",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "a",
+    "valid_to": null,
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000003000-0000-A"
+   }
+  ],
+  "episodes": []
+ },
+ "日期軸的空間也帶清單；清單可以整份換掉": {
+  "spaces": [
+   {
+    "id": "soc",
+    "name": "社群",
+    "kind": "social",
+    "time_axis": "date",
+    "chapters_json": "[\"b\",{\"id\":\"z\"}]"
+   }
+  ],
+  "entities": [
+   {
+    "id": "e1",
+    "space": "soc",
+    "type": "person",
+    "name": "甲",
+    "summary": null,
+    "merged_into": null,
+    "name_hlc": "1770000002000-0000-A",
+    "summary_hlc": null,
+    "created_hlc": "1770000002000-0000-A"
+   }
+  ],
+  "facts": [
+   {
+    "id": "f1",
+    "space": "soc",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "2026-01-01",
+    "valid_to": null,
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000003000-0000-A"
+   }
+  ],
+  "episodes": []
+ },
+ "加長、改順序、拿掉沒被引用的點；兩台交錯": {
+  "spaces": [
+   {
+    "id": "nov",
+    "name": "示範故事",
+    "kind": "story",
+    "time_axis": "chapter",
+    "chapters_json": "[\"e\",\"x\",\"b\",\"a\"]"
+   }
+  ],
+  "entities": [
+   {
+    "id": "e1",
+    "space": "nov",
+    "type": "person",
+    "name": "甲",
+    "summary": null,
+    "merged_into": null,
+    "name_hlc": "1770000002000-0000-A",
+    "summary_hlc": null,
+    "created_hlc": "1770000002000-0000-A"
+   }
+  ],
+  "facts": [
+   {
+    "id": "f1",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "a",
+    "valid_to": "b",
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000003000-0000-A"
+   },
+   {
+    "id": "f2",
+    "space": "nov",
+    "subject_id": "e1",
+    "predicate": "住在",
+    "object_entity": null,
+    "object_text": "城裡",
+    "object_fact": null,
+    "valid_from": "e",
+    "valid_to": null,
+    "audience": "public",
+    "source_episode": null,
+    "confidence": 1,
+    "author": null,
+    "superseded_by": null,
+    "hlc": "1770000006000-0000-A"
+   }
+  ],
+  "episodes": []
+ }
+}

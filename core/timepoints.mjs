@@ -7,6 +7,7 @@
 // 整份清單：刪掉該空間所有節點，第 i 項掛在第 i-1 項的節點底下。
 // 插入：在錨點目前所在的節點底下建新節點。移除：節點標 vacated、id 清空。
 // 移動：舊節點標 vacated，在新錨點底下建新節點（鍵取這筆移動操作），label 帶過去。
+//   move_time_point 帶 fromNode（寫入當下該點所在的節點）；套用時對不上就是另一台移過它，擱置。
 // 每次變動後把有序的 id 陣列寫回 spaces.chapters_json，現有只讀這一欄的程式照常運作。
 //
 // 寫入量：插入、移除、移動各只動一到兩列節點，其他點的列不動；另外重寫 spaces 的一列（chapters_json 這份快取）。
@@ -20,6 +21,9 @@ for (const t of ['insert_time_point', 'update_time_point', 'move_time_point', 'r
 const hasObjectItem = (d) => Array.isArray(d?.chapters) && d.chapters.some((c) => c !== null && typeof c === 'object');
 V2_WHEN.set_chapters = hasObjectItem;
 V2_WHEN.create_space = hasObjectItem;
+
+// 物件形式的清單項目只在版本 2 的操作裡有意義；不帶 v 的舊操作一律照舊語意。
+const isV2 = (op) => op?.v === 2;
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
@@ -104,6 +108,24 @@ export const ORDER_CHECKS = [
   },
 ];
 
+// 給「寫入時間引用」的操作在套用層用（Task 6、7 的版本 2 操作；舊格式的 remember、log_episode、invalidate 不能加，
+// 會改變舊操作的重播結果）：章節軸的空間裡，引用的時間點不在清單，或區間的開始晚於結束，回傳說明；沒問題回 null。
+// 並行時另一台可能已經移除或移動了這個點，所以寫入前檢查過，套用時還要再查一次，有問題就 holdOp。
+//   points：這筆操作引用的時間點 id（空值略過）；intervals：[開始, 結束] 的陣列（任一端空值就略過）。
+export function timeRefProblem(db, space, { points = [], intervals = [] } = {}) {
+  const sp = get(db, 'SELECT * FROM spaces WHERE id = ?', nul(space));
+  if (!sp || sp.time_axis !== 'chapter') return null;
+  const rank = new Map(currentIds(db, sp).map((id, i) => [id, i]));
+  const blank = (v) => v == null || v === '';
+  for (const p of [...points, ...intervals.flat()]) {
+    if (!blank(p) && !rank.has(p)) return `引用的時間點不在清單裡：${p}`;
+  }
+  for (const [from, to] of intervals) {
+    if (!blank(from) && !blank(to) && rank.get(from) > rank.get(to)) return `開始的時間點（${from}）晚於結束的時間點（${to}）`;
+  }
+  return null;
+}
+
 // 依新的清單順序跑所有檢查，回傳第一個違規說明或 null。
 export function orderViolation(db, space, ids, pointId = null) {
   const rank = new Map(ids.map((id, i) => [id, i]));
@@ -179,15 +201,16 @@ function setLabel(db, op, node, label) {
 }
 
 // ---- 整份清單 ----
-// 清單的每一項：字串 s 視為 { id: s, label: s }；或 { id, label } 物件。
-// 舊程式（只檢查是不是陣列）寫得出重複、空字串、不是字串的項目：這種「不規則」清單只在全是舊形式時接受，
-// 節點只建第一次出現的合法 id，chapters_json 照舊逐字寫下（比較時取第一次出現的位置，結果與舊程式相同）。
-export function normalizeList(items) {
+// 清單的每一項：字串 s 視為 { id: s, label: s }；版本 2 的操作另外可以用 { id, label } 物件。
+// objects 為 false（不帶 v 的舊操作）：物件不當成時間點。舊程式（只檢查是不是陣列）寫得出重複、空字串、
+//   不是字串的項目（含物件）；這種「不規則」清單照舊語意處理：節點只建第一次出現的非空字串，
+//   chapters_json 照舊逐字寫下（比較時取第一次出現的位置，結果與舊程式相同）。
+// objects 為 true（版本 2 的操作）：清單必須規則，有重複或不合法的項目就丟錯（資料有誤，整筆略過）。
+export function normalizeList(items, { objects = false } = {}) {
   if (!Array.isArray(items)) throw new Error('章節清單要是陣列');
   const points = [];
   const seen = new Set();
   let regular = true;
-  let hasObject = false;
   for (const c of items) {
     let id;
     let label;
@@ -195,8 +218,7 @@ export function normalizeList(items) {
     if (typeof c === 'string') {
       id = c;
       label = c;
-    } else if (c !== null && typeof c === 'object' && !Array.isArray(c)) {
-      hasObject = true;
+    } else if (objects && c !== null && typeof c === 'object' && !Array.isArray(c)) {
       if (typeof c.id !== 'string' || c.id === '') throw new Error(`時間點的 id 要是非空字串：${JSON.stringify(c)}`);
       if (c.label != null && typeof c.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(c)}`);
       id = c.id;
@@ -213,13 +235,13 @@ export function normalizeList(items) {
     seen.add(id);
     points.push({ id, label, explicit });
   }
-  if (!regular && hasObject) throw new Error('時間點清單有重複或不是字串的項目');
+  if (!regular && objects) throw new Error('時間點清單有重複或不合法的項目');
   return { points, regular };
 }
 
 // 整份覆寫：刪掉該空間所有節點，照清單重建，寫回 chapters_json。
 export function seedList(db, op, items) {
-  const { points, regular } = normalizeList(items);
+  const { points, regular } = normalizeList(items, { objects: isV2(op) });
   const space = nul(op.space);
   run(db, 'DELETE FROM time_points WHERE space IS ?', space);
   let prev = null;
@@ -237,7 +259,7 @@ export function seedList(db, op, items) {
 export function applyList(db, op, items) {
   const space = nul(op.space);
   const sp = get(db, 'SELECT * FROM spaces WHERE id IS ?', space);
-  const { points, regular } = normalizeList(items);
+  const { points, regular } = normalizeList(items, { objects: isV2(op) });
   if (!sp?.tp_incremental) {
     if (sp?.time_axis === 'chapter') {
       const keep = new Set(points.map((p) => p.id));
@@ -373,10 +395,11 @@ function moveTimePoint(db, op, opts = {}) {
   if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要移動的時間點不存在：${id}`);
-  // from 是寫入當下它的錨點；對不上表示另一台已經移過它。作者選了改採後到者時跳過這項檢查。
-  if (!opts.retry && (d.from ?? null) !== node.after_id) {
+  // fromNode 是寫入當下這個點所在的節點。每次移動都會換節點，所以對不上就表示另一台已經移過它
+  // （移走又移回原位、原地移動也算，只比錨點 id 分不出來）。作者選了改採後到者時跳過這項檢查。
+  if (!opts.retry && d.fromNode !== node.node) {
     return holdOp(db, op, 'time_point_moved', node.c_op,
-      `時間點 ${id} 已經被移到 ${node.after_id ?? '最前'} 之後，跟這次移動寫入時看到的位置（${d.from ?? '最前'} 之後）不同`);
+      `時間點 ${id} 已經被另一筆操作移動過（現在在 ${node.after_id ?? '最前'} 之後），跟這次移動寫入時看到的位置不同`);
   }
   const next = relocate(db, op, sp, node, after);
   if (next === 'held') return next;

@@ -10,7 +10,7 @@ import { applyOp } from '../../core/apply.mjs';
 import { opVersion } from '../../core/registry.mjs';
 import { openStore } from '../../core/store.mjs';
 import { rankOf, cmpTime } from '../../core/time.mjs';
-import { orderedIds, pointRefs, REF_COUNTERS, ORDER_CHECKS } from '../../core/timepoints.mjs';
+import { orderedIds, pointRefs, timeRefProblem, REF_COUNTERS, ORDER_CHECKS } from '../../core/timepoints.mjs';
 import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
 
 const mkdirs = () => {
@@ -21,14 +21,16 @@ const mkdirs = () => {
 // baseOps 的變體：章節清單換成指定的清單（預設 ['a', 'b']）。
 const ab = (chapters = ['a', 'b']) => {
   const ops = baseOps();
-  ops[0] = mkOp('create_space', { ...ops[0].data, chapters }, 1);
+  ops[0] = mkOp('create_space', { ...ops[0].data, chapters }, 1, chapters.some((c) => typeof c !== 'string') ? { v: 2 } : {});
   return ops;
 };
 const ins = (id, after, k, dev = 'A') => mkOp('insert_time_point', { id, label: id, after }, k, { dev, v: 2 });
-const mv = (id, after, from, k, dev = 'A') => mkOp('move_time_point', { id, after, from }, k, { dev, v: 2 });
+// fromNode：寫入當下這個點所在的節點。清單裡原有的點是 `op-A-0001:<序號>`，插入或移動產生的是 `<那筆操作的 id>:0`。
+const mv = (id, after, fromNode, k, dev = 'A') => mkOp('move_time_point', { id, after, fromNode }, k, { dev, v: 2 });
+const seedNode = (i) => `op-A-0001:${i}`;
 const rm = (id, k, dev = 'A') => mkOp('remove_time_point', { id }, k, { dev, v: 2 });
 const up = (id, label, k, dev = 'A') => mkOp('update_time_point', { id, label }, k, { dev, v: 2 });
-const sc = (chapters, k, dev = 'A') => mkOp('set_chapters', { chapters }, k, { dev });
+const sc = (chapters, k, dev = 'A') => mkOp('set_chapters', { chapters }, k, chapters.some((c) => typeof c !== 'string') ? { dev, v: 2 } : { dev });
 const fact = (factId, validFrom, validTo, k, dev = 'A') => mkOp('remember',
   { factId, subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom, ...(validTo ? { validTo } : {}), audience: 'public' }, k, { dev });
 const pick = (id, choice, k) => mkOp('resolve_conflict', { conflictId: id, choice }, k, { v: 2 });
@@ -99,7 +101,7 @@ test('Review Focus 2：錨點被移除後才到的插入', () => {
 });
 
 test('兩台各自移動同一點：後到者擱置；改採後到者就照它移', () => {
-  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'a', 20, 'A'), mv('x', null, 'a', 20, 'B')];
+  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'op-A-0010:0', 20, 'A'), mv('x', null, 'op-A-0010:0', 20, 'B')];
   for (const late of [[ops.at(-1).id], [ops.at(-2).id], []]) {
     const d = assertThreeWay(ops, { late });
     assert.deepEqual(list(d), ['a', 'b', 'x']);
@@ -114,20 +116,62 @@ test('兩台各自移動同一點：後到者擱置；改採後到者就照它�
   assert.deepEqual(list(d3), ['a', 'b', 'x']);
 });
 
+// 審查給的兩組序列：只比錨點 id 會漏掉，比節點才擋得住。
+test('一台把點移走又移回原位，另一台從原位移走：後到者擱置（比的是節點，不是錨點）', () => {
+  const start = ab(['a', 'x', 'b', 'c']);
+  const m1 = mv('x', 'b', seedNode(1), 10, 'A');
+  const m2 = mv('x', 'a', `${m1.id}:0`, 11, 'A');
+  const m3 = mv('x', 'c', seedNode(1), 12, 'B'); // B 還看著共同起點
+  const ops = [...start, m1, m2, m3];
+  for (const late of [[m3.id], [m1.id, m2.id], [m2.id]]) {
+    const d = assertThreeWay(ops, { late });
+    assert.deepEqual(list(d), ['a', 'x', 'b', 'c']);
+    assert.deepEqual(kinds(d), [['time_point_moved', 'pending']]);
+    assert.equal(d.conflicts[0].held_op, m3.id);
+    assert.equal(d.conflicts[0].against, m2.id);
+  }
+  assert.deepEqual(list(assertThreeWay([...ops, pick(m3.id, 'take_second', 30)])), ['a', 'b', 'c', 'x']);
+});
+
+test('一台原地移動（目的地等於現況），另一台並行移動同一點：後到者擱置', () => {
+  const m1 = mv('x', 'a', seedNode(1), 10, 'A'); // 原地移動；Store 不會寫出這種操作，別的寫入者可能會
+  const m2 = mv('x', 'c', seedNode(1), 11, 'B');
+  const ops = [...ab(['a', 'x', 'b', 'c']), m1, m2];
+  for (const late of [[m2.id], [m1.id]]) {
+    const d = assertThreeWay(ops, { late });
+    assert.deepEqual(list(d), ['a', 'x', 'b', 'c']);
+    assert.deepEqual(kinds(d), [['time_point_moved', 'pending']]);
+    assert.equal(d.conflicts[0].against, m1.id);
+  }
+});
+
+// 待作者確認的產品行為：改採後到者時，新節點用的是被擱置那筆操作的排序鍵，不是解決當下。
+// 所以它排在「錨點底下比它晚插入的點」之後，不一定緊貼錨點。這裡把現行規則的結果固定下來。
+test('回歸：改採後到者的移動，位置照被擱置那筆操作的排序鍵（[a, b, c, y, x]）', () => {
+  const m1 = mv('x', 'b', seedNode(1), 10, 'A');
+  const m2 = mv('x', 'c', seedNode(1), 11, 'B'); // 擱置
+  const ops = [...ab(['a', 'x', 'b', 'c']), m1, m2, ins('y', 'c', 12), pick(m2.id, 'take_second', 13)];
+  for (const late of [[m2.id], [ops.at(-1).id], []]) {
+    const d = assertThreeWay(ops, { late });
+    assert.deepEqual(list(d), ['a', 'b', 'c', 'y', 'x']);
+    assert.deepEqual(kinds(d), [['time_point_moved', 'resolved']]);
+  }
+});
+
 test('兩台把同一點移到同一個位置：仍擱置後到者（保守做法），清單只移一次', () => {
-  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'a', 20, 'A'), mv('x', 'b', 'a', 20, 'B')];
+  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'op-A-0010:0', 20, 'A'), mv('x', 'b', 'op-A-0010:0', 20, 'B')];
   const d = assertThreeWay(ops, { late: [ops.at(-2).id] });
   assert.deepEqual(list(d), ['a', 'b', 'x']);
   assert.deepEqual(kinds(d), [['time_point_moved', 'pending']]);
 });
 
 test('移動會讓事實的生效點晚於失效點：擱置', () => {
-  const ops = [...ab(['a', 'b', 'c']), fact('f1', 'b', 'c', 10), mv('c', 'a', 'b', 20, 'B')];
+  const ops = [...ab(['a', 'b', 'c']), fact('f1', 'b', 'c', 10), mv('c', 'a', seedNode(2), 20, 'B')];
   const d = assertThreeWay(ops, { late: [ops.at(-2).id] });
   assert.deepEqual(list(d), ['a', 'b', 'c']);
   assert.deepEqual(kinds(d), [['time_point_violation', 'pending']]);
   // 不違規的移動照常生效：把 a 移到最後，b、c 的先後沒變
-  const ok = assertThreeWay([...ab(['a', 'b', 'c']), fact('f1', 'b', 'c', 10), mv('a', 'c', null, 20)]);
+  const ok = assertThreeWay([...ab(['a', 'b', 'c']), fact('f1', 'b', 'c', 10), mv('a', 'c', seedNode(0), 20)]);
   assert.deepEqual(list(ok), ['b', 'c', 'a']);
   assert.deepEqual(ok.conflicts, []);
 });
@@ -194,8 +238,17 @@ test('Store：before 換算、已被引用不能移除、未知錨點，都在�
   s.insertTimePoint('s1', { id: 'y', after: null });
   s.removeTimePoint('s1', 'c');
   assert.deepEqual(s.listTimePoints('s1').map((p) => p.id), ['y', 'a', 'w', 'x', 'b']);
-  const mvOp = s.oplog.readAll().find((o) => o.type === 'move_time_point');
-  assert.deepEqual(mvOp.data, { id: 'w', after: 'a', from: null });
+  const all = s.oplog.readAll();
+  const mvOp = all.find((o) => o.type === 'move_time_point');
+  const insW = all.find((o) => o.type === 'insert_time_point' && o.data.id === 'w');
+  assert.deepEqual(mvOp.data, { id: 'w', after: 'a', fromNode: `${insW.id}:0` });
+  // 原地移動（目的地就是現在的位置）：不做事、不寫操作
+  const n2 = all.length;
+  s.moveTimePoint('s1', 'w', { after: 'a' });
+  s.moveTimePoint('s1', 'w', { before: 'x' });
+  s.moveTimePoint('s1', 'y', { after: null });
+  assert.equal(s.oplog.readAll().length, n2);
+  assert.deepEqual(s.listTimePoints('s1').map((p) => p.id), ['y', 'a', 'w', 'x', 'b']);
   s.close();
 });
 
@@ -213,7 +266,7 @@ test('Store：日期軸的空間不能用時間點操作；listSpaces 的欄位�
 
 // ---- 兩台裝置並行的其他情境 ----
 test('一台移動、一台移除同一個點：移除先到則移動擱置；移動先到則移除照常生效', () => {
-  const a = [...ab(), ins('x', 'a', 10), rm('x', 20, 'A'), mv('x', 'b', 'a', 21, 'B')];
+  const a = [...ab(), ins('x', 'a', 10), rm('x', 20, 'A'), mv('x', 'b', 'op-A-0010:0', 21, 'B')];
   for (const late of [[a.at(-1).id], [a.at(-2).id]]) {
     const d = assertThreeWay(a, { late });
     assert.deepEqual(list(d), ['a', 'b']);
@@ -222,7 +275,7 @@ test('一台移動、一台移除同一個點：移除先到則移動擱置；�
   }
   // 改採後到者也救不回來（點已經不在）：維持待決定
   assert.deepEqual(kinds(assertThreeWay([...a, pick(a.at(-1).id, 'take_second', 30)])), [['time_point_violation', 'pending']]);
-  const b = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'a', 20, 'A'), rm('x', 21, 'B')];
+  const b = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'op-A-0010:0', 20, 'A'), rm('x', 21, 'B')];
   for (const late of [[b.at(-1).id], [b.at(-2).id]]) {
     const d = assertThreeWay(b, { late });
     assert.deepEqual(list(d), ['a', 'b']);
@@ -313,19 +366,19 @@ test('移除或移動一個點，插在它後面的點留在原位', () => {
   const base = [...ab(), ins('x', 'a', 10), ins('y', 'x', 11), ins('z', 'y', 12)];
   assert.deepEqual(list(assertThreeWay(base)), ['a', 'x', 'y', 'z', 'b']);
   assert.deepEqual(list(assertThreeWay([...base, rm('x', 20)])), ['a', 'y', 'z', 'b']);
-  assert.deepEqual(list(assertThreeWay([...base, mv('y', 'b', 'x', 20)])), ['a', 'x', 'z', 'b', 'y']);
+  assert.deepEqual(list(assertThreeWay([...base, mv('y', 'b', 'op-A-0011:0', 20)])), ['a', 'x', 'z', 'b', 'y']);
   // 移走之後再插在原錨點後面、移除後用同一個 id 重新插入，都照規則
-  assert.deepEqual(list(assertThreeWay([...base, mv('y', 'b', 'x', 20), ins('w', 'x', 21), rm('z', 22), ins('z', null, 23)])),
+  assert.deepEqual(list(assertThreeWay([...base, mv('y', 'b', 'op-A-0011:0', 20), ins('w', 'x', 21), rm('z', 22), ins('z', null, 23)])),
     ['z', 'a', 'x', 'w', 'b', 'y']);
   // 一個點移到「原本插在自己後面的點」之後
-  assert.deepEqual(list(assertThreeWay([...base, mv('x', 'z', 'a', 20)])), ['a', 'y', 'z', 'x', 'b']);
+  assert.deepEqual(list(assertThreeWay([...base, mv('x', 'z', 'op-A-0010:0', 20)])), ['a', 'y', 'z', 'x', 'b']);
 });
 
 test('錨點被另一台移走：插入跟著操作排序走，兩台結果相同、不擱置', () => {
-  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'a', 20, 'A'), ins('y', 'x', 20, 'B')];
+  const ops = [...ab(), ins('x', 'a', 10), mv('x', 'b', 'op-A-0010:0', 20, 'A'), ins('y', 'x', 20, 'B')];
   // 移動排在前：y 跟著 x 的新位置
   for (const late of [[ops.at(-1).id], [ops.at(-2).id]]) assert.deepEqual(list(assertThreeWay(ops, { late })), ['a', 'b', 'x', 'y']);
-  const rev = [...ab(), ins('x', 'a', 10), ins('y', 'x', 20, 'A'), mv('x', 'b', 'a', 20, 'B')];
+  const rev = [...ab(), ins('x', 'a', 10), ins('y', 'x', 20, 'A'), mv('x', 'b', 'op-A-0010:0', 20, 'B')];
   // 插入排在前：y 留在 x 原本的位置
   for (const late of [[rev.at(-1).id], [rev.at(-2).id]]) assert.deepEqual(list(assertThreeWay(rev, { late })), ['a', 'y', 'b', 'x']);
 });
@@ -344,6 +397,20 @@ test('沒用過增量操作：set_chapters 照舊整份覆寫（可改順序、�
   assert.equal(opVersion('set_chapters', { chapters: ['a', { id: 'b', label: '乙日' }] }), 2);
   assert.equal(opVersion('create_space', { name: 'n', kind: 'story', timeAxis: 'chapter', chapters: [{ id: 'a' }] }), 2);
   for (const t of ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point']) assert.equal(opVersion(t, {}), 2);
+});
+
+test('不帶 v 的舊操作，清單裡的物件不當成時間點：chapters_json 逐字照舊；帶 v: 2 才是 { id, label }', () => {
+  const db = openDb(':memory:');
+  applyOp(db, mkOp('create_space', { name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['a', 'b'] }, 1));
+  applyOp(db, mkOp('set_chapters', { chapters: ['a', { id: 'b', label: '乙日' }] }, 2));
+  assert.equal(db.prepare('SELECT chapters_json FROM spaces').get().chapters_json, '["a",{"id":"b","label":"乙日"}]');
+  assert.deepEqual(orderedIds(db, 's1'), ['a']);
+  applyOp(db, mkOp('set_chapters', { chapters: ['a', { id: 'b', label: '乙日' }] }, 3, { v: 2 }));
+  assert.equal(db.prepare('SELECT chapters_json FROM spaces').get().chapters_json, '["a","b"]');
+  assert.deepEqual(orderedIds(db, 's1'), ['a', 'b']);
+  db.close();
+  const d = assertThreeWay([mkOp('create_space', { name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['a', { id: 'b', label: '乙日' }] }, 1)]);
+  assert.equal(d.spaces[0].chapters_json, '["a",{"id":"b","label":"乙日"}]');
 });
 
 test('舊程式寫得出來的不規則清單（重複、空字串）：chapters_json 逐字照舊，比較仍取第一次出現的位置', () => {
@@ -400,6 +467,36 @@ test('日期軸或不存在的空間收到時間點操作：資料有誤，略�
   assert.ok(warn.mock.callCount() >= 2);
 });
 
+// ---- 引用排在移除或移動之後（這一輪不修，留給 Task 6、7）----
+test('timeRefProblem：引用的點不在清單、或區間倒置，回傳說明；日期軸與空值不管', () => {
+  const db = openDb(':memory:');
+  for (const o of [...ab(['a', 'b', 'c']), ins('x', 'a', 10), rm('b', 11),
+    mkOp('create_space', { name: '社群', kind: 'social', timeAxis: 'date' }, 12, { space: 'soc' })]) applyOp(db, o);
+  assert.equal(timeRefProblem(db, 's1', { points: ['a', 'x', null, ''], intervals: [['a', 'c'], ['x', 'x'], ['a', null]] }), null);
+  assert.match(timeRefProblem(db, 's1', { points: ['b'] }), /不在清單裡：b/);
+  assert.match(timeRefProblem(db, 's1', { intervals: [['a', 'b']] }), /不在清單裡：b/);
+  assert.match(timeRefProblem(db, 's1', { intervals: [['c', 'x']] }), /晚於/);
+  assert.equal(timeRefProblem(db, 'soc', { points: ['2026-01-01'], intervals: [['2026-02-01', '2026-01-01']] }), null);
+  assert.equal(timeRefProblem(db, 'nope', { points: ['a'] }), null);
+  db.close();
+});
+
+// 缺口：一台移除（或移動）時間點，另一台並行寫了引用它的事實，而且排在後面。
+// 舊格式的 remember、log_episode、invalidate 在套用層不檢查時間，改它們會動到舊操作的重播結果，所以這一輪不修。
+// 等 Task 6（引用種類，版本 2 的 remember）與 Task 7（版本 2 的 supersede、事件表）：
+// 版本 2 的引用操作在套用層呼叫 timeRefProblem，有問題就 holdOp（種類 time_point_violation）。那時把 skip 拿掉。
+test('版本 2 的引用操作：引用的點已被另一台移除、或移動後區間倒置，擱置成衝突', { skip: '等 Task 6、7：版本 2 的引用操作在套用層檢查時間引用' }, () => {
+  const v2fact = (factId, validFrom, validTo, k, dev) => mkOp('remember',
+    { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom, validTo, audience: 'public' }, k, { dev, v: 2 });
+  const gone = [...ab(['a', 'x', 'b', 'c']), rm('x', 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+  const d1 = assertThreeWay(gone, { late: [gone.at(-2).id] });
+  assert.deepEqual(kinds(d1), [['time_point_violation', 'pending']]);
+  assert.deepEqual(d1.facts, []);
+  const moved = [...ab(['a', 'x', 'b', 'c']), mv('x', 'c', seedNode(1), 10, 'A'), v2fact('f1', 'x', 'b', 11, 'B')];
+  const d2 = assertThreeWay(moved, { late: [moved.at(-2).id] });
+  assert.deepEqual(kinds(d2), [['time_point_violation', 'pending']]);
+});
+
 // ---- 登記表與排名 ----
 test('REF_COUNTERS、ORDER_CHECKS 可以往裡加；pointRefs 是各計數的總和', () => {
   const db = openDb(':memory:');
@@ -417,7 +514,7 @@ test('REF_COUNTERS、ORDER_CHECKS 可以往裡加；pointRefs 是各計數的總
     applyOp(db, rm('c', 20));
     assert.equal(db.prepare('SELECT kind FROM conflicts').get().kind, 'time_point_violation');
     ORDER_CHECKS.push(veto);
-    applyOp(db, mv('c', null, 'b', 21));
+    applyOp(db, mv('c', null, seedNode(2), 21));
     assert.deepEqual(db.prepare('SELECT detail FROM conflicts WHERE id = ?').get('op-A-0021').detail, '示範：一律不准移動');
     assert.deepEqual(orderedIds(db, 's1'), ['a', 'b', 'c']);
   } finally {
@@ -474,7 +571,7 @@ test('一萬個時間點：插入一個點只寫固定幾列，不重排其他�
   assert.ok(Number.isFinite(acc));
   // 移除與移動同樣只動固定幾列
   const c1 = db.prepare('SELECT total_changes() AS n').get().n;
-  applyOp(db, mv('w1', 'p9000', 'p5000', 4));
+  applyOp(db, mv('w1', 'p9000', 'op-A-0003:0', 4));
   applyOp(db, rm('w0', 5));
   assert.ok(db.prepare('SELECT total_changes() AS n').get().n - c1 <= 9);
   assert.deepEqual(JSON.parse(db.prepare('SELECT chapters_json FROM spaces').get().chapters_json), orderedIds(db, 's1'));
