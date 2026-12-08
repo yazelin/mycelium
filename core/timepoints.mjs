@@ -364,9 +364,15 @@ export const LIST_INTERVALS = [
   ['facts', 'valid_from', 'valid_to', '事實'],
   ['units', 'time_from', 'time_to', '敘事單位'],
 ];
+// 另外登記的整份清單檢查：(db, space, was, now) => 說明或 null（was、now 是舊、新清單的 id → 排名）。7b 的事件先後登記在這裡（events.mjs）。
+export const LIST_CHECKS = [];
 export function newlyInverted(db, space, oldIds, newIds) {
   const was = new Map(oldIds.map((id, i) => [id, i]));
   const now = new Map(newIds.map((id, i) => [id, i]));
+  for (const check of LIST_CHECKS) {
+    const bad = check(db, space, was, now);
+    if (bad) return bad;
+  }
   for (const [table, from, to, noun] of LIST_INTERVALS) {
     const rows = all(db, `SELECT id, ${from} AS a, ${to} AS b FROM ${table} WHERE space = ? AND ${from} != '' AND ${to} != '' ORDER BY id`, space);
     for (const f of rows) {

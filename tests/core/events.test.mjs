@@ -411,3 +411,71 @@ test('決議後重播：晚到一筆更早的取代，擋住的對象換了；�
     assert.equal(d.conflicts.find((c) => c.id === 'op-A-0020').status, 'pending', choice);
   }
 });
+
+// ---- 時間點的引用計數與先後檢查（7b 設計補充第 7 點）----
+test('版本 2 事件引用的時間點不能移除；版本 1 事件不算（版本 1 的整份清單照舊能拿掉它）', (t) => {
+  quiet(t);
+  const g = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', audience: 'public', object: { kind: 'text', text: '城裡' },
+    validFrom: 't1', validFromGen: seedNode('t1') }, 10, { v: 2 });
+  const end = (at, k) => mkOp('invalidate', { factId: 'g0', factGen: 'op-A-0010', at, atGen: seedNode(at) }, k, { v: 2 });
+  const rm = mkOp('remove_time_point', { id: 't7', fromNode: seedNode('t7') }, 30, { v: 2 });
+  // t7 只被第一筆失效事件引用（之後 t5 的失效讓快取變成 t5）
+  let d = assertThreeWay([...baseOps(), g, end('t7', 20), end('t5', 21), rm]);
+  assert.deepEqual(kinds(d), [['op-A-0030', 'time_point_violation', 'pending']]);
+  assert.ok(JSON.parse(d.spaces[0].chapters_json).includes('t7'));
+  // 版本 1：同樣的局面，版本 1 的整份清單拿掉 t7 照舊生效
+  const v1inv = (at, k) => mkOp('invalidate', { factId: 'f0', at }, k);
+  const list = mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't4', 't5', 't6', 't8', 't9', 't10'] }, 30);
+  d = assertThreeWay([...baseOps(), f0, v1inv('t7', 20), v1inv('t5', 21), list]);
+  assert.equal(d.conflicts.length, 0);
+  assert.ok(!JSON.parse(d.spaces[0].chapters_json).includes('t7'));
+  // Store：被版本 2 事件引用的點拒絕移除
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't1' }).factId;
+  s.invalidate('s1', f, 't7');
+  s.invalidate('s1', f, 't5');
+  assert.throws(() => s.removeTimePoint('s1', 't7'), /已被引用/);
+  s.close();
+});
+
+test('移動時間點、版本 2 的整份清單：讓生效中的事件早於事實的開始、或讓某條事實最早的終止換成另一筆，一律擱置或拒絕', (t) => {
+  quiet(t);
+  const g = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', audience: 'public', object: { kind: 'text', text: '城裡' },
+    validFrom: 't2', validFromGen: seedNode('t2') }, 10, { v: 2 });
+  const end = (at, k) => mkOp('invalidate', { factId: 'g0', factGen: 'op-A-0010', at, atGen: seedNode(at) }, k, { v: 2 });
+  const base = [...baseOps(), g, end('t7', 20), end('t5', 21)];
+  const mv = (after, k) => mkOp('move_time_point', { id: 't7', after, fromNode: seedNode('t7') }, k, { dev: 'B', v: 2 });
+  // t7 移到 t0 之後：失效事件早於事實的開始（t2）
+  let d = assertThreeWay([...base, mv('t0', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_point_violation', 'pending']]);
+  assert.match(d.conflicts[0].detail, /早於事實 g0 的開始/);
+  // t7 移到 t3 之後：最早的終止會從 t5 換成 t7
+  d = assertThreeWay([...base, mv('t3', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_point_violation', 'pending']]);
+  assert.match(d.conflicts[0].detail, /最早的終止/);
+  // t7 移到 t9 之後：先後關係不變，照常移動
+  d = assertThreeWay([...base, mv('t9', 30)]);
+  assert.equal(d.conflicts.length, 0);
+  assert.deepEqual(cacheProblems(d), []);
+  // 版本 2 的整份清單把 t7 換到 t3 之後：擱置
+  const list = mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't3', 't7', 't4', 't5', 't6', 't8', 't9', 't10'] }, 30, { dev: 'B', v: 2 });
+  d = assertThreeWay([...base, list]);
+  assert.deepEqual(kinds(d), [['op-B-0030', 'time_list_overwrite', 'pending']]);
+  // Store 寫入前就拒絕
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2' }).factId;
+  s.invalidate('s1', f, 't7');
+  s.invalidate('s1', f, 't5');
+  assert.throws(() => s.moveTimePoint('s1', 't7', { after: 't3' }), /最早的終止/);
+  assert.throws(() => s.setChapters('s1', ['t0', 't1', 't2', 't3', 't7', 't4', 't5', 't6', 't8', 't9', 't10']), /最早的終止/);
+  s.moveTimePoint('s1', 't7', { after: 't9' });
+  s.close();
+});
+
+test('回歸（性質測試種子 20261221）：只有版本 1 事件的事實不受事件的先後檢查影響，移動照 7a 的結果', () => {
+  const g = mkOp('remember', { factId: 'g1', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 't5', validTo: 't5', audience: 'public' }, 10);
+  const iv = mkOp('invalidate', { factId: 'g1', at: 't1' }, 11);
+  const mv = mkOp('move_time_point', { id: 't1', after: 't5', fromNode: seedNode('t1') }, 30, { dev: 'B', v: 2 });
+  const d = assertThreeWay([...baseOps(), g, iv, mv]);
+  assert.equal(d.conflicts.length, 0);
+});

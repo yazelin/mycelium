@@ -11,6 +11,7 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
 import { nul, V2_TYPES, HELD_TARGET, TIME_REF_OPS, RESOLVERS } from './registry.mjs';
+import { REF_COUNTERS, ORDER_CHECKS, LIST_CHECKS } from './timepoints.mjs';
 
 // 版本 2 的 supersede：新操作類型（Store 寫 v: 2；舊程式遇到不認得的類型會停下）。at、新事實的 validTo 引用時間點。
 V2_TYPES.add('supersede');
@@ -187,3 +188,51 @@ RESOLVERS.double_supersede = (db, row, choice) => {
   }
   return false;
 };
+
+// ---- 時間點的引用計數與先後檢查（7b 設計補充第 7 點）----
+// 版本 2 的事件（active、held）引用的時間點不能移除。版本 1 的事件不算：版本 1 的整份清單拿掉點的結果要跟以前一樣；
+// 版本 1 生效中的終止已經在 facts.valid_to 裡被算到。
+REF_COUNTERS.push((db, space, id) => get(db,
+  "SELECT COUNT(*) AS n FROM fact_events WHERE space = ? AND at = ? AND src = 'v2' AND status IN ('active', 'held')", space, id).n);
+
+// 換成新的排名之後，事件的先後會不會出問題（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）：
+//   生效中的事件（active、route 為空的 end／supersede）排到事實的開始之前；或某條事實「最早的終止」換成另一筆（主線快取會跟事件不一致）。
+// 舊排名下本來就早於開始的不算（較早的程式寫的）。pointId：只看跟這個點有關的事實。回說明或 null。
+// 只看有版本 2 事件（src = 'v2'，任何狀態）的事實：只有版本 1 事件的事實照 7a 的規則（facts.valid_to 的先後檢查），
+// 版本 1 在沒有衝突紀錄時重播結果不變（性質測試的對照模型不認得事件）。
+const HAS_V2 = "EXISTS (SELECT 1 FROM fact_events v WHERE v.fact_id = facts.id AND v.src = 'v2')";
+export function eventOrderProblem(db, space, was, now, pointId = null) {
+  const facts = pointId == null
+    ? all(db, `SELECT * FROM facts WHERE space = ? AND ${HAS_V2} AND (id IN (SELECT fact_id FROM fact_events WHERE space = ? AND status = 'active'
+        AND kind IN ('end', 'supersede')) OR (own_valid_to IS NOT NULL AND own_valid_to != '')) ORDER BY id`, space, space)
+    : all(db, `SELECT * FROM facts WHERE space = ? AND ${HAS_V2} AND (valid_from = ? OR own_valid_to = ? OR id IN (SELECT fact_id FROM fact_events
+        WHERE space = ? AND at = ? AND status = 'active' AND kind IN ('end', 'supersede'))) ORDER BY id`, space, pointId, pointId, space, pointId);
+  for (const f of facts) {
+    const terms = activeTerms(db, f.id);
+    if (!terms.length) continue;
+    if (!blank(f.valid_from)) {
+      for (const e of terms) {
+        const [a, b] = [now.get(f.valid_from), now.get(e.at)];
+        if (a === undefined || b === undefined || b >= a) continue;
+        const [x, y] = [was.get(f.valid_from), was.get(e.at)];
+        if (x !== undefined && y !== undefined && y < x) continue;
+        return `事件 ${e.id} 的時間點（${e.at}）會早於事實 ${f.id} 的開始（${f.valid_from}）`;
+      }
+    }
+    const pick = (rank) => {
+      const c = cacheOfTerms(terms, f, rank);
+      return c.id;
+    };
+    const [before, after] = [pick(was), pick(now)];
+    if (before !== after) return `事實 ${f.id} 最早的終止會從 ${before} 換成 ${after}（主線快取會跟事件不一致）`;
+  }
+  return null;
+}
+function cacheOfTerms(terms, fact, rank) {
+  const xs = terms.map((e) => ({ id: e.id, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
+  if (!blank(fact.own_valid_to)) xs.push({ id: `自帶的結束 ${fact.own_valid_to}`, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
+  xs.sort((a, b) => cmpKey(a.key, b.key));
+  return xs[0];
+}
+ORDER_CHECKS.push((db, space, rank, pointId) => eventOrderProblem(db, space, rankFor(db, space) ?? new Map(), rank, pointId));
+LIST_CHECKS.push((db, space, was, now) => eventOrderProblem(db, space, was, now));
