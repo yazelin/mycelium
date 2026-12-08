@@ -6,6 +6,10 @@ const AUD_READ = "audiences 必填。公開場合只給 ['public']；跟某人�
 const PUBLIC_ONLY = '人物名稱、摘要與合併視為公開資訊，只能根據公開資訊寫。私下得知的事（含「某兩人是同一人」）請用 remember 記成 audience 為 person:<對象> 的事實，不要寫進摘要、也不要合併。';
 const NARROW = '較私下的資訊不能改動較公開的事實：只有寫入範圍與舊事實相同，或寫入範圍是 public，才能取代（supersedes）或讓它失效。';
 const AUD_WRITE = "可見範圍標籤：'public'、'person:<人物 id>'、'group:<名稱>'、'role:<名稱>'。";
+const CANON = "canon 是出處等級（只用在小說空間；社交空間給了會被拒絕）：'source' 原作明文、'derived' 從明文推算、'proposed' AI 補的、作者還沒看（預設）。作者拍板的 decided 不能用這裡寫。";
+const WORK_W = '作品範圍：作品的單位 id（可省；省略表示各作品共用）。只屬於某部作品（例如續作）的設定才給。';
+const WORK_R = '作品的單位 id（可省）：給了只回這部作品（含它的前作鏈）範圍內的事實，續作的更正會蓋過原作的說法。';
+const SOURCE_REF = { type: 'object', description: '出處位置（可省）：{ path, locator, quote_len, quote_hash, context_hash }' };
 
 const S = { type: 'string' };
 const space = { type: 'string', description: '空間 id（必填）' };
@@ -44,7 +48,8 @@ export const TOOLS = [
       predicate: S, objectEntity: S, objectText: S, objectFact: S,
       object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
       validFrom: { ...S, description: '從什麼時候起成立（必填；主詞是敘事單位時可省）' }, validTo: S,
-      audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S } },
+      audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S },
+      canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF },
     ['space', 'predicate', 'audience', 'author']),
     run: (st, a) => {
       // 主詞與 validFrom 的必填規則跟以前相同；只有主詞是敘事單位時 validFrom 可省（「某一章揭露某事」沒有故事時間）
@@ -70,9 +75,30 @@ export const TOOLS = [
     inputSchema: obj({ space, oldFactId: S, at: { ...S, description: '從什麼時候起被取代（必填）' }, predicate: S, subjectId: S,
       subject: { type: 'object', description: '新事實的主詞引用（跟 subjectId 擇一，可省）' },
       objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
-      validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S },
+      validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S,
+      canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF },
     ['space', 'oldFactId', 'at', 'audience', 'author']),
     run: (st, a) => st.supersede(a.space, a.oldFactId, a),
+  },
+  {
+    name: 'correct',
+    description: `更正一條事實：同一個時間點的另一種說法（設定本身寫錯或改寫，不是世界在之後改變；之後的改變用 supersede）。`
+      + `fact 是新事實（格式同 remember 的欄位，沒給的主詞、謂詞、受詞、可見範圍沿用舊事實，開始一律沿用舊事實）；省略 fact 是只撤回舊事實。`
+      + `work 給了表示只在那部作品（例如續作）的範圍內更正，原作照舊。小說空間裡這次的等級不能低於舊事實（例如 proposed 不能更正 source），會被拒絕並附上舊事實。`
+      + `回傳 affected：客體鏈（三層內）引用到舊事實的事實，之後查詢時會標 needs_review，請逐條確認。${CANON}${NARROW}`,
+    inputSchema: obj({ space, oldFactId: S, reason: { ...S, description: '為什麼更正（必填）' },
+      fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
+      work: { ...S, description: '這次更正的作品範圍（可省；省略表示不分作品）' },
+      canon: { ...S, description: `只撤回（不給 fact）時這次的等級。${CANON}` },
+      audience: { ...S, description: `這次根據的資訊來自哪個可見範圍，預設 'public'。${AUD_WRITE}` } },
+    ['space', 'oldFactId', 'reason']),
+    run: (st, a) => st.correct(a.space, a.oldFactId, a),
+  },
+  {
+    name: 'affected_facts',
+    description: `列出目前待審閱的事實 id：它們的受詞（三層內）引用了已被更正的事實。${AUD_READ}`,
+    inputSchema: obj({ space, work: { ...S, description: WORK_R }, audiences }, ['space', 'audiences']),
+    run: (st, a) => st.affectedFacts(a.space, a),
   },
   {
     name: 'list_events',
@@ -203,38 +229,39 @@ export const TOOLS = [
   },
   {
     name: 'get_unit',
-    description: `取得單一敘事單位（作品、卷、章、場）：它的欄位、在場者（附名稱）、掛在它上面的事實（主詞或受詞是這個單位，例如這一章揭露了什麼、哪些伏筆埋在這裡或要在這裡收）。at 省略時只列還沒失效的事實。work：給了就只在這個單位屬於那部作品時回傳。找不到回 null。${AUD_READ}`,
-    inputSchema: obj({ space, unitId: S, at: S, audiences, work: { ...S, description: '作品的單位 id（可省）' } }, ['space', 'unitId', 'audiences']),
+    description: `取得單一敘事單位（作品、卷、章、場）：它的欄位、在場者（附名稱）、掛在它上面的事實（主詞或受詞是這個單位，例如這一章揭露了什麼、哪些伏筆埋在這裡或要在這裡收）。at 省略時只列還沒失效的事實。work：給了就只在這個單位屬於那部作品時回傳，事實也只回那部作品範圍內的。找不到回 null。${AUD_READ}`,
+    inputSchema: obj({ space, unitId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
     run: (st, a) => st.getUnit(a.space, a.unitId, a),
   },
   {
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要。${AUD_READ}`,
-    inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' } }, ['space', 'audiences']),
+    inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
+      work: { ...S, description: WORK_R } }, ['space', 'audiences']),
     run: (st, a) => st.recall(a.space, a),
   },
   {
     name: 'get_entity',
     description: `取得單一人物的完整資料（別名、事實、關係）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, at: S, audiences }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.getEntity(a.space, a.entityId, a),
   },
   {
     name: 'search',
     description: `全文搜尋人物、別名、事實與片段。${AUD_READ}`,
-    inputSchema: obj({ space, query: S, audiences, limit: { type: 'integer' } }, ['space', 'query', 'audiences']),
+    inputSchema: obj({ space, query: S, audiences, limit: { type: 'integer' }, work: { ...S, description: WORK_R } }, ['space', 'query', 'audiences']),
     run: (st, a) => st.search(a.space, a.query, a),
   },
   {
     name: 'timeline',
     description: `依故事時間（valid_from）排列事實，可限定某個人物（主詞或受詞是他）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, audiences }, ['space', 'audiences']),
+    inputSchema: obj({ space, entityId: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
     run: (st, a) => st.timeline(a.space, a),
   },
   {
     name: 'neighbors',
     description: `列出與某人物有關係的其他人物（可指定跳數）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, hops: { type: 'integer' }, at: S, audiences }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.neighbors(a.space, a.entityId, a),
   },
   {

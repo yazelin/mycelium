@@ -43,7 +43,7 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_spaces',
+  assert.deepEqual(names, ['add_alias', 'affected_facts', 'correct', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_spaces',
     'list_time_points', 'list_units', 'log_episode', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
     'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'supersede', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
@@ -77,7 +77,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 30);
+  assert.equal(out[1].result.tools.length, 32);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -343,4 +343,57 @@ test('list_conflicts 沒有衝突時回空陣列；resolve_conflict 找不到衝
   assert.equal(out[4].result.isError, true); // 沒帶 audiences
   assert.match(out[4].result.content[0].text, /audiences|可見範圍/);
   assert.equal(store.oplog.readAll().some((o) => o.type === 'resolve_conflict'), false);
+});
+
+// ---- Task 8：correct、affected_facts；remember、supersede 的 canon、work、sourceRef；讀取工具的 work ----
+test('correct 與 affected_facts：更正回傳受影響的事實；affected_facts 不帶 audiences 回 isError；讀取工具帶 work 只看那部作品', async () => {
+  const r = mkTmp('mcp-');
+  const st = openStore({ dbPath: path.join(r, 'm.db'), opsDir: path.join(r, 'ops') });
+  st.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
+  const a = st.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const b = st.upsertEntity('demo', { type: 'person', name: '乙某' }).entityId;
+  const w = st.createUnit('demo', { kind: 'work', title: '原作' });
+  const w2 = st.createUnit('demo', { kind: 'work', title: '續作', basedOn: w });
+  // 對同一個 Store 依序開 MCP 連線送幾行，收回回應
+  const rpc = async (lines) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let buf = '';
+    output.on('data', (d) => { buf += d; });
+    const done = runMcp(st, { input, output });
+    for (const l of lines) input.write(JSON.stringify(l) + '\n');
+    input.end();
+    await done;
+    return buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  };
+  const text = (x) => x.result.content[0].text;
+  const [r0] = await rpc([call(1, 'remember', { space: 'demo', subjectId: a, predicate: '持有', objectText: '鑰匙', validFrom: '一', audience: 'public', author: 't', canon: 'source', work: w })]);
+  const f = JSON.parse(text(r0)).factId;
+  assert.deepEqual({ ...st.db.prepare('SELECT canon, work FROM facts WHERE id = ?').get(f) }, { canon: 'source', work: w });
+  const g = st.remember('demo', { subjectId: b, predicate: '知道', object: { kind: 'fact', id: f }, audience: 'public', author: 't' }).factId;
+  const res = await rpc([
+    call(1, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', work: w2, fact: { objectText: '令牌' } }),
+    call(2, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', work: w2, fact: { objectText: '令牌', canon: 'source' } }),
+    call(3, 'affected_facts', { space: 'demo' }),
+    call(4, 'affected_facts', { space: 'demo', audiences: ['public'], work: w2 }),
+    call(5, 'recall', { space: 'demo', names: ['甲某'], audiences: ['public'], work: w }),
+    call(6, 'recall', { space: 'demo', names: ['甲某'], audiences: ['public'], work: w2 }),
+    call(7, 'get_entity', { space: 'demo', entityId: b, audiences: ['public'], work: w2 }),
+    call(8, 'remember', { space: 'demo', subjectId: a, predicate: '是', objectText: '工匠', validFrom: '一', audience: 'public', author: 't', canon: 'decided' }),
+    call(9, 'correct', { space: 'demo', oldFactId: f, fact: { objectText: '令牌' } }),
+  ]);
+  assert.equal(res[0].result.isError, true);
+  assert.match(text(res[0]), /等級/);
+  assert.deepEqual(JSON.parse(text(res[1])).affected, [g]);
+  assert.equal(res[2].result.isError, true);
+  assert.deepEqual(JSON.parse(text(res[3])), [g]);
+  assert.ok(JSON.parse(text(res[4])).text.includes('鑰匙') && !JSON.parse(text(res[4])).text.includes('令牌'));
+  assert.ok(JSON.parse(text(res[5])).text.includes('令牌') && !JSON.parse(text(res[5])).text.includes('鑰匙'));
+  // 乙知道的那條事實引用了被（續作範圍）更正的鑰匙：查續作時標待審閱
+  assert.equal(JSON.parse(text(res[6])).activeFacts.find((x) => x.id === g).needs_review, true);
+  assert.equal(res[7].result.isError, true);
+  assert.match(text(res[7]), /定案要用 decide/);
+  assert.equal(res[8].result.isError, true);
+  assert.match(text(res[8]), /缺少必填參數：reason/);
+  st.close();
 });
