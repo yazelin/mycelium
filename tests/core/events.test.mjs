@@ -833,13 +833,12 @@ test('第三輪 5：listConflicts 要帶 audiences；相關事實全看不到的
   assert.deepEqual(allIds[0].facts, ['private-old', 'private-first', 'private-second']);
   assert.match(allIds[0].detail, /private-old/);
   const pubView = s.listConflicts('s1', { audiences: ['public'] });
-  assert.deepEqual(pubView.map((c) => c.conflictId), ['op-B-0023', 'op-C-0040']);
+  // 第四輪 2：非全部範圍只拿固定樣板；沒有相關事實的衝突（整份清單）不列
+  assert.equal(pubView.length, 1);
   const j = JSON.stringify(pubView);
-  for (const secret of ['private-', 'pb', 'p-range']) assert.ok(!j.includes(secret), `公開範圍看得到 ${secret}：${j}`);
+  for (const secret of ['private-', 'pb', 'p-range', 'op-']) assert.ok(!j.includes(secret), `公開範圍看得到 ${secret}：${j}`);
   assert.deepEqual(pubView[0].facts, ['f0', 'pa']);
   assert.equal(pubView[0].hiddenFacts, 1);
-  assert.match(pubView[0].detail, /（看不到的事實）/);
-  assert.match(pubView[1].detail, /（看不到的事實）/);
   s.close();
 });
 
@@ -883,6 +882,39 @@ test('第四輪 1：決議時才發現的依賴（別的空間的私下事實引
   const pub = vis(s, ['public']);
   assert.equal(pub.length, 1);
   assert.equal(pub[0].hiddenFacts, 1);
+  assert.ok(!JSON.stringify(pub).includes('private-dependency'), JSON.stringify(pub));
+  s.close();
+});
+
+// ---- 第四輪 2：不是全部範圍的呼叫者只拿結構化欄位產生的固定樣板 ----
+test('第四輪 2：私下的先到者、公開的後到者競爭取代：公開範圍拿不到說明自由文字、against、操作 id、事件 id；作者本人照舊看全部', () => {
+  const old = mkOp('remember', { factId: 'private-old', subjectId: 'e1', predicate: '住在', objectText: '密室', validFrom: 't0', audience: PV }, 10);
+  const mk = (factId, at, k, dev, aud) => mkOp('supersede', { oldFactId: 'private-old', oldFactGen: 'op-A-0010', at, atGen: seedNode(at), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', objectText: factId, audience: aud } }, k, { dev, v: 2 });
+  const s = storeWithOps([...baseOps(), old, mk('private-first', 't2', 20, 'A', PV), mk('public-second', 't3', 21, 'B', 'public')]);
+  const author = vis(s, ['public', PV]);
+  assert.deepEqual([author[0].conflictId, author[0].against], ['op-B-0021', 'op-A-0020']);
+  assert.match(author[0].detail, /private-old/);
+  const pub = vis(s, ['public']);
+  assert.equal(pub.length, 1);
+  assert.deepEqual(Object.keys(pub[0]).sort(), ['detail', 'facts', 'hiddenFacts', 'kind', 'resolution', 'status']);
+  assert.deepEqual([pub[0].facts, pub[0].hiddenFacts], [['public-second'], 2]);
+  const j = JSON.stringify(pub);
+  for (const secret of ['private-', 'op-', ':s0']) assert.ok(!j.includes(secret), `公開範圍看得到 ${secret}：${j}`);
+  assert.match(pub[0].detail, /public-second/);
+  s.close();
+});
+
+test('第四輪 2：決議時寫進說明的別的空間私下依賴，公開範圍的說明裡沒有它；沒有相關事實的衝突（時間點類）只對全部範圍列', () => {
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1'] }, 30, { space: 's2' });
+  const dep = mkOp('remember', { factId: 'private-dependency', subjectId: 'e1', predicate: '記得', objectFact: 'fa', audience: PV }, 31, { space: 's2' });
+  const clash = [mkOp('insert_time_point', { id: 'tx', after: 't1', afterGen: seedNode('t1') }, 50, { v: 2 }),
+    mkOp('insert_time_point', { id: 'tx', after: 't2', afterGen: seedNode('t2') }, 51, { dev: 'B', v: 2 })];
+  const s = storeWithOps([...baseOps(), f0, sup('fa', '山上', 't2', 20), sup('fb', '船上', 't3', 21, 'B'), s2, dep, pick('op-B-0021', 'take_second', 40), ...clash]);
+  const author = vis(s, ['public', PV]);
+  assert.ok(author.some((c) => c.kind === 'time_point_clash'), JSON.stringify(author));
+  const pub = vis(s, ['public']);
+  assert.deepEqual(pub.map((c) => c.kind), ['double_supersede']);
   assert.ok(!JSON.stringify(pub).includes('private-dependency'), JSON.stringify(pub));
   s.close();
 });
