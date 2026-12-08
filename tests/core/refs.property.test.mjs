@@ -345,7 +345,9 @@ function stepCheck({ ops, seen, invalid }) {
     assert.ok(known, `${op.id} 生效了，但寫它的裝置沒看過時間點 ${id} 目前這次擺放（${last.needs.join('、')}）`);
   };
   // 這筆 remember 寫出了事實：內容與每個引用的身分。saw 為 null 表示是作者選了改採後到者才生效的。
-  const checkApplied = (op, saw, before, olds) => {
+  // viaDouble：作者對 double_supersede 選了改採後到者（7b 第二輪 I4）。這時取代的效果由決議決定（撤下先到者、或接在它後面），
+  // 不照「還沒失效才改」的舊語意；快取與事件一致由 events.property.test.mjs 的 cacheProblems 檢查，這裡只查身分。
+  const checkApplied = (op, saw, before, olds, viaDouble = false) => {
     const d = op.data;
     const row = one('SELECT * FROM live_facts WHERE id = ?', d.factId);
     assert.deepEqual([row.predicate, row.audience, row.author, row.confidence, row.source_episode, row.superseded_by],
@@ -359,6 +361,7 @@ function stepCheck({ ops, seen, invalid }) {
       if (saw) assert.ok(saw.has(eff.id) || !seen.has(eff.id), `${op.id} 生效了，但寫它的裝置沒看過寫出事實 ${oldId} 的那筆操作`);
       const was = olds.get(oldId);
       const now = one('SELECT valid_to, superseded_by FROM live_facts WHERE id = ?', oldId);
+      if (viaDouble) return;
       if (was.valid_to == null || was.valid_to === '') {
         stats.supersedeEffects++;
         assert.deepEqual([now.valid_to, now.superseded_by], [d.validFrom ?? null, d.factId], `${op.id} 生效了，被取代的 ${oldId} 卻沒有照它寫的結束`);
@@ -563,7 +566,11 @@ function stepCheck({ ops, seen, invalid }) {
       // 作者選了改採後到者，被擱置的 remember 生效
       if (held?.type === 'remember' && !heldFactExisted && one('SELECT 1 AS x FROM live_facts WHERE id = ?', held.data.factId)) {
         assert.ok(!declined.has(held.id), `${held.id} 被決定不採用，卻因為較早的改採後到者而生效`);
-        if (held.v === 2) { stats.viaResolve++; checkApplied(byId.get(held.id), null, before, factsBefore); }
+        if (held.v === 2) {
+          stats.viaResolve++;
+          const kind = one('SELECT kind FROM conflicts WHERE id = ?', held.id)?.kind;
+          checkApplied(byId.get(held.id), null, before, factsBefore, kind === 'double_supersede');
+        }
         else factMaker.set(held.data.factId, byId.get(held.id));
       }
       // 被決定不採用的操作：不得生效，而且留著衝突紀錄
