@@ -558,3 +558,17 @@ test('查詢的第二道防線：superseded_by 指向不生效的事實時清成
   assert.ok(j.includes('"f0"') && !j.includes('"fb"'), j);
   s.close();
 });
+
+test('refreshCache 的規則（直接改資料庫造出正常路徑碰不到的組合）：自帶的結束較早就勝；同一個時間點事件優先', async () => {
+  const { refreshCache } = await import('../../core/events.mjs');
+  const s = storeWithOps([...baseOps(), f0, sup('fa', '山上', 't5', 20, 'A')]);
+  const db = s.db;
+  const vt = () => db.prepare("SELECT valid_to, superseded_by FROM facts WHERE id = 'f0'").get();
+  db.prepare("UPDATE facts SET own_valid_to = 't3' WHERE id = 'f0'").run();
+  refreshCache(db, 'f0');
+  assert.deepEqual({ ...vt() }, { valid_to: 't3', superseded_by: null });
+  db.prepare("UPDATE facts SET own_valid_to = 't5' WHERE id = 'f0'").run();
+  refreshCache(db, 'f0');
+  assert.deepEqual({ ...vt() }, { valid_to: 't5', superseded_by: 'fa' });
+  s.close();
+});
