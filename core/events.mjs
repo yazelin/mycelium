@@ -67,13 +67,22 @@ export function cmpAt(rank, a, b) {
 const TERMS = `SELECT * FROM fact_events WHERE fact_id = ? AND status = 'active' AND (route IS NULL OR route = '')
   AND kind IN ('end', 'supersede') AND at IS NOT NULL AND at != '' ORDER BY hlc, id`;
 export const activeTerms = (db, factId) => all(db, TERMS, factId);
+// 這條事實生效中的取代事件，不論有沒有時間（第二輪 I1：舊格式的 remember 不給 validFrom 時，取代事件的 at 是空的，
+// 舊程式的 UPDATE 照樣把 superseded_by 指過去；「已有生效的取代」要算到它）。依寫入先後。
+const SUPS = `SELECT * FROM fact_events WHERE fact_id = ? AND status = 'active' AND (route IS NULL OR route = '')
+  AND kind = 'supersede' ORDER BY hlc, id`;
+export const activeSupersedes = (db, factId) => all(db, SUPS, factId);
 
 // 由事件算出這條事實的主線快取：{ at, by }（沒有任何終止是兩個 null）。平手時事件優先（再依 hlc、id），own_valid_to 要更早才用它。
 export function cacheOf(db, fact, rank = rankFor(db, fact.space)) {
   const terms = activeTerms(db, fact.id).map((e) => ({ at: e.at, by: e.by_fact ?? null, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
   if (!blank(fact.own_valid_to)) terms.push({ at: fact.own_valid_to, by: null, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
   terms.sort((a, b) => cmpKey(a.key, b.key));
-  return terms[0] ?? { at: null, by: null };
+  if (terms.length) return terms[0];
+  // 沒有任何有時間的終止：沒有時間的生效取代（舊格式）讓 superseded_by 指向它的新事實，valid_to 留空
+  // 版本 1 允許同一條事實被好幾筆沒有時間的取代各改一次（valid_to 一直是空的），UPDATE 留下的是最後一筆
+  const undated = activeSupersedes(db, fact.id).filter((e) => blank(e.at)).at(-1);
+  return { at: null, by: undated?.by_fact ?? null };
 }
 
 // 重算一條事實的主線快取。只有版本 2 的 supersede 與決議會呼叫（版本 1 的路徑照舊程式的 UPDATE）。
@@ -104,7 +113,7 @@ export function endedAt(db, fact, at, rank = rankFor(db, fact.space)) {
 // except：重查時不算的事件 id（決議時先到的那筆已經撤下）。
 export function supersedeBlocker(db, fact, at, { except = null } = {}) {
   if (fact.status !== 'active') return fact.held_by ?? fact.id;
-  const sup = activeTerms(db, fact.id).find((e) => e.kind === 'supersede' && e.id !== except);
+  const sup = activeSupersedes(db, fact.id).find((e) => e.id !== except);
   if (sup) return sup.id;
   return endedAt(db, fact, at);
 }

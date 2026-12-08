@@ -1,7 +1,8 @@
 // 主線快取跟事件表一致的檢查（Task 7b，計畫 Task 7「7b 設計補充」第 7 點）。測試自己從事件算，不呼叫實作的 refreshCache。
 // 輸入是 dumpDb 的傾印（facts、fact_events、spaces）。回傳問題清單（空陣列表示一致）。
 //   valid_to：等於「active、route 為空的 end、supersede 事件的 at，加上 own_valid_to」裡最早的一個（平手時事件優先，事件之間依 hlc、id）。
-//   superseded_by：等於那一個的 by_fact（own_valid_to 是 null）。例外：事實有 active 的 end 事件時，invalidate 的 UPDATE 是
+//   superseded_by：等於那一個的 by_fact（own_valid_to 是 null）；沒有任何有時間的終止時，等於沒有時間的生效取代的 by_fact。
+//   每條事實最多一筆生效的取代事件（不論有沒有時間）；例外是全是版本 1 的事件（舊程式的語意）。例外：事實有 active 的 end 事件時，invalidate 的 UPDATE 是
 //     COALESCE(by, superseded_by)（舊程式的語意），superseded_by 可以是 null 或任一筆 active 事件的 by_fact。
 // skipSpaces：不檢查的空間（版本 1 的整份清單換序過的，舊語意允許快取跟事件的最早者不同）。
 const blank = (v) => v == null || v === '';
@@ -31,7 +32,12 @@ export function expectedCache(fact, events, rank) {
     .map((e) => ({ at: e.at, by: e.by_fact ?? null, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
   if (!blank(fact.own_valid_to)) terms.push({ at: fact.own_valid_to, by: null, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
   terms.sort((a, b) => cmpKey(a.key, b.key));
-  return terms[0] ?? { at: null, by: null };
+  if (terms.length) return terms[0];
+  // 沒有任何有時間的終止：沒有時間的生效取代（舊格式的 remember 不給 validFrom）讓 superseded_by 指向它的新事實
+  // 版本 1 允許好幾筆沒有時間的取代各改一次（valid_to 一直是空的），舊程式的 UPDATE 留下最後一筆（依 hlc、id）
+  const undated = events.filter((e) => e.fact_id === fact.id && e.status === 'active' && blank(e.route) && e.kind === 'supersede' && blank(e.at))
+    .sort((a, b) => cmpKey([a.hlc ?? '', a.id], [b.hlc ?? '', b.id])).at(-1);
+  return { at: null, by: undated?.by_fact ?? null };
 }
 
 // skipV1Only：只有版本 1 事件的事實不檢查（時間點被移動過時，版本 1 的快取照 7a 留在 UPDATE 寫的值，不隨清單重算）。
@@ -43,6 +49,10 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
   for (const f of d.facts) {
     if (skip.has(f.space)) continue;
     if (skipV1Only && !v2.has(f.id)) continue;
+    // 每條事實最多一筆生效的取代（不論有沒有時間；第二輪 I1）
+    const sups = d.fact_events.filter((e) => e.fact_id === f.id && e.status === 'active' && blank(e.route) && e.kind === 'supersede');
+    // 例外：全是版本 1 的事件時（舊程式允許沒有時間的取代之後再被取代），不算
+    if (sups.length > 1 && sups.some((e) => e.src === 'v2')) out.push(`${f.id}：有兩筆以上生效的取代（${sups.map((e) => e.id).join('、')}）`);
     const rank = rankIn(spaces.get(f.space));
     const want = expectedCache(f, d.fact_events, rank);
     const have = blank(f.valid_to) ? null : f.valid_to;

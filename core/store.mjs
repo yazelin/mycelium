@@ -11,7 +11,7 @@ import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
-import { rankFor, cmpAt, activeTerms, endedAt } from './events.mjs';
+import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt } from './events.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED } from './units.mjs';
 
@@ -927,7 +927,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (old.valid_from != null && old.valid_from !== '' && !(cmpAt(rank, old.valid_from, at) < 0)) {
         throw new Error(`取代的時間點（${at}）要晚於事實的開始（${old.valid_from}）`);
       }
-      const prev = activeTerms(db, old.id).find((e) => e.kind === 'supersede');
+      const prev = activeSupersedes(db, old.id)[0]; // 不論有沒有時間（第二輪 I1）
       if (prev) throw new Error(`這條事實已經被 ${prev.by_fact} 取代，請改取代那一條`);
       if (endedAt(db, old, at, rank) !== null) throw new Error(`這條事實在 ${at} 已經不成立`);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');

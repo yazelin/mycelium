@@ -153,7 +153,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 7：cross_space_ref 由「別的空間有同 id 的寫入被擱置」造成時，衝突紀錄的 against 指向那筆衝突（以前是 null）。
 // 8：事件表（7b）：版本 1、2 的取代與失效加寫事件；版本 2 的 supersede；refFact 與只憑 id 的引用擋 status = held 的事實；
 //    時間點的引用計數與先後檢查加入事件。
-export const REPLAY_REV = 8;
+// 9：7b 第二輪：「已有生效的取代」含沒有時間的取代；涉及版本 2 事件的事實，own_valid_to 也算時間點的引用；
+//    版本 2 remember 的 supersedes 遇到已有生效的取代擱置成 double_supersede。
+export const REPLAY_REV = 9;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

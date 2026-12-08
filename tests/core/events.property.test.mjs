@@ -61,7 +61,9 @@ function gen(r) {
         : mkOp('invalidate', { factId: target, factGen: made.get(target), at, atGen: seedNode(at) }, k, { dev, v: 2 });
     } else if (roll < 60) {
       const id = `v${i}`;
-      op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', objectText: `舊處${i}`, validFrom: at, audience: 'public', supersedes: ['f0'] }, k, { dev });
+      // 第二輪 I1：有時不給 validFrom（舊格式允許），取代事件沒有時間
+      op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '住在', objectText: `舊處${i}`, ...(r.int(3) ? { validFrom: at } : {}), audience: 'public',
+        supersedes: [r.pick(['f0', ...[...made.keys()].filter((x) => x !== 'g0')])] }, k, { dev });
       made.set(id, op.id);
     } else if (roll < 72) {
       const id = `r${i}`;
@@ -100,9 +102,10 @@ function invariants(d, moved, where) {
     if (e.status === 'held') assert.ok(conflicts.has(e.op_id), `${where}held 的事件 ${e.id} 沒有衝突紀錄`);
   }
   // 每條事實最多一筆生效的取代事件
+  // （全是版本 1 的事件除外：舊程式允許沒有時間的取代之後再被取代）
   const sups = new Map();
-  for (const e of d.fact_events) if (e.status === 'active' && e.kind === 'supersede') sups.set(e.fact_id, (sups.get(e.fact_id) ?? 0) + 1);
-  for (const [id, n] of sups) assert.ok(n <= 1, `${where}事實 ${id} 有 ${n} 筆生效的取代事件`);
+  for (const e of d.fact_events) if (e.status === 'active' && e.kind === 'supersede') sups.set(e.fact_id, [...(sups.get(e.fact_id) ?? []), e]);
+  for (const [id, xs] of sups) assert.ok(xs.length <= 1 || xs.every((e) => e.src === 'v1'), `${where}事實 ${id} 有 ${xs.length} 筆生效的取代事件`);
 }
 
 test(`性質測試：${CASES} 組亂數事件序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏`, () => {

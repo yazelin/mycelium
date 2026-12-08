@@ -572,3 +572,38 @@ test('refreshCache 的規則（直接改資料庫造出正常路徑碰不到的�
   assert.deepEqual({ ...vt() }, { valid_to: 't5', superseded_by: 'fa' });
   s.close();
 });
+
+// ---- 第二輪 I1：沒有時間的取代（舊格式 remember 的 supersedes 不給 validFrom）也算「已有生效的取代」----
+const unitOps = () => [mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 6, { v: 2 }),
+  mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: 'op-A-0006', kind: '章', title: '一', ord: 'b' }, 7, { v: 2 })];
+test('第二輪 I1：沒有時間的生效取代之後，再取代同一條事實會擱置成 double_supersede（版本 1、版本 2 的 remember 各一）', () => {
+  const undatedV1 = mkOp('remember', { factId: 'fa', subjectId: 'e1', predicate: '住在', objectText: '山上', audience: 'public', supersedes: ['f0'] }, 15);
+  const undatedV2 = mkOp('remember', { factId: 'fa', subjectId: 'c', subjectKind: 'unit', subjectGen: 'op-A-0007', predicate: '揭露',
+    object: { kind: 'text', text: '山上' }, audience: 'public', supersedes: ['f0'], supersedesGen: ['op-A-0010'] }, 15, { v: 2 });
+  for (const [name, undated] of [['版本 1', undatedV1], ['版本 2', undatedV2]]) {
+    const { d } = assertEveryArrival([...baseOps(), ...unitOps(), f0], [undated, sup('fb', '船上', 't4', 21, 'B')]);
+    assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']], name);
+    assert.equal(d.conflicts[0].against, 'op-A-0015:s0', name);
+    assert.deepEqual([row(d, 'fb').status, row(d, 'f0').superseded_by, row(d, 'f0').valid_to], ['held', 'fa', null], name);
+    assert.deepEqual(cacheProblems(d), [], name);
+  }
+});
+
+test('第二輪 I1：cacheProblems 抓得到同一條事實有兩筆生效的取代（含沒有時間的那筆）', () => {
+  const d = assertThreeWay([...baseOps(), f0, mkOp('remember', { factId: 'fa', subjectId: 'e1', predicate: '住在', objectText: '山上', audience: 'public', supersedes: ['f0'] }, 15)]);
+  assert.deepEqual(cacheProblems(d), []);
+  const bad = JSON.parse(JSON.stringify(d));
+  bad.fact_events.push({ ...bad.fact_events.find((e) => e.kind === 'supersede'), id: 'x', at: 't4', by_fact: 'fb', src: 'v2' });
+  assert.ok(cacheProblems(bad).some((p) => /兩筆以上生效的取代/.test(p)), JSON.stringify(cacheProblems(bad)));
+});
+
+test('第二輪 I1：Store.supersede 遇到沒有時間的生效取代，拒絕並指向取代它的那條', () => {
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2' }).factId;
+  const w = s.createUnit('s1', { kind: 'work', title: '作品' });
+  const { factId: g } = s.remember('s1', { ...W, subject: { kind: 'unit', id: w }, predicate: '揭露', objectText: '其實住山上', supersedes: [f] });
+  const ev = s.db.prepare("SELECT at, status FROM fact_events WHERE fact_id = ? AND kind = 'supersede'").get(f);
+  assert.deepEqual({ ...ev }, { at: null, status: 'active' });
+  assert.throws(() => s.supersede('s1', f, { ...W, at: 't6', objectText: '船上' }), { message: new RegExp(`^這條事實已經被 ${g} 取代，請改取代那一條$`) });
+  s.close();
+});

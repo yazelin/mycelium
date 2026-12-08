@@ -560,7 +560,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    這幾條登記進上面第 2 點的決議限制表，`tests/core/resolution-limits.test.mjs` 釘住。
 7. **主線快取與三向一致**：
    - 版本 2 的 `supersede` 與決議處理函式改完事件就呼叫 `refreshCache`；`remember`（版本 1、2）與 `invalidate`（版本 1、2）照 7a 的 UPDATE，不呼叫 `refreshCache`。
-   - 快取一致的定義（`tests/core/helpers/events-check.mjs` 的 `cacheProblems`）：每條事實的 `valid_to` 等於「`active`、`route` 為空的 `end`、`supersede` 事件的 `at`，加上 `own_valid_to`」裡最早的一個；`superseded_by` 等於那一個的 `by_fact`（`own_valid_to` 是 null）。例外只有一種：事實有 `active` 的 `end` 事件時，`invalidate` 的 UPDATE 是 `COALESCE(by, superseded_by)`（舊程式的語意），`superseded_by` 可以是任一筆 `active` 事件的 `by_fact`。版本 1 的整份清單換序（舊程式寫的）可以讓快取跟事件的最早者不同，這種空間不檢查。
+   - 快取一致的定義（`tests/core/helpers/events-check.mjs` 的 `cacheProblems`）：每條事實的 `valid_to` 等於「`active`、`route` 為空的 `end`、`supersede` 事件的 `at`，加上 `own_valid_to`」裡最早的一個；`superseded_by` 等於那一個的 `by_fact`（`own_valid_to` 是 null）。沒有任何有時間的終止時，`superseded_by` 等於最後一筆沒有時間的生效取代的 `by_fact`（舊格式 `remember` 不給 `validFrom`，第二輪 I1）。每條事實最多一筆生效的取代事件，不論有沒有時間（全是版本 1 的事件除外：舊程式允許沒有時間的取代之後再被取代）。「已有生效的取代」的判斷（`supersedeBlocker`、`Store.supersede`）也不論有沒有時間。例外只有一種：事實有 `active` 的 `end` 事件時，`invalidate` 的 UPDATE 是 `COALESCE(by, superseded_by)`（舊程式的語意），`superseded_by` 可以是任一筆 `active` 事件的 `by_fact`。版本 1 的整份清單換序（舊程式寫的）可以讓快取跟事件的最早者不同，這種空間不檢查。
    - 時間點移動（`ORDER_CHECKS`）與版本 2 的整份清單（`newlyInverted` 另加的事件檢查）：會讓 `active` 的事件早於事實的 `valid_from`，或讓某條事實「最早的終止」換成另一筆，一律擱置或拒絕（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）。版本 1 的清單照舊。
    - `REF_COUNTERS` 加 `fact_events.at`，只算版本 2 的 `active`、`held` 事件：版本 1 的事件（含 `ignored`）不算，版本 1 的整份清單拿掉點的結果才跟以前一樣；版本 1 生效中的終止已經在 `facts.valid_to` 裡被算到。
    - 三向一致的驗收：`assertThreeWay` 的傾印含 `fact_events` 與 `facts` 的新欄位；每次套用後 `cacheProblems` 為空；各到達順序（`assertEveryArrival`）結果相同；決議後整份重播結果相同。
