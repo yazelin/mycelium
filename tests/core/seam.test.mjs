@@ -749,6 +749,38 @@ test('Store 入口拒絕：B 已同步 A 的移除重插，再改名、建立帶
   assert.deepEqual(a.listConflicts('s1'), []);
 });
 
+// ---- 第六輪 Minor：入口拒絕的做法要分上游待決與上游已結案（保留先到者是永久的，再決議做不到） ----
+test('Store 入口拒絕：before 指向的同 id 插入已被決定保留先到者：訊息說已結案、給改用別的點的做法；上游待決時才叫人去決定', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const xB = ins('x', 't5', 22, 'B');
+  const kept = pick(xB.id, 'keep_first', '0000000001050-0000-A');
+  const s = storeWith([...baseOps(), xA, xB, kept]);
+  const n = lines(s);
+  assert.throws(() => s.insertTimePoint('s1', { id: 'qq', before: 'x' }),
+    (e) => /已經結案/.test(e.message) && /永久不採用/.test(e.message) && /另一個點/.test(e.message) && !/正等作者決定/.test(e.message) && !/resolve_conflict/.test(e.message),
+    '上游已結案：不能叫作者再去決定');
+  assert.equal(lines(s), n);
+  // 照做法：改用別的點當位置，照常
+  s.insertTimePoint('s1', { id: 'qq', before: 't2' }); // x 排在 t0、t1 之間，before t1 會換算成 after x，所以用 t2
+  assert.equal(s.listTimePoints('s1').some((p) => p.id === 'qq'), true);
+  s.close();
+  // 對照：上游還在待決，叫作者先決定
+  const p2 = storeWith([...baseOps(), xA, xB]);
+  assert.throws(() => p2.insertTimePoint('s1', { id: 'qq', before: 'x' }), (e) => /正等作者決定/.test(e.message) && /resolve_conflict/.test(e.message));
+  p2.close();
+});
+
+test('連鎖擱置類衝突（*_ref_held、cross_space_ref）都有分上游狀態的入口指引', async () => {
+  const { HELD_ADVICE } = await import('../../core/store.mjs');
+  const dir = path.join(path.dirname(new URL(import.meta.url).pathname), '../../core');
+  const kinds = new Set();
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.mjs'))) {
+    for (const m of fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/'([a-z_]+_ref_held|cross_space_ref)'/g)) kinds.add(m[1]);
+  }
+  assert.ok(kinds.size >= 5);
+  assert.deepEqual([...kinds].filter((k) => !HELD_ADVICE[k]), []);
+});
+
 // ---- 第四輪 I4：轉換型引用（before、單位的 after）保留引用資訊，上游被擱置就連鎖擱置 ----
 test('insert／move 的 before 指向被擱置的插入：連鎖擱置（不能只看換算出來的 after）', () => {
   const xA = ins('x', 't0', 20, 'A');

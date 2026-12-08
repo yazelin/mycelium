@@ -240,18 +240,39 @@ export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces',
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
 // Store 入口拒絕時給作者的做法（第五輪 Minor）。鍵是套用層會擱置成的衝突種類。
+// 連鎖擱置類（引用的對象有一筆寫入被擱置）的做法要看上游那筆衝突的狀態（第六輪 Minor）：
+//   還在待決：先去決定再重寫；已結案（作者選了保留先到者，那筆永久不採用）：再決議做不到，這個 id 之後的引用一律有歧義，
+//   要改用別的對象或新的 id；上游不是衝突（同 id 被另一次建立過，引用寫的建立身分對不上）：確認現在的對象再重寫。
 const ENTRY_ADVICE = {
   time_point_reinserted: '這個時間點被移除後又以同一個 id 重插過，操作紀錄沒有因果資訊，認不出這台裝置看過重插。'
     + '改在做重插的那台裝置上寫這筆（那台排在重插之後寫的照常套用），或改用另一個 id 的時間點（insert_time_point 插一個新的點再引用它）',
-  time_point_ref_held: '引用的時間點有一筆插入正等作者決定。先用 list_conflicts 找到那筆、用 resolve_conflict 決定，再重新寫入',
-  unit_ref_held: '引用的敘事單位有一筆建立或移動正等作者決定，或同 id 被另一次建立過。先用 list_conflicts 處理那筆，再重新寫入',
-  fact_ref_held: '引用的事實有一筆寫入正等作者決定。先用 list_conflicts 處理那筆，再重新寫入',
-  merge_ref_held: '引用的合併正等作者決定。先用 list_conflicts 處理那筆，再重新寫入',
-  cross_space_ref: '引用的事實在別的空間，或別的空間有同 id 的事實正等作者決定。改引用這個空間裡的事實，或先處理別的空間那筆衝突',
   time_list_overwrite: '新的清單會讓現有事實或敘事單位的時間倒置，或少了已被引用的點。先改那些事實或單位的時間，或改用 insert_time_point、move_time_point 逐項調整',
   time_point_violation: '引用的時間點不在清單裡，或已被移動。先用 list_time_points 確認現在的清單再重新寫入',
   default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
 };
+// 連鎖擱置類：對象名稱、已結案時的替代做法
+export const HELD_ADVICE = {
+  time_point_ref_held: { what: '引用的時間點', alt: '改用另一個點當位置或時間（例如 before、after 指向別的點），或插一個新 id 的時間點再引用它' },
+  unit_ref_held: { what: '引用的敘事單位', alt: '改引用別的敘事單位，或建一個新 id 的單位再引用它' },
+  fact_ref_held: { what: '引用的事實或紀錄', alt: '改引用別的事實，或用新的 id 寫一筆事實再引用它' },
+  merge_ref_held: { what: '引用的合併', alt: '改用新的合併 id 重新合併' },
+  cross_space_ref: { what: '引用的事實', alt: '改引用這個空間裡別的事實，或用新的 id 寫一筆事實再引用它' },
+};
+function entryAdvice(db, c) {
+  const h = HELD_ADVICE[c?.kind];
+  if (!h) return ENTRY_ADVICE[c?.kind] ?? ENTRY_ADVICE.default;
+  const up = c.against ? db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(c.against) : null;
+  if (up?.status === 'pending') {
+    return `${h.what}有一筆寫入（衝突 ${c.against}）正等作者決定。先用 list_conflicts 找到那筆、用 resolve_conflict 決定，再重新寫入；`
+      + `若決定保留先到者，這個 id 會一直有歧義，到時要${h.alt}`;
+  }
+  if (up) {
+    return `${h.what}那筆寫入（衝突 ${c.against}）已經結案${up.resolution === 'keep_first' ? '：作者選了保留先到者，那筆永久不採用' : ''}，`
+      + `沒有可以再決定的項目；同一個 id 之後沒帶身分的引用一律認不出指哪一筆。${h.alt}`;
+  }
+  if (c.kind === 'cross_space_ref') return `${h.what}在別的空間，不能跨空間引用。${h.alt}`;
+  return `${h.what}跟寫的時候看到的不是同一筆（同一個 id 被另一次建立過）。先確認現在的對象再重新寫入，或${h.alt}`;
+}
 
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const { device, deviceName } = loadDevice(opsDir);
@@ -331,11 +352,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     db.exec('SAVEPOINT emit_op');
     try {
       if (applyOp(db, op) === 'held' && strict) {
-        const c = db.prepare('SELECT kind, detail FROM conflicts WHERE id = ?').get(op.id);
+        const c = db.prepare('SELECT kind, detail, against FROM conflicts WHERE id = ?').get(op.id);
         // 入口拒絕跟同步進來後擱置不同（第五輪 Minor）：這裡什麼都沒寫，待決清單沒有這筆可以「改採後到者」，訊息要講清楚怎麼辦
         throw new Error(`這次寫入跟現有資料衝突，沒有寫入（${c?.kind}）：${c?.detail ?? ''}。`
           + `（同步進來的操作碰到這種情況會擱置成待決衝突；這裡是本機寫入前就擋下）這筆沒有寫入操作紀錄，也沒有留下待決衝突，待決清單裡沒有它可以選。`
-          + `做法：${ENTRY_ADVICE[c?.kind] ?? ENTRY_ADVICE.default}`);
+          + `做法：${entryAdvice(db, c)}`);
       }
       oplog.append(op);
       db.exec('RELEASE emit_op');
