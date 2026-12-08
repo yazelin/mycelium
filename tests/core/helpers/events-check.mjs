@@ -5,6 +5,7 @@
 //   每條事實最多一筆生效的取代事件（不論有沒有時間）；例外是全是版本 1 的事件（舊程式的語意）。例外：事實有 active 的 end 事件時，invalidate 的 UPDATE 是
 //     COALESCE(by, superseded_by)（舊程式的語意），superseded_by 可以是 null 或任一筆 active 事件的 by_fact。
 //   Task 8：corrected_by 等於唯一一筆 work 為空、生效的更正事件；同一條事實、同一個 work 值最多一筆生效的更正。
+//   Task 8 第二輪 I3：同一條事實兩筆生效更正的範圍不能互相包含。
 //   Task 8 第二輪 C1：更正的新事實（生效的更正事件的 by_fact）另把被更正那條存下的 valid_to、superseded_by 當成一個終止（平手時排在事件之前）。
 // skipSpaces：不檢查的空間（版本 1 的整份清單換序過的，舊語意允許快取跟事件的最早者不同）。
 const blank = (v) => v == null || v === '';
@@ -58,6 +59,12 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
       if (id != null && status.has(id) && status.get(id) !== 'active') out.push(`生效的事件 ${e.id} 指向不生效的事實 ${id}`);
     }
   }
+  const basedOn = new Map((d.units ?? []).map((u) => [u.id, u.based_on ?? null]));
+  const chainOf = (w) => {
+    const out = [];
+    for (let cur = w; cur != null && basedOn.has(cur) && !out.includes(cur); cur = basedOn.get(cur)) out.push(cur);
+    return out;
+  };
   // Task 8：更正的主線快取。corrected_by 等於那條事實唯一一筆 work 為空、生效的更正事件的 id（沒有就是空）；
   // 同一條事實、同一個 work 值最多一筆生效的更正。這兩條不受 skipV1Only 影響（更正一律是版本 4）。
   for (const f of d.facts) {
@@ -66,6 +73,14 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
     const byWork = new Map();
     for (const e of cors) byWork.set(e.work ?? null, [...(byWork.get(e.work ?? null) ?? []), e.id]);
     for (const [w, ids] of byWork) if (ids.length > 1) out.push(`${f.id}：作品範圍 ${w} 有兩筆以上生效的更正（${ids.join('、')}）`);
+    // 第二輪 I3：兩筆生效更正的範圍互相包含（一筆不分作品，或一部作品的 based_on 鏈含另一部）
+    const works = [...byWork.keys()];
+    for (let i = 0; i < works.length; i++) {
+      for (let j = i + 1; j < works.length; j++) {
+        const [x, y] = [works[i], works[j]];
+        if (x == null || y == null || chainOf(x).includes(y) || chainOf(y).includes(x)) out.push(`${f.id}：生效的更正範圍互相包含（${x} 與 ${y}）`);
+      }
+    }
     const want = byWork.get(null)?.[0] ?? null;
     if ((f.corrected_by ?? null) !== want) out.push(`${f.id}：corrected_by 是 ${f.corrected_by ?? null}，事件算出來是 ${want}`);
   }

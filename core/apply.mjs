@@ -31,9 +31,9 @@ import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './regis
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
-import { addEvent, refreshCache, refreshHeirs, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
+import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, nestedCorrect, nestedDetail } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -316,7 +316,7 @@ function remember(db, op, opts = {}) {
       .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
     addEvent(db, { id: `${op.id}:s${si++}`, space: op.space, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
       status: r.changes > 0 ? 'active' : 'ignored', op });
-    if (r.changes > 0) refreshHeirs(db, oldId); // 更正它的新事實沿用終止（C1；沒有更正事件時什麼都不做）
+    if (r.changes > 0) afterUpdate(db, oldId); // 更正它的新事實沿用終止（C1；沒有更正事件時什麼都不做）
   }
   if (fresh) ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
@@ -375,7 +375,7 @@ function rememberV2(db, op, opts = {}) {
       .run(nul(d.validFrom), d.factId, oldId, sp.id);
     addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
       status: r.changes > 0 ? 'active' : 'ignored', op });
-    if (r.changes > 0) refreshHeirs(db, oldId);
+    if (r.changes > 0) afterUpdate(db, oldId);
   });
   return undefined;
 }
@@ -558,6 +558,10 @@ function correct(db, op, opts = {}) {
         fd.workGen = db.prepare('SELECT created_op FROM units WHERE id = ?').get(old.f.work)?.created_op;
       }
     }
+    // 審查 I3：新事實的作品要等於更正的範圍（不分作品時等於舊事實的作品）；不然某部作品的設定會整條消失或出現兩種說法
+    if (old.f && canonRulesOn(sp) && (fd.work ?? null) !== (d.work ?? old.f.work ?? null)) {
+      throw new Error(`更正的新事實的作品（${fd.work ?? '不分作品'}）要等於這次更正的範圍（${d.work ?? old.f.work ?? '不分作品'}）`);
+    }
     chk = factV2Check(db, sp, fd, opts);
     why ??= chk.why;
     const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(nf.factId);
@@ -572,6 +576,9 @@ function correct(db, op, opts = {}) {
     event('held');
     return hold(db, op, kind, against, detail);
   };
+  // 審查 I3：範圍互相包含的生效更正已經存在：整筆擱置成 corrected_target（不寫事實與事件；決議時整筆重套）
+  const nest = nestedCorrect(db, old.f.id, d.work ?? null, op.id);
+  if (nest) return hold(db, op, 'corrected_target', nest.id, nestedDetail(old.f.id, nest, d.work ?? null));
   const first = activeCorrect(db, old.f.id, d.work ?? null, op.id);
   if (first) {
     return heldAs('double_correct', first.id, `事實 ${old.f.id} 在${d.work == null ? '不分作品的範圍' : `作品 ${d.work} 的範圍`}已經被更正（事件 ${first.id}）；`
@@ -626,7 +633,7 @@ function invalidate(db, op, opts = {}) {
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?')
     .run(nul(d.at), nul(d.by), nul(d.factId));
   end('active');
-  refreshHeirs(db, d.factId);
+  afterUpdate(db, d.factId);
   return undefined;
 }
 
@@ -655,7 +662,7 @@ function invalidateV2(db, op, opts) {
   }
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?').run(d.at, nul(d.by), f.id);
   end('active');
-  refreshHeirs(db, f.id);
+  afterUpdate(db, f.id);
   return undefined;
 }
 

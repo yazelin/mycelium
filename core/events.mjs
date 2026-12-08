@@ -110,6 +110,13 @@ export function refreshCache(db, factId) {
   refreshHeirs(db, f.id);
 }
 
+// 版本 1、2 的 UPDATE（取代、失效）改了這條事實的快取之後呼叫：它自己是更正的新事實（有沿用的終止）就整個重算
+// （UPDATE 的 COALESCE 會留下沿用來的 superseded_by），否則只往下重算更正它的新事實。沒有更正事件時什麼都不做。
+export function afterUpdate(db, factId) {
+  if (inheritedTerm(db, { id: factId })) refreshCache(db, factId);
+  else refreshHeirs(db, factId);
+}
+
 // 這條事實的快取變了（任何路徑，含版本 1 的 UPDATE）：生效的更正事件的新事實重算（C1）。沒有更正事件的事實什麼都不做，
 // 所以沒有 correct 的歷史重播結果不變。
 export function refreshHeirs(db, factId) {

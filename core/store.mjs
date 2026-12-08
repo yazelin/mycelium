@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect, heirSupersede, nestedCorrect } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -532,16 +532,19 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
 
   // Task 8：更正一條事實會影響的事實：客體鏈（最多三層）指到它、目前生效的事實。只列 public 與 audience 看得到的，
   // 看不到的只回數量（hiddenAffected）。
-  const affectedOf = (space, factId, audience) => {
+  // 審查 M1：帶作品範圍的更正，只列在那個範圍查詢時會出現的事實（不分作品的、作品鏈跟範圍互相包含的）。
+  const affectedOf = (space, factId, audience, work = null) => {
+    const scope = work == null ? null : new Set(workChain(db, work));
+    const inScope = (w) => scope == null || w == null || w === '' || scope.has(w) || workChain(db, w).includes(work);
     const seen = new Set([factId]);
     let layer = [factId];
     const found = [];
     for (let depth = 0; depth < 3 && layer.length; depth++) {
       const next = [];
       for (const id of layer) {
-        for (const r of all_(`SELECT id, audience FROM facts WHERE space = ? AND status = 'active'
+        for (const r of all_(`SELECT id, audience, work FROM facts WHERE space = ? AND status = 'active'
             AND (object_fact = ? OR (object_kind = 'fact' AND object_ref = ?)) ORDER BY id`, space, id, id)) {
-          if (seen.has(r.id)) continue;
+          if (seen.has(r.id) || !inScope(r.work)) continue;
           seen.add(r.id);
           next.push(r.id);
           found.push(r);
@@ -1106,6 +1109,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         throw new Error(seenOld ? `這條事實在這個範圍已經被更正（事件 ${prev.id}）；要再改請更正那筆更正的新事實`
           : '這條事實在這個範圍已經被更正；要再改請更正那筆更正的新事實');
       }
+      // 審查 I3：範圍互相包含的生效更正（不分作品的、或作品鏈互相包含的）
+      const nest = nestedCorrect(db, old.id, work ?? null);
+      if (nest) {
+        const where = nest.work == null ? '不分作品的範圍' : `作品 ${nest.work} 的範圍`;
+        if (!seenOld) throw new Error('這條事實在跟這次互相包含的範圍已經被更正，兩筆都生效會有兩種說法；要改請更正那筆更正的新事實');
+        throw new Error(nest.work == null && nest.by_fact
+          ? `這條事實在${where}已經被更正成 ${nest.by_fact}（事件 ${nest.id}）；要在這部作品另外改，請更正那筆更正的新事實 ${nest.by_fact}`
+          : `這條事實在${where}已經被更正（事件 ${nest.id}），跟這次的範圍互相包含，兩筆都生效會讓較窄那部作品同時有兩種說法`);
+      }
       const data = { oldFactId, oldFactGen: old.created_op, reason, audience, ...scope };
       let factId = null;
       if (f) {
@@ -1155,7 +1167,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         if (srcEp) { nf.sourceEpisode = sourceEpisode; nf.sourceEpisodeGen = srcEp.created_op; }
         if (confidence != null) nf.confidence = confidence;
         if (author != null) nf.author = author;
-        // 新事實的作品：fact.work、這次的範圍、舊事實的作品
+        // 新事實的作品：fact.work、這次的範圍、舊事實的作品；要等於這次的範圍（不分作品時等於舊事實的作品，審查 I3）
+        const want = work ?? old.work ?? null;
+        if (story && (fWork ?? want) !== want) {
+          throw new Error(`新事實的作品（${fWork}）要等於這次更正的範圍（${want ?? '不分作品'}）：不然某部作品會查到兩種說法，或設定整條消失`);
+        }
         Object.assign(nf, canonArgs(sp, { canon: fCanon, work: fWork ?? work ?? (story ? old.work ?? undefined : undefined), sourceRef }));
         data.fact = nf;
       } else {
@@ -1173,7 +1189,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       // 看不到舊事實：套用層擱置成 canon_downgrade 也照寫（留給作者決定），回傳形狀跟生效時一樣，另附固定提醒
       const op = emit('correct', space, data, { strict: true, keepHeld: seenOld ? [] : ['canon_downgrade'] });
-      return { factId, eventId: op.id, ...affectedOf(space, old.id, audience), ...(seenOld ? {} : { notice: HIDDEN_OLD_NOTICE }) };
+      return { factId, eventId: op.id, ...affectedOf(space, old.id, audience, work ?? null), ...(seenOld ? {} : { notice: HIDDEN_OLD_NOTICE }) };
     },
 
     // 一條事實的事件（失效、取代；依寫入先後）。只列 id 與時間，不帶事實的內容。

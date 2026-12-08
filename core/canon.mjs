@@ -12,6 +12,7 @@
 import { REF_KINDS } from './refs.mjs';
 import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts, nul } from './registry.mjs';
 import { factDependents, refreshCache, activeSupersedes } from './events.mjs';
+import { workChain } from './units.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -82,6 +83,23 @@ export function heirSupersede(db, factId, seen = new Set()) {
   }
   return null;
 }
+// 審查 I3：兩筆更正的範圍互相包含（一筆不分作品，或一部作品的 based_on 鏈含另一部）：在較窄那部作品的查詢裡，
+// 兩筆的新事實都在範圍內、舊事實被兩筆都濾掉，就有兩種說法。同一個範圍是 double_correct，不在這裡。
+// 回 factId 上範圍跟 work 互相包含、生效中（不含 exceptOp 那筆）的第一筆更正事件，或 null。based_on 建立後不能改，結果固定。
+export function nestedCorrect(db, factId, work, exceptOp = null) {
+  const rows = db.prepare(`SELECT * FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT ? AND op_id IS NOT ?
+    ORDER BY hlc, id`).all(nul(factId), nul(work), exceptOp);
+  if (!rows.length) return null;
+  const mine = work == null ? null : new Set(workChain(db, work));
+  for (const e of rows) {
+    if (work == null || e.work == null || mine.has(e.work) || workChain(db, e.work).includes(work)) return e;
+  }
+  return null;
+}
+export const nestedDetail = (factId, e, work) => `事實 ${factId} 在${e.work == null ? '不分作品的範圍' : `作品 ${e.work} 的範圍`}已經被更正（事件 ${e.id}），`
+  + `跟這次的範圍（${work == null ? '不分作品' : `作品 ${work}`}）互相包含，兩筆都生效會讓較窄那部作品同時有兩種說法；`
+  + (e.work == null && e.by_fact ? `要在這部作品另外改，請更正那筆更正的新事實 ${e.by_fact}` : '這筆擱置');
+
 // 取代、失效、remember.supersedes 指向 factId 時要不要擱置成 corrected_target。回 [種類, 對象, 說明] 或 null。
 //   不分作品已被更正：擱置；作者選改採後到者（opts.acceptCorrected）時放行（新事實沿用這次的終止）。
 //   取代類（ends = 'supersede'）：更正它的新事實自己已被取代，放行也不行（會有兩種說法）。
@@ -134,6 +152,8 @@ function correctResolver(name, body) {
     if (!old || old.status !== 'active') return fail(`要更正的事實 ${second.fact_id} 目前沒有生效${old ? `（${old.status}）` : ''}，這次選擇不生效（維持待決）`);
     const other = sameScope(db, old.id, second.work, opId);
     if (other) return fail(`事實 ${old.id} 在這個範圍已經有生效的更正（事件 ${other.id}），這次選擇不生效（維持待決）`);
+    const nest = nestedCorrect(db, old.id, second.work, opId); // 審查 I3
+    if (nest) return fail(`${nestedDetail(old.id, nest, second.work)}；這次選擇不生效（維持待決）`);
     if (second.by_fact != null) {
       const nf = get(db, 'SELECT status FROM facts WHERE id = ?', second.by_fact);
       if (!nf) return fail(`更正的新事實 ${second.by_fact} 不存在（資料有誤），這次選擇不生效（維持待決）`);
