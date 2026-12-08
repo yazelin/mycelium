@@ -394,6 +394,9 @@ test('版本 1 同 id 的事實、紀錄、別名相撞：資料表留先到者�
   const text = (kind, id) => db.prepare('SELECT text FROM fts WHERE kind = ? AND ref_id = ?').get(kind, id).text;
   assert.deepEqual([text('fact', 'x'), text('episode', 'ep'), text('alias', 'al')], ['住在 城東', '甲說先到的話', '先到的阿甲']);
   assert.deepEqual(db.prepare('SELECT object_text FROM facts').all().map((f) => f.object_text), ['城東']);
+  // 內容不同的後到者都留下衝突紀錄（事實、紀錄；別名不會被引用，照舊無聲忽略，待裁定）
+  assert.deepEqual(db.prepare('SELECT kind, held_op FROM conflicts ORDER BY id').all().map((c) => [c.kind, c.held_op]),
+    [['fact_clash', ops[4].id], ['episode_clash', ops[6].id]]);
   db.close();
   // 一筆一筆補套
   const inc = openDb(':memory:');
@@ -450,4 +453,10 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
   const [op] = emitted(s, () => s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '山上', supersedes: [f], audience: 'public', author: 't' }));
   assert.deepEqual([op.v, op.data.supersedesGen, 'validFrom' in op.data], [2, [fOp.id], false]);
   s.close();
+});
+
+// 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
+test('重播語意版本：7a 之後是 2', async () => {
+  const { REPLAY_REV } = await import('../../core/sqlite.mjs');
+  assert.equal(REPLAY_REV, 2);
 });
