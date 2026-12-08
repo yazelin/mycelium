@@ -200,7 +200,8 @@ function generate(seed) {
       if (t < 0.5 || list.length < 3) list.splice(r.int(list.length + 1), 0, `n${k}${name}`);
       else if (t < 0.8) list.splice(r.int(list.length), 1);
       else { const i = r.int(list.length - 1); [list[i], list[i + 1]] = [list[i + 1], list[i]]; }
-      op = mk('set_chapters', { chapters: list }, k, name, 's1', 0);
+      // 新版 Store 寫的是版本 2（換序會讓區間倒置就擱置）；一成是舊程式寫的版本 1（照舊語意，可以讓區間倒置）
+      op = mk('set_chapters', { chapters: list }, k, name, 's1', r.next() < 0.1 ? 0 : 2);
     } else if (roll < 0.87) {
       // 社交空間（日期軸）：全部是版本 1。共用 id 的事實各寫各的（三成內容相同）；再用 id 取代、引用、失效這台看到的事實
       const freeSoc = SOCIAL_FACTS.filter((id) => !q('SELECT 1 AS x FROM facts WHERE id = ?', id).length);
@@ -296,6 +297,7 @@ function stepCheck({ ops, seen, invalid }) {
   const episodeMaker = new Map(); // 紀錄 id → 把它寫出來的那筆 log_episode
   const writes = new Map(); // 事實 id → 到目前為止（依排序）寫過這個 id 的各種內容（測試自己比內容，不讀 created_sig）
   const contentOf = (o) => J([o.space, Object.keys(o.data).sort().map((k) => [k, o.data[k]])]);
+  let v1ListApplied = false; // s1 有沒有生效過版本 1 的整份覆寫（舊語意可以讓區間倒置，之後 s1 不檢查倒置）
   let usedIncremental = false; // s1 有沒有生效過時間點的增量操作（之後的整份清單不再重建節點）
   const axisOf = (space) => one('SELECT time_axis FROM spaces WHERE id = ?', space)?.time_axis;
   // 單位的建立身分：只看操作內容（空間、id、kind、title、上層與上層帶的建立身分）。這個產生器的單位都直接建在基底的作品底下。
@@ -407,7 +409,9 @@ function stepCheck({ ops, seen, invalid }) {
       if (f.object_kind === 'time_point') assert.ok(list.includes(f.object_ref), `${where}：事實 ${f.id} 引用的時間點 ${f.object_ref} 不在清單裡`);
       if (chapter) for (const t of [f.valid_from, f.valid_to]) if (t != null) assert.ok(list.includes(t), `${where}：事實 ${f.id} 的時間 ${t} 不在清單裡`);
       if (f.valid_from != null && f.valid_to != null) {
-        assert.ok(chapter ? list.indexOf(f.valid_from) <= list.indexOf(f.valid_to) : f.valid_from <= f.valid_to, `${where}：事實 ${f.id} 的開始晚於結束`);
+        if (!(chapter && f.space === 's1' && v1ListApplied)) {
+          assert.ok(chapter ? list.indexOf(f.valid_from) <= list.indexOf(f.valid_to) : f.valid_from <= f.valid_to, `${where}：事實 ${f.id} 的開始晚於結束`);
+        }
       }
       assert.equal(factMaker.get(f.id)?.id, f.created_op, `${where}：事實 ${f.id} 的 created_op 不是測試記下寫出它的那筆操作`);
     }
@@ -527,6 +531,7 @@ function stepCheck({ ops, seen, invalid }) {
       }
       // 整份清單覆寫：不改事實（被引用的點不能被拿掉，拿掉的話整筆擱置）
       if (op.type === 'set_chapters' && op.space === 's1') {
+        if (op.v !== 2 && !conflict && !rejected) v1ListApplied = true;
         stats.lists++;
         if (!conflict && !rejected) stats.listApplied++;
         assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), allFactsBefore, `${op.id}：整份清單覆寫改到了事實`);
