@@ -102,6 +102,7 @@ CREATE INDEX IF NOT EXISTS entities_space ON entities(space);
 CREATE INDEX IF NOT EXISTS facts_space_pred ON facts(space, predicate);
 CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
 CREATE INDEX IF NOT EXISTS facts_object ON facts(object_kind, object_ref);
+CREATE INDEX IF NOT EXISTS facts_object_fact ON facts(object_fact);
 CREATE INDEX IF NOT EXISTS fact_events_fact ON fact_events(fact_id);
 CREATE INDEX IF NOT EXISTS fact_events_route_at ON fact_events(space, route, at);
 CREATE INDEX IF NOT EXISTS fact_events_by ON fact_events(by_fact);

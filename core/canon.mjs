@@ -199,7 +199,7 @@ RESOLVERS.double_correct = correctResolver('dc_resolve', (db, { row, second, sp,
     const mine = held.data?.fact ? held.data.fact.canon : held.data?.canon;
     if (rankOf(mine) < rankOf(old.canon)) {
       return fail(`撤下先到者之後重查：這筆更正的等級（${mine ?? '未分級'}）低於事實 ${second.fact_id} 目前的等級（${old.canon}）。`
-        + '要接受它，請先保留先到者，再另寫一筆更正（或由作者接受較低等級的更正）；這次選擇不生效（維持待決）');
+        + '要讓它生效，請先保留先到者，再另寫一筆同等或更高等級的更正（作者直接接受較低等級的更正要等 Task 10 的 decide）；這次選擇不生效（維持待決）');
     }
   }
   return null;

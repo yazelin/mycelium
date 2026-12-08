@@ -702,6 +702,19 @@ test('supersede 帶非空 route：Store 丟「路線在第 2 步才開放」', (
 7. **主線快取檢查**：`cacheProblems` 加兩條：`corrected_by` 等於那條事實唯一一筆 `work` 為空、生效的更正事件的 id（沒有就是空）；同一條事實、同一個 `work` 值最多一筆生效的更正。
 8. **負控制**（`negctl8.py`，沿用 7b 的清單，目標被改到的在 `MOVED8` 明列）：拿掉 `V4_FIELDS`、`V4_WHEN`；`canon: decided` 不丟錯；`double_correct`、`canon_downgrade` 不擱置；決議不查依賴、不重查；`corrected_by` 不寫；查詢不濾更正、不濾作品範圍；`needs_review` 不標；`affectedFacts` 不要求 `audiences`；`HELD_TARGET.correct`；`cacheProblems` 的兩條新檢查。
 
+**Task 8 第二輪（2026-12-09，獨立審查 myc-1a2-task8-review1.md 之後；跟上文衝突時以這裡為準）**
+
+1. **C1 已被更正的事實**：
+   - 更正的新事實由快取沿用舊事實的終止：新事實是生效更正事件的 `by_fact` 時，被更正那條存下的 `valid_to`、`superseded_by` 算新事實的一個終止，跟自己的事件、自帶的結束取最早的（平手時沿用的優先）。舊事實的快取一變（版本 1、2 的 UPDATE、`refreshCache`、決議）就往下重算；上面第 4 點「Store 複製舊事實的 `valid_to`」作廢。沿用的取代也擋住對新事實的取代；時間點換序時沿用的終止也不能換掉最早者。
+   - Store：`supersede`、`invalidate`、`remember.supersedes` 指向不分作品已被更正的事實一律拒絕，指引改對新事實操作；更正它的新事實已被取代時，取代舊事實也拒絕。只在作品範圍內被更正的事實照常可以取代、失效（原作的時間線要能往下走，範圍內的新事實沿用終止）。
+   - 套用層：同樣情況（版本 1、2、4）擱置成新種類 **`corrected_target`**，不寫事實與事件。決議：`take_second` 在 SAVEPOINT 裡整筆重套、所有檢查重查（只放行「不分作品已被更正」這一條），`keep_both` 不適用。登記在 Task 7 的決議限制表。
+2. **I1、M4 可見範圍**：`correct` 的 `audience` 必填（Store、MCP）。新事實（`correct`、`supersede`、`remember.supersedes`）沿用舊事實的主詞、謂詞或受詞任一項時，可見範圍要跟舊事實相同（舊事實公開則不限）。上面第 6 點「`audience` 預設 `'public'`」作廢。只由 Store 檢查（套用層的操作裡欄位都是明寫的）。
+3. **I2 看不到舊事實**：Store 不比等級、錯誤不帶 id 與等級，照寫操作（套用層擱置成 `canon_downgrade` 也留著），回傳形狀跟生效時一樣、另附固定提醒 `notice`。衝突清單給非作者本人時 `double_correct`、`canon_downgrade` 一律寫成 `correct_review`。
+4. **I3 作品範圍**：新事實的作品要等於更正的範圍（不分作品時等於舊事實的作品），Store 拒絕、套用層當格式錯略過。同一條事實上範圍互相包含（一筆不分作品，或作品的 `based_on` 鏈含另一部）的兩筆更正不同時生效：Store 拒絕並指引更正那筆的新事實，套用層擱置成 `corrected_target`，三種更正決議都重查；`cacheProblems` 加檢查。`based_on` 建立後不能改，判斷結果固定。
+5. **M1**：`correct` 回傳的 `affected` 只列在這次範圍查詢時會出現的事實。**M2**：`canon_downgrade` 目前只會由同步進來的操作或看不到舊事實的 Store 寫入產生；作者直接接受較低等級的更正要等 Task 10 的 `decide`，`double_correct` 的說明照此改寫。**M3 效能待辦**：`corrected()`、`needs_review` 每條客體事實多查一次事件表（有 `fact_events(fact_id)` 索引），`affectedOf` 每層查客體（加了 `facts(object_fact)` 索引，配合既有的 `facts(object_kind, object_ref)`）；資料量大時再考慮把「被更正的範圍」快取在事實上。
+6. 重播語意改了，`REPLAY_REV` 升到 14。
+
+
 **Files:**
 - Create: `core/canon.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`HANDLERS`）、`core/events.mjs`、`core/store.mjs`、`core/query.mjs`（所有查詢加 `work` 參數與更正濾網）、`core/mcp.mjs`

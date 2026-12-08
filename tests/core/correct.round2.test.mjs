@@ -419,3 +419,16 @@ test('C1（性質測試種子 42 第 99 組）：新事實沿用了取代、之�
   assert.deepEqual([row(d, 'c5').valid_to, row(d, 'c5').superseded_by], ['t2', null]);
   assert.deepEqual(cacheProblems(d), []);
 });
+
+test('M2、M3：double_correct 決議的說明不再暗示現在就能「由作者接受較低等級」（要等 Task 10 的 decide）；客體事實有索引', (t) => {
+  quiet(t);
+  const a = cor(20, 'A', { factId: 'na' });
+  const b = cor(21, 'B', { factId: 'nb', canon: 'proposed' });
+  const d = assertThreeWay([...baseOps(), base(), a, b, pick(b.id, 'take_second')]);
+  const c = d.conflicts.find((x) => x.id === b.id);
+  assert.equal(c.status, 'pending');
+  assert.match(c.detail, /Task 10 的 decide/);
+  const { s } = story();
+  assert.ok(s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'facts_object_fact'").get());
+  s.close();
+});
