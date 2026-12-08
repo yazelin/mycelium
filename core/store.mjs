@@ -541,6 +541,12 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const wider = work == null ? [] : all_(`SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active'
         AND by_fact IS NOT NULL AND work IS NOT ?`, factId, work)
       .filter((e) => e.work == null || order.indexOf(e.work) > 0).map((e) => e.by_fact);
+    // 第四輪 K1：較寬那支往下的更正的更正也一起被蓋過
+    for (let i = 0; i < wider.length; i++) {
+      for (const e of all_("SELECT by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND by_fact IS NOT NULL", wider[i])) {
+        if (!wider.includes(e.by_fact) && e.by_fact !== factId) wider.push(e.by_fact);
+      }
+    }
     const seen = new Set([factId, ...wider]);
     let layer = [factId, ...wider];
     const found = [];

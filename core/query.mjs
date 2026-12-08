@@ -83,16 +83,21 @@ export function corrected(db, f, sc) {
 }
 // 第三輪（主控 12-09 裁定「最具體範圍勝出」，待亞澤確認）：f 是某筆生效更正的新事實，而被更正的那條事實在作品鏈上
 // 另有範圍較具體的生效更正（鏈上越前面越具體，不分作品最寬）：在這個範圍裡 f 被蓋過，跟已被更正一樣不呈現。
-// 舊事實本身已經被那筆較具體的更正濾掉。不帶 work 的查詢不做這一步（照舊規則）。
+// 第四輪 K1：沿著更正鏈一路往上（f → 它更正的事實 → 那條更正的事實 …），鏈上每一層都比：任何一層走的那筆更正
+// 在那一層有更具體的兄弟更正，整支都被蓋過。舊事實本身已經被那筆較具體的更正濾掉。不帶 work 的查詢不做這一步。
 function overridden(db, f, sc) {
   const order = [...sc.chain];
   const rank = (w) => (w == null ? order.length : order.indexOf(w));
-  for (const e of db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active'").all(f.id)) {
+  const seen = new Set();
+  let cur = f.id;
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const e = db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1").get(cur);
+    if (!e) return false;
     const mine = rank(e.work ?? null);
-    if (mine < 0) continue; // 那筆更正的範圍不在這條鏈上
-    const narrower = db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
-      .all(e.fact_id).some((o) => { const r = order.indexOf(o.work); return r >= 0 && r < mine; });
-    if (narrower) return true;
+    if (mine >= 0 && db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+      .all(e.fact_id).some((o) => { const r = order.indexOf(o.work); return r >= 0 && r < mine; })) return true;
+    cur = e.fact_id;
   }
   return false;
 }
