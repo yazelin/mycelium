@@ -346,6 +346,12 @@ function createUnit(db, op, opts = {}) {
     why ??= b.why ?? null;
     basedGen = b.u?.created_op ?? null;
   }
+  // 時間欄位只認 id：同 id 有一筆插入被擱置，認不出指的是哪一個點，比照錨點連鎖擱置（第三輪 6）。
+  // 要在下面「同內容視為同一筆」與登記別名之前算（第四輪 I1）。
+  for (const t of [n.time_from, n.time_to]) {
+    const h = timeHeld(db, sp, t);
+    if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
+  }
   const cur = unitRow(db, id);
   if (cur && why) return hold(db, op, ...why);
   // 這筆建立的內容指紋：操作寫的原樣（時間點缺了而留空之前的值），上層與 basedOn 換成它們的建立身分。
@@ -373,11 +379,6 @@ function createUnit(db, op, opts = {}) {
   }
 
   checkPresent(db, sp.id, n.present);
-  // 時間欄位只認 id：同 id 有一筆插入被擱置，認不出指的是哪一個點，比照錨點連鎖擱置（第三輪 6）
-  for (const t of [n.time_from, n.time_to]) {
-    const h = timeHeld(db, sp, t);
-    if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
-  }
   let tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
   if (tp?.problem === 'missing') {
     // 作者對「時間點不在清單」那筆衝突選了改採後到者：照樣建立，還是不在清單裡的那一端留空

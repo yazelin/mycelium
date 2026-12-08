@@ -632,3 +632,22 @@ test('resolve_merge 指向從來不存在的合併：照舊略過（重播結果
   assert.deepEqual(d.conflicts, []);
   assert.ok(warn.mock.calls.some((x) => String(x.arguments[0]).includes('沒有這筆')), '要留警告');
 });
+
+// ---- 第四輪 I1：create_unit 的時間引用核對要排在「同內容視為同一筆」、登記別名之前 ----
+test('B 的 x 被擱置，B 建的同內容單位（timeFrom=x）不得被當成 A 的單位；用它當主體的事實也擱置（120 種排列）', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const mkU = (k, dev) => mkOp('create_unit', { unitId: 'u', parent: null, kind: 'work', title: '作品', ord: 'a', timeFrom: 'x' }, k, { dev, v: 2 });
+  const uA = mkU(21, 'A');
+  const xB = ins('x', 't5', 22, 'B');
+  const uB = mkU(23, 'B');
+  const dep = rf('dep', 24, { subjectKind: 'unit', subjectId: 'u', subjectGen: uB.id }, 'B');
+  const r = assertEveryArrival(baseOps(), [xA, uA, xB, uB, dep]);
+  const got = conflicts(r.d);
+  assert.deepEqual(got.map((c) => c[0]), sortRows([[xB.id], [uB.id], [dep.id]]).map((c) => c[0]));
+  assert.equal(got.find((c) => c[0] === uB.id)[1], 'time_point_ref_held');
+  assert.equal(r.d.unit_alias.some((a) => a.alias === uB.id), false, 'B 的單位不該登記成 A 的單位的別名');
+  assert.equal(fact(r.d, 'dep'), undefined);
+  // 對照：B 沒有自己插 x，同內容視為同一筆，dep 照常
+  const ok = assertEveryArrival(baseOps(), [xA, uA, uB, dep]).d;
+  assert.deepEqual([ok.conflicts, !!fact(ok, 'dep')], [[], true]);
+});
