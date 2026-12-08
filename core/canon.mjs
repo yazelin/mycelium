@@ -11,7 +11,7 @@
 // 處理函式不讀系統時間、亂數、檔案系統。
 import { REF_KINDS } from './refs.mjs';
 import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts, nul } from './registry.mjs';
-import { factDependents } from './events.mjs';
+import { factDependents, refreshCache } from './events.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -102,6 +102,7 @@ function correctResolver(name, body) {
     }
     run(db, "UPDATE fact_events SET status = 'active' WHERE id = ?", second.id);
     if (second.work == null) run(db, 'UPDATE facts SET corrected_by = ? WHERE id = ?', second.id, old.id);
+    if (second.by_fact != null) refreshCache(db, second.by_fact); // 新事實沿用舊事實的終止（C1）
     db.exec(`RELEASE ${name}`);
     return true;
   };
@@ -132,6 +133,7 @@ RESOLVERS.double_correct = correctResolver('dc_resolve', (db, { row, second, sp,
     }
     run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", first.id);
     if (first.work == null) run(db, 'UPDATE facts SET corrected_by = NULL WHERE id = ? AND corrected_by = ?', first.fact_id, first.id);
+    if (first.by_fact != null) refreshCache(db, first.by_fact); // 撤下的新事實不再沿用（C1）
   }
   const old = get(db, 'SELECT canon FROM facts WHERE id = ?', second.fact_id);
   if (canonRulesOn(sp) && old) {

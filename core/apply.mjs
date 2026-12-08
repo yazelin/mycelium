@@ -31,7 +31,7 @@ import { nul, RESOLVERS, holdOp, heldWrite, DECLINED, contentSig } from './regis
 import { timePointHandlers, applyList, reinsertWhy } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
-import { addEvent, refreshCache, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
+import { addEvent, refreshCache, refreshHeirs, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
 import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
@@ -311,6 +311,7 @@ function remember(db, op, opts = {}) {
       .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
     addEvent(db, { id: `${op.id}:s${si++}`, space: op.space, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
       status: r.changes > 0 ? 'active' : 'ignored', op });
+    if (r.changes > 0) refreshHeirs(db, oldId); // 更正它的新事實沿用終止（C1；沒有更正事件時什麼都不做）
   }
   if (fresh) ftsSet(db, 'fact', d.factId, op.space,
     [d.predicate, d.objectText].filter((x) => x != null && x !== '').join(' '));
@@ -365,6 +366,7 @@ function rememberV2(db, op, opts = {}) {
       .run(nul(d.validFrom), d.factId, oldId, sp.id);
     addEvent(db, { id: `${op.id}:s${i}`, space: sp.id, factId: oldId, kind: 'supersede', at: d.validFrom, byFact: d.factId,
       status: r.changes > 0 ? 'active' : 'ignored', op });
+    if (r.changes > 0) refreshHeirs(db, oldId);
   });
   return undefined;
 }
@@ -573,6 +575,7 @@ function correct(db, op, opts = {}) {
   if (nf) insertFactV2(db, sp, fd, op, chk);
   event('active');
   if (d.work == null) db.prepare('UPDATE facts SET corrected_by = ? WHERE id = ?').run(String(op.id), old.f.id);
+  if (nf) refreshCache(db, nf.factId); // 新事實沿用舊事實的終止（C1）
   return undefined;
 }
 
@@ -610,6 +613,7 @@ function invalidate(db, op, opts = {}) {
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?')
     .run(nul(d.at), nul(d.by), nul(d.factId));
   end('active');
+  refreshHeirs(db, d.factId);
   return undefined;
 }
 
@@ -636,6 +640,7 @@ function invalidateV2(db, op, opts) {
   }
   db.prepare('UPDATE facts SET valid_to = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?').run(d.at, nul(d.by), f.id);
   end('active');
+  refreshHeirs(db, f.id);
   return undefined;
 }
 

@@ -162,7 +162,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 11：7b 第四輪：衝突的相關事實加上連鎖擱置那筆要建立的事實、決議時發現的依賴。
 // 12：7b 第五輪：決議時的依賴帶種類（事實／事件），寫回的相關事實與說明照種類轉換。
 // 13：Task 8：版本 4 的等級、作品範圍、出處；correct 與它的兩種衝突（double_correct、canon_downgrade）。
-export const REPLAY_REV = 13;
+// 14：Task 8 第二輪：更正的新事實沿用舊事實的終止、corrected_target、更正與取代的可見範圍與作品範圍規則。
+export const REPLAY_REV = 14;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

@@ -11,7 +11,7 @@ import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
-import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt } from './events.mjs';
+import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
 import { checkCanon, checkSourceRef, rankOf } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
@@ -977,6 +977,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       const prev = activeSupersedes(db, old.id)[0]; // 不論有沒有時間（第二輪 I1）
       if (prev) throw new Error(`這條事實已經被 ${prev.by_fact} 取代，請改取代那一條`);
+      const inh = inheritedTerm(db, old); // 更正的新事實沿用了舊事實的取代（Task 8 第二輪 C1）
+      if (inh?.by != null) throw new Error(`這條事實是更正後的新事實，它沿用了被更正那條的取代（已經被 ${inh.by} 取代），請改取代那一條`);
       if (endedAt(db, old, at, rank) !== null) throw new Error(`這條事實在 ${at} 已經不成立`);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       const sub = subject != null ? refArgIn(space, subject, 'subject')
@@ -1066,7 +1068,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         checkAudience(aud);
         const from = validFrom ?? old.valid_from;
         const blank = (v) => v == null || v === '';
-        const to = validTo !== undefined ? validTo : (!blank(old.valid_to) ? old.valid_to : null);
+        // 舊事實的終止不複製（C1）：新事實的主線快取由套用層從舊事實的快取沿用，撤換取代時跟著變
+        const to = validTo !== undefined ? validTo : null;
         checkTime(db, space, blank(from) ? null : from, blank(to) ? null : to);
         const bad = unitTimeProblem(db, sp, blank(from) ? null : from, blank(to) ? null : to);
         if (bad) throw new Error(`事實的時間範圍不對：${bad.detail}`);

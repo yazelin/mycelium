@@ -5,6 +5,7 @@
 //   每條事實最多一筆生效的取代事件（不論有沒有時間）；例外是全是版本 1 的事件（舊程式的語意）。例外：事實有 active 的 end 事件時，invalidate 的 UPDATE 是
 //     COALESCE(by, superseded_by)（舊程式的語意），superseded_by 可以是 null 或任一筆 active 事件的 by_fact。
 //   Task 8：corrected_by 等於唯一一筆 work 為空、生效的更正事件；同一條事實、同一個 work 值最多一筆生效的更正。
+//   Task 8 第二輪 C1：更正的新事實（生效的更正事件的 by_fact）另把被更正那條存下的 valid_to、superseded_by 當成一個終止（平手時排在事件之前）。
 // skipSpaces：不檢查的空間（版本 1 的整份清單換序過的，舊語意允許快取跟事件的最早者不同）。
 const blank = (v) => v == null || v === '';
 
@@ -27,18 +28,20 @@ const cmpKey = (a, b) => {
   return 0;
 };
 
-export function expectedCache(fact, events, rank) {
+// inh：Task 8 第二輪 C1，更正的新事實沿用的終止 { at, by }（被更正那條存下的 valid_to、superseded_by），或 null。
+export function expectedCache(fact, events, rank, inh = null) {
   const terms = events.filter((e) => e.fact_id === fact.id && e.status === 'active' && blank(e.route) && (e.kind === 'end' || e.kind === 'supersede')
     && !blank(e.at))
     .map((e) => ({ at: e.at, by: e.by_fact ?? null, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
   if (!blank(fact.own_valid_to)) terms.push({ at: fact.own_valid_to, by: null, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
+  if (inh && !blank(inh.at)) terms.push({ at: inh.at, by: inh.by, key: [...timeKey(rank, inh.at), 0, '', ''] });
   terms.sort((a, b) => cmpKey(a.key, b.key));
   if (terms.length) return terms[0];
   // 沒有任何有時間的終止：沒有時間的生效取代（舊格式的 remember 不給 validFrom）讓 superseded_by 指向它的新事實
   // 版本 1 允許好幾筆沒有時間的取代各改一次（valid_to 一直是空的），舊程式的 UPDATE 留下最後一筆（依 hlc、id）
   const undated = events.filter((e) => e.fact_id === fact.id && e.status === 'active' && blank(e.route) && e.kind === 'supersede' && blank(e.at))
     .sort((a, b) => cmpKey([a.hlc ?? '', a.id], [b.hlc ?? '', b.id])).at(-1);
-  return { at: null, by: undated?.by_fact ?? null };
+  return { at: null, by: undated?.by_fact ?? inh?.by ?? null };
 }
 
 // skipV1Only：只有版本 1 事件的事實不檢查（時間點被移動過時，版本 1 的快取照 7a 留在 UPDATE 寫的值，不隨清單重算）。
@@ -66,9 +69,21 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
     const want = byWork.get(null)?.[0] ?? null;
     if ((f.corrected_by ?? null) !== want) out.push(`${f.id}：corrected_by 是 ${f.corrected_by ?? null}，事件算出來是 ${want}`);
   }
+  // C1：更正的新事實沿用被更正那條的快取（生效的更正事件，依 hlc、id 取第一筆）
+  const byId = new Map(d.facts.map((f) => [f.id, f]));
+  const heirOf = new Map();
+  for (const e of [...d.fact_events].filter((x) => x.kind === 'correct' && x.status === 'active' && x.by_fact != null)
+    .sort((a, b) => cmpKey([a.hlc ?? '', a.id], [b.hlc ?? '', b.id]))) {
+    if (!heirOf.has(e.by_fact)) heirOf.set(e.by_fact, e.fact_id);
+  }
+  const inhOf = (f) => {
+    const x = byId.get(heirOf.get(f.id));
+    if (!x || (blank(x.valid_to) && x.superseded_by == null)) return null;
+    return { at: blank(x.valid_to) ? null : x.valid_to, by: x.superseded_by ?? null };
+  };
   for (const f of d.facts) {
     if (skip.has(f.space)) continue;
-    if (skipV1Only && !v2.has(f.id)) continue;
+    if (skipV1Only && !v2.has(f.id) && !heirOf.has(f.id)) continue;
     const rank = rankIn(spaces.get(f.space));
     // 涉及版本 2 事件的事實：own_valid_to 要在清單裡（第二輪 I2，章節軸）
     // （第三輪 4：版本 2 以上建立的事實也算，不論有沒有事件）
@@ -79,7 +94,7 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
     const sups = d.fact_events.filter((e) => e.fact_id === f.id && e.status === 'active' && blank(e.route) && e.kind === 'supersede');
     // 例外：全是版本 1 的事件時（舊程式允許沒有時間的取代之後再被取代），不算
     if (sups.length > 1 && sups.some((e) => e.src === 'v2')) out.push(`${f.id}：有兩筆以上生效的取代（${sups.map((e) => e.id).join('、')}）`);
-    const want = expectedCache(f, d.fact_events, rank);
+    const want = expectedCache(f, d.fact_events, rank, inhOf(f));
     const have = blank(f.valid_to) ? null : f.valid_to;
     if (have !== want.at) out.push(`${f.id}：valid_to 是 ${have}，事件算出來是 ${want.at}`);
     const sb = f.superseded_by ?? null;

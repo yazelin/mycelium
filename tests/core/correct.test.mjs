@@ -178,14 +178,14 @@ test('Store.correct 的拒絕：沒有 reason、decided、route、新事實帶 s
   s.close();
 });
 
-test('Store.correct：舊事實已經結束（被取代）而新事實沒給結束，新事實的結束沿用舊事實的（帶節點）；社交空間不做等級檢查、給等級丟錯', () => {
+test('Store.correct：舊事實已經結束（被取代）而新事實沒給結束，新事實的結束由快取沿用舊事實的（第二輪 C1：操作不帶 validTo）；社交空間不做等級檢查、給等級丟錯', () => {
   const { s, 甲 } = story();
   const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', audience: 'public', author: 't' }).factId;
   s.supersede('s1', f, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
   const r = s.correct('s1', f, { fact: { objectText: '橋邊' }, reason: '原文寫錯' });
   const op = lastOp(s);
-  assert.deepEqual([op.data.fact.validTo, op.data.fact.validToGen], ['t6', s.db.prepare("SELECT node FROM time_points WHERE space = 's1' AND id = 't6' AND vacated = 0").get().node]);
-  assert.deepEqual({ ...s.db.prepare('SELECT valid_from, valid_to FROM facts WHERE id = ?').get(r.factId) }, { valid_from: 't2', valid_to: 't6' });
+  assert.deepEqual(['validTo' in op.data.fact, 'validToGen' in op.data.fact], [false, false]);
+  assert.deepEqual({ ...s.db.prepare('SELECT valid_from, valid_to, own_valid_to FROM facts WHERE id = ?').get(r.factId) }, { valid_from: 't2', valid_to: 't6', own_valid_to: null });
   s.createSpace({ id: 'so', name: '聊天', kind: 'social', timeAxis: 'date' });
   const 丙 = s.upsertEntity('so', { type: 'person', name: '丙某' }).entityId;
   const g = s.remember('so', { subjectId: 丙, predicate: '喜歡', objectText: '茶', validFrom: '2026-01-01', audience: 'public', author: 't' }).factId;

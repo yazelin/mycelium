@@ -73,29 +73,59 @@ const SUPS = `SELECT * FROM fact_events WHERE fact_id = ? AND status = 'active' 
   AND kind = 'supersede' ORDER BY hlc, id`;
 export const activeSupersedes = (db, factId) => all(db, SUPS, factId);
 
+// Task 8 第二輪 C1：更正的新事實沿用舊事實的終止。新事實是某條事實 X 一筆生效的更正事件的 by_fact 時，
+// X 目前的主線快取（valid_to、superseded_by）也算新事實的一個終止（跟新事實自己的事件、自帶的結束一起取最早的；平手時沿用的優先）。
+// 用 X 存下的快取（版本 1 的 X 照舊程式的 UPDATE），X 的快取一變就往下重算（refreshHeirs）。回 { at, by, via } 或 null，via 是那筆更正事件。
+export function inheritedTerm(db, fact) {
+  const e = get(db, "SELECT id, fact_id FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1", nul(fact.id));
+  if (!e) return null;
+  const x = get(db, 'SELECT valid_to, superseded_by FROM facts WHERE id = ?', e.fact_id);
+  if (!x || (blank(x.valid_to) && x.superseded_by == null)) return null;
+  return { at: blank(x.valid_to) ? null : x.valid_to, by: x.superseded_by ?? null, via: e.id };
+}
+export const INHERITED_KEY = 0; // 沿用的終止排序鍵的第三位（跟事件一樣是 0），之後是空字串的 hlc、id，所以平手時排在事件之前
+
 // 由事件算出這條事實的主線快取：{ at, by }（沒有任何終止是兩個 null）。平手時事件優先（再依 hlc、id），own_valid_to 要更早才用它。
+// 更正的新事實另外算進沿用的終止（inheritedTerm）。
 export function cacheOf(db, fact, rank = rankFor(db, fact.space)) {
   const terms = activeTerms(db, fact.id).map((e) => ({ at: e.at, by: e.by_fact ?? null, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
   if (!blank(fact.own_valid_to)) terms.push({ at: fact.own_valid_to, by: null, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
+  const inh = inheritedTerm(db, fact);
+  if (inh && !blank(inh.at)) terms.push({ at: inh.at, by: inh.by, key: [...timeKey(rank, inh.at), INHERITED_KEY, '', ''] });
   terms.sort((a, b) => cmpKey(a.key, b.key));
   if (terms.length) return terms[0];
   // 沒有任何有時間的終止：沒有時間的生效取代（舊格式）讓 superseded_by 指向它的新事實，valid_to 留空
   // 版本 1 允許同一條事實被好幾筆沒有時間的取代各改一次（valid_to 一直是空的），UPDATE 留下的是最後一筆
   const undated = activeSupersedes(db, fact.id).filter((e) => blank(e.at)).at(-1);
-  return { at: null, by: undated?.by_fact ?? null };
+  return { at: null, by: undated?.by_fact ?? inh?.by ?? null };
 }
 
 // 重算一條事實的主線快取。只有版本 2 的 supersede 與決議會呼叫（版本 1 的路徑照舊程式的 UPDATE）。
+// 之後往下重算更正它的新事實（refreshHeirs）。
 export function refreshCache(db, factId) {
   const f = get(db, 'SELECT * FROM facts WHERE id = ?', nul(factId));
   if (!f) return;
   const c = cacheOf(db, f);
   run(db, 'UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ?', c.at, c.by, f.id);
+  refreshHeirs(db, f.id);
+}
+
+// 這條事實的快取變了（任何路徑，含版本 1 的 UPDATE）：生效的更正事件的新事實重算（C1）。沒有更正事件的事實什麼都不做，
+// 所以沒有 correct 的歷史重播結果不變。
+export function refreshHeirs(db, factId) {
+  for (const e of all(db, "SELECT by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND by_fact IS NOT NULL ORDER BY hlc, id", nul(factId))) {
+    refreshCache(db, e.by_fact);
+  }
 }
 
 // 這條事實在 at 時是不是已經不成立：自帶的結束不晚於 at 回 'own'；有 active 的 end 事件不晚於 at 回那筆事件的 id；否則 null。
 // 比不出先後（時間點不在清單裡）也算擋住。
 export function endedAt(db, fact, at, rank = rankFor(db, fact.space)) {
+  const inh = inheritedTerm(db, fact); // 更正的新事實沿用的終止（C1）
+  if (inh && !blank(inh.at)) {
+    const c = cmpAt(rank, inh.at, at);
+    if (c === null || c <= 0) return inh.via;
+  }
   if (!blank(fact.own_valid_to)) {
     const c = cmpAt(rank, fact.own_valid_to, at);
     if (c === null || c <= 0) return 'own';
@@ -115,6 +145,9 @@ export function supersedeBlocker(db, fact, at, { except = null, exceptOp = null 
   if (fact.status !== 'active') return fact.held_by ?? fact.id;
   const sup = activeSupersedes(db, fact.id).find((e) => e.id !== except && (exceptOp == null || e.op_id !== exceptOp));
   if (sup) return sup.id;
+  // 更正的新事實沿用了舊事實的取代（C1）：跟自己被取代一樣，不論時間
+  const inh = inheritedTerm(db, fact);
+  if (inh?.by != null) return inh.via;
   return endedAt(db, fact, at);
 }
 
@@ -286,10 +319,22 @@ export function eventOrderProblem(db, space, was, now, pointId = null) {
     const [before, after] = [pick(was), pick(now)];
     if (before !== after) return `事實 ${f.id} 最早的終止會從 ${before} 換成 ${after}（主線快取會跟事件不一致）`;
   }
+  // C1：更正的新事實，沿用的終止跟自己的終止誰最早也不能換
+  const heirs = all(db, `SELECT DISTINCT f.* FROM facts f JOIN fact_events e ON e.by_fact = f.id AND e.kind = 'correct' AND e.status = 'active'
+    WHERE f.space = ? ORDER BY f.id`, space);
+  for (const f of heirs) {
+    const inh = inheritedTerm(db, f);
+    if (!inh || blank(inh.at)) continue;
+    if (pointId != null && ![f.own_valid_to, inh.at].includes(pointId) && !activeTerms(db, f.id).some((e) => e.at === pointId)) continue;
+    const terms = [...activeTerms(db, f.id), { id: `沿用 ${inh.via}`, at: inh.at, hlc: '', inherited: true }];
+    if (terms.length < 2 && blank(f.own_valid_to)) continue;
+    const [before, after] = [cacheOfTerms(terms, f, was).id, cacheOfTerms(terms, f, now).id];
+    if (before !== after) return `事實 ${f.id} 最早的終止會從 ${before} 換成 ${after}（主線快取會跟事件不一致）`;
+  }
   return null;
 }
 function cacheOfTerms(terms, fact, rank) {
-  const xs = terms.map((e) => ({ id: e.id, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.id] }));
+  const xs = terms.map((e) => ({ id: e.id, key: [...timeKey(rank, e.at), 0, e.hlc ?? '', e.inherited ? '' : e.id] }));
   if (!blank(fact.own_valid_to)) xs.push({ id: `自帶的結束 ${fact.own_valid_to}`, key: [...timeKey(rank, fact.own_valid_to), 1, '', ''] });
   xs.sort((a, b) => cmpKey(a.key, b.key));
   return xs[0];
