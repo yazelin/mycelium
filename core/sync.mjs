@@ -9,7 +9,14 @@ const errText = (e) => `${e.stderr ?? ''}${e.message ?? ''}`;
 
 // 清空衍生資料表（vectors 除外），依 (hlc, dev, id) 重播全部操作。
 export function rebuild(store) {
-  const run = () => rebuildAll(store.db, store.oplog.readAll());
+  const run = () => {
+    try {
+      rebuildAll(store.db, store.oplog.readAll());
+    } catch (e) {
+      store.markUnsupported?.(e);
+      throw e;
+    }
+  };
   return store.locked ? store.locked(run) : run();
 }
 
@@ -98,7 +105,13 @@ function pullAndApply(store, dir, fetched) {
     }
     store.oplog.touchLock?.();
   }
-  const r = catchUp(store);
+  let r;
+  try {
+    r = catchUp(store);
+  } catch (e) {
+    store.markUnsupported?.(e);
+    throw e;
+  }
   store.oplog.touchLock?.();
   return r;
 }

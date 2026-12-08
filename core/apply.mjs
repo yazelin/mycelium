@@ -240,9 +240,42 @@ const HANDLERS = {
   resolve_merge: resolveMerge,
 };
 
+// 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。
+export const OP_VERSION = 1;
+
+// 看得到操作但看不懂（格式版本高於程式支援，或類型不認得）：必須停下，不可略過、不可記成已處理。
+// 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。
+export class UnsupportedOpError extends Error {
+  constructor(op, reason, where) {
+    const v = op?.v === undefined ? '1' : JSON.stringify(op.v);
+    const loc = where ? `（${where.file} 第 ${where.line} 行）` : '';
+    super(`看不懂操作 ${op?.id}（${op?.type}，格式版本 ${v}）${loc}：${reason}。`
+      + `可能需要升級 mycelium 再開啟（目前這版只支援到格式版本 ${OP_VERSION}，升級後這筆操作會自動套用）；`
+      + '若這筆不是較新版本寫的，則是資料有誤，需要修復那一行');
+    this.name = 'UnsupportedOpError';
+    this.opId = String(op?.id);
+    this.opType = String(op?.type);
+    this.opV = op?.v === undefined ? 1 : op.v;
+    this.op = op;
+    this.reason = reason;
+    this.where = where ?? null;
+  }
+}
+
+// 純函式：這筆操作程式看不看得懂。只看操作本身（v、type），不看資料庫、不看 applied。
+// 沒有 v 欄視為版本 1；明示的 v 只要不是「1 到 OP_VERSION 的整數」、或類型不在處理表，一律看不懂，
+// 丟 UnsupportedOpError（不略過、不記 applied）。
+export function assertSupported(op, where) {
+  const v = op.v === undefined ? 1 : op.v;
+  if (!Number.isInteger(v) || v < 1 || v > OP_VERSION) {
+    throw new UnsupportedOpError(op, `操作格式版本 ${JSON.stringify(v)} 不在支援的範圍（1 到 ${OP_VERSION} 的整數）`, where);
+  }
+  if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
+}
+
 export function applyOp(db, op) {
+  assertSupported(op);
   const handler = HANDLERS[op.type];
-  if (!handler) throw new Error(`未知的操作類型：${op.type}`);
   db.exec('SAVEPOINT apply_op');
   try {
     if (db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(nul(op.id))) {

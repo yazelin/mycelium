@@ -3,8 +3,8 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps } from './apply.mjs';
-import { OpLog, loadDevice } from './oplog.mjs';
+import { applyOp, compareOps, assertSupported, UnsupportedOpError } from './apply.mjs';
+import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 
@@ -29,14 +29,33 @@ function validOps(ops) {
   });
 }
 
+// 開啟、補套、重建一律先對「這次讀進來的每一筆操作」做相容檢查，不看 applied：
+// 舊版略過並記成已處理的、別的程序已套用的，一樣要擋。依 (hlc, dev, id) 排序，三條路徑停在同一筆。
+// 檢查在動資料庫之前做，看不懂的操作出現時，資料庫完全不變。
+export function assertAllSupported(ops) {
+  let first = null;
+  for (const op of ops) {
+    try {
+      assertSupported(op, opSource(op));
+    } catch (e) {
+      if (!(e instanceof UnsupportedOpError)) throw e;
+      if (!first || compareOps(op, first.op) < 0) first = { op, e };
+    }
+  }
+  if (first) throw first.e;
+}
+
 // 清空所有由操作衍生的資料表後，依 (hlc, dev, id) 排序重播全部操作。
 // vectors 不是操作衍生的（由嵌入流程另外寫入），保留不動。
 // 整個清空＋重播包在一個交易（SAVEPOINT，可巢狀在外層交易裡）；失敗就回滾，舊資料保留。
 export function rebuildAll(db, ops) {
+  const valid = ops.filter(isValidOp);
+  assertAllSupported(valid);
+  valid.sort(compareOps);
   db.exec('SAVEPOINT rebuild_all');
   try {
     for (const t of TABLES) db.exec(`DELETE FROM ${t}`);
-    for (const op of ops.filter(isValidOp).sort(compareOps)) replayOp(db, op);
+    for (const op of valid) replayOp(db, op);
     db.exec('RELEASE rebuild_all');
   } catch (e) {
     db.exec('ROLLBACK TO rebuild_all');
@@ -45,12 +64,18 @@ export function rebuildAll(db, ops) {
   }
 }
 
-// 重播用：套用失敗（舊版程式或別台寫進的壞操作）就略過並 warn，記進 applied 免得每次重開都重試。
+// 重播用：套用失敗（別台寫進的壞操作）就略過並 warn，記進 applied 免得每次重開都重試。
 // 每台裝置都略過同一筆，結果一致。
+// 例外：程式看不懂的操作（格式版本太新、類型不認得）一律停下往外丟，不略過、不記 applied；
+// 升級程式後就會補套。
 export function replayOp(db, op) {
   try {
     applyOp(db, op);
   } catch (e) {
+    if (e instanceof UnsupportedOpError) {
+      const where = opSource(op);
+      throw where && !e.where ? new UnsupportedOpError(op, e.reason, where) : e;
+    }
     console.warn(`略過無法套用的操作 ${op?.id}（${op?.type}）：${e.message}`);
     if (op?.id != null) {
       db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(String(op.id), op.hlc ?? null);
@@ -63,6 +88,7 @@ export function replayOp(db, op) {
 export function catchUp({ db, oplog, hlc }) {
   if (!hlc) throw new Error('catchUp 需要混合時鐘 hlc');
   const all = validOps(oplog.readAll());
+  assertAllSupported(all);
   for (const op of all) hlc.observe(op.hlc);
   const appliedIds = new Set(db.prepare('SELECT op_id FROM applied').all().map((r) => r.op_id));
   // 資料庫裡有主本沒有的已套用操作（例如搭配了別的 ops 目錄）：資料庫不可信，整個重建
@@ -151,18 +177,35 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     return d;
   });
 
+  // 遇過看不懂的操作後，這個 Store 進入黏著狀態：之後所有讀寫入口都丟同一個錯，直到升級後重新 openStore。
+  // 入口只看這個旗標，不重讀操作檔。
+  let upgradeError = null;
+  const markUnsupported = (e) => { if (e instanceof UnsupportedOpError) upgradeError ??= e; };
+  const guard = () => { if (upgradeError) throw upgradeError; };
+
   // 輕量 catchUp：操作檔大小有變（別的程序或 sync 寫過）才整個讀回、補套並讓時鐘觀察新的 hlc。
   const refresh = () => {
     const now = JSON.stringify(oplog.sizes());
     if (now === sizes) return;
-    catchUp({ db, oplog, hlc });
+    try {
+      catchUp({ db, oplog, hlc });
+    } catch (e) {
+      markUnsupported(e);
+      throw e;
+    }
     sizes = JSON.stringify(oplog.sizes());
   };
   // 寫入一律在跨程序鎖內：先 refresh，再驗證與寫入。可重入。
   let depth = 0;
+  // refresh 也要在會還原 depth 的 try/finally 裡：refresh 丟錯時 depth 不能卡在 1，否則下一次寫入會跳過 refresh。
   const locked = (fn) => oplog.withLock(() => {
-    if (depth++ === 0) refresh();
-    try { return fn(); } finally { depth--; }
+    guard();
+    const top = depth === 0;
+    depth++;
+    try {
+      if (top) refresh();
+      return fn();
+    } finally { depth--; }
   });
 
   const emit = (type, space, data) => locked(() => {
@@ -213,6 +256,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     hlc,
     resolve,
     locked,
+    markUnsupported, // 給 sync.mjs 等外部呼叫 catchUp／重建的地方回報
     _emit: emit, // 測試用
 
     createSpace({ id, name, kind, timeAxis, chapters }) {
@@ -403,5 +447,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const f = store[k];
     store[k] = (...args) => locked(() => f.apply(store, args));
   }
-  return attachQueries(store);
+  attachQueries(store);
+  // 所有讀寫入口先看黏著狀態（close、locked、resolve、markUnsupported 例外）。
+  for (const [k, f] of Object.entries(store)) {
+    if (typeof f !== 'function' || ['close', 'locked', 'resolve', 'markUnsupported'].includes(k)) continue;
+    store[k] = (...args) => { guard(); return f.apply(store, args); };
+  }
+  return store;
 }

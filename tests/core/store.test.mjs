@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openStore, rebuildAll } from '../../core/store.mjs';
+import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
+import { UnsupportedOpError } from '../../core/apply.mjs';
+import { rebuild } from '../../core/sync.mjs';
 import { openDb } from '../../core/sqlite.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
@@ -329,10 +331,16 @@ test('rebuildAll 中途失敗：回滾，舊資料保留', () => {
   const s = openStore(mkdirs());
   const { a } = seed(s);
   const ops = s.oplog.readAll();
-  const bomb = { id: 'x', get hlc() { throw new Error('壞掉的操作'); } };
-  assert.throws(() => rebuildAll(s.db, [...ops, bomb]), /壞掉的操作/);
+  // 注入：一筆認得的操作，寫 applied 時被觸發器擋下（replayOp 的善後也寫 applied，所以錯誤會往外丟）。
+  // 這時 rebuildAll 已經清空衍生資料表，要靠 SAVEPOINT 回滾才能保住舊資料。注入的操作排在最前面，失敗時其餘操作還沒重播。
+  const boom = { id: 'x-boom', dev: 'A', hlc: '0000000000001-0000-A', type: 'create_entity', space: SP,
+    data: { entityId: 'boom', type: 'person', name: '丁' } };
+  s.db.exec(`CREATE TEMP TRIGGER boom BEFORE INSERT ON applied WHEN NEW.op_id = 'x-boom'
+    BEGIN SELECT RAISE(ABORT, '注入的失敗'); END`);
+  assert.throws(() => rebuildAll(s.db, [...ops, boom]), /注入的失敗/);
   assert.equal(s.db.prepare('SELECT name FROM entities WHERE id=?').get(a).name, '林小雨');
   assert.equal(s.db.prepare('SELECT COUNT(*) n FROM applied').get().n, ops.length);
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM facts').get().n, 1);
   s.close();
 });
 
@@ -481,4 +489,246 @@ test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢�
   assert.match(plan("SELECT * FROM facts WHERE subject_id = 'x'"), /USING INDEX/);
   assert.match(plan("SELECT * FROM episodes WHERE space = 'x'"), /USING INDEX/);
   s.close();
+});
+
+for (const [label, patch] of [['格式版本過高', { v: 2, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
+  test(`看不懂的操作（${label}）：開啟失敗、沒記成已處理、拿掉後可開`, () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    const { a } = seed(s);
+    s.close();
+    const alien = { id: '01ALIEN', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', space: SP,
+      data: { entityId: 'n1', type: 'person', name: '甲' }, ...patch };
+    const file = path.join(cfg.opsDir, 'other-ZZZ.jsonl');
+    fs.writeFileSync(file, JSON.stringify(alien) + '\n');
+    assert.throws(() => openStore(cfg), (e) => e instanceof UnsupportedOpError && /升級 mycelium/.test(e.message) && e.opId === '01ALIEN');
+    const db = openDb(cfg.dbPath);
+    assert.equal(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01ALIEN'), undefined);
+    assert.equal(db.prepare('SELECT name FROM entities WHERE id = ?').get(a).name, '林小雨');
+    db.close();
+    fs.rmSync(file);
+    const s2 = openStore(cfg);
+    assert.equal(s2.listSpaces().length, 1);
+    s2.close();
+  });
+}
+
+test('看不懂的操作排在已套用的操作之前（走重建路徑）：一樣丟錯，舊資料保留', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  seed(s);
+  s.close();
+  const alien = { id: '00EARLY', dev: 'ZZZ', hlc: '0000000000001-0000-ZZZ', type: 'nope', space: SP, data: {} };
+  fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
+  assert.throws(() => openStore(cfg), UnsupportedOpError);
+  const db = openDb(cfg.dbPath);
+  assert.equal(db.prepare('SELECT count(*) c FROM entities').get().c, 2);
+  db.close();
+});
+
+// 混有看不懂操作的操作檔：開啟（補套）、已開啟後補套（同步後）、整份重建三條路徑，
+// 要停在同一筆、丟同一種錯、訊息指出檔名與行號，那筆不進 applied；相容檢查在套用之前，資料庫完全不變。
+test('混有看不懂的操作：三條路徑停在同一處、同一種錯，資料庫不變、那筆不記成已處理', () => {
+  const mk = () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    s.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+    s.close();
+    // 甲（hlc 較早，應生效）、丙（看不懂，v 太新）、丁（排在丙之後，不應被套用）
+    const ok = (id, hlc, entityId, name) => ({ id, dev: 'ZZZ', hlc, type: 'create_entity', space: SP, data: { entityId, type: 'person', name } });
+    const ops = [
+      ok('01JIA', '9999999999001-0000-ZZZ', 'jia', '甲'),
+      { ...ok('01BING', '9999999999002-0000-ZZZ', 'bing', '丙'), v: 99 },
+      ok('01DING', '9999999999003-0000-ZZZ', 'ding', '丁'),
+    ];
+    const file = path.join(cfg.opsDir, 'other-ZZZ.jsonl');
+    fs.writeFileSync(file, ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+    return cfg;
+  };
+  const check = (e) => {
+    assert.ok(e instanceof UnsupportedOpError);
+    assert.equal(e.opId, '01BING');
+    assert.match(e.message, /other-ZZZ\.jsonl 第 2 行/);
+    assert.match(e.message, /格式版本 99/);
+    assert.match(e.message, /升級/);
+    return true;
+  };
+  const state = (cfg) => {
+    const db = openDb(cfg.dbPath);
+    const r = {
+      ids: db.prepare('SELECT op_id FROM applied WHERE op_id IN (\'01JIA\', \'01BING\', \'01DING\') ORDER BY op_id').all().map((x) => x.op_id),
+      names: db.prepare('SELECT name FROM entities ORDER BY name').all().map((x) => x.name),
+    };
+    db.close();
+    return r;
+  };
+  // 路徑一：開啟時補套
+  const c1 = mk();
+  assert.throws(() => openStore(c1), check);
+  assert.deepEqual(state(c1), { ids: [], names: [] });
+  // 路徑二：已開啟的 Store 在別處（同步）寫入新操作檔後補套
+  const c2 = mkdirs();
+  const s2 = openStore(c2);
+  s2.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+  const lines = fs.readFileSync(path.join(c1.opsDir, 'other-ZZZ.jsonl'), 'utf8');
+  fs.writeFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), lines);
+  assert.throws(() => catchUp(s2), check);
+  assert.deepEqual(state({ dbPath: c2.dbPath }), { ids: [], names: [] });
+  s2.close();
+  // 路徑三：整份重建（回滾，舊資料保留，同一種錯）
+  const c3 = mkdirs();
+  const s3 = openStore(c3);
+  s3.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+  fs.writeFileSync(path.join(c3.opsDir, 'other-ZZZ.jsonl'), lines);
+  assert.throws(() => rebuild(s3), check);
+  assert.equal(s3.db.prepare('SELECT count(*) c FROM spaces').get().c, 1);
+  assert.equal(s3.db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01BING'), undefined);
+  s3.close();
+});
+
+test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、applied 逐表相同', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  seed(s);
+  s.close();
+  const src = fs.readdirSync(cfg.opsDir).filter((f) => f.endsWith('.jsonl'));
+  const dump = (c) => {
+    const db = openDb(c.dbPath);
+    const r = {};
+    for (const t of ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'applied']) {
+      r[t] = db.prepare(`SELECT * FROM ${t} ORDER BY 1, 2`).all().map((x) => ({ ...x }));
+    }
+    db.close();
+    return r;
+  };
+  const build = (withV) => {
+    const c = mkdirs();
+    fs.mkdirSync(c.opsDir, { recursive: true });
+    for (const f of src) {
+      const lines = fs.readFileSync(path.join(cfg.opsDir, f), 'utf8').split('\n').filter(Boolean)
+        .map((l) => { const o = JSON.parse(l); if (withV) o.v = 1; else assert.equal('v' in o, false); return JSON.stringify(o); });
+      fs.writeFileSync(path.join(c.opsDir, f), lines.join('\n') + '\n');
+    }
+    const x = openStore(c); // 沒有資料庫：整份重建
+    x.close();
+    return c;
+  };
+  const plain = build(false);
+  const withV = build(true);
+  const a = dump(plain);
+  assert.ok(a.applied.length >= 4 && a.facts.length === 1);
+  assert.deepEqual(dump(withV), a);
+});
+
+test('資料有誤的一般錯誤（不是看不懂）仍照原樣略過並記入 applied', () => {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  seed(s);
+  s.close();
+  // 認得的類型、v 合法，但內容有誤（對不存在的人物改名）
+  const bad = { id: '01BAD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'update_entity', space: SP,
+    data: { entityId: 'not-exist', field: 'name', value: '丙' } };
+  fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(bad) + '\n');
+  const s2 = openStore(cfg);
+  s2.close();
+  const db = openDb(cfg.dbPath);
+  assert.ok(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get('01BAD'));
+  db.close();
+});
+
+// 取得一個已經把 v:99 操作寫進操作檔（模擬別的程序／同步帶入）的 Store 與其資料。
+function openWithAlienAppended() {
+  const cfg = mkdirs();
+  const s = openStore(cfg);
+  const { a } = seed(s);
+  const alien = { id: '01ALIEN', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'create_entity', v: 99, space: SP,
+    data: { entityId: 'n1', type: 'person', name: '丙' } };
+  fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
+  return { cfg, s, a };
+}
+const write = (s, a) => s.remember(SP, { subjectId: a, predicate: '住在', objectText: '甲地', validFrom: '一', audience: 'public', author: 'test' });
+
+test('寫入入口遇到看不懂的操作：第一次、第二次、第三次寫入都丟同一種錯，沒有寫出新操作、沒假裝補套完', () => {
+  const { cfg, s, a } = openWithAlienAppended();
+  const own = path.join(cfg.opsDir, fs.readdirSync(cfg.opsDir).find((f) => f.endsWith('.jsonl') && !f.startsWith('other')));
+  const ownBytes = fs.statSync(own).size;
+  const errs = [];
+  for (let i = 0; i < 3; i++) {
+    try { write(s, a); assert.fail('不該寫入成功'); } catch (e) {
+      assert.ok(e instanceof UnsupportedOpError, `第 ${i + 1} 次：${e.message}`);
+      errs.push(e.opId);
+    }
+  }
+  assert.deepEqual(errs, ['01ALIEN', '01ALIEN', '01ALIEN']);
+  assert.equal(fs.statSync(own).size, ownBytes);
+  assert.equal(s.db.prepare('SELECT count(*) c FROM facts WHERE predicate = ?').get('住在').c, 0);
+  s.close();
+});
+
+test('遇過看不懂的操作後 Store 黏著：查詢也丟同一個錯；沒遇過時查詢照舊', () => {
+  const { s, a } = openWithAlienAppended();
+  // 沒遇過之前（旗標未設）：查詢不重讀操作檔，行為照舊
+  assert.equal(s.listSpaces().length, 1);
+  assert.equal(s.getEntity(SP, a, { audiences: ['public'] }).entity.name, '林小雨');
+  assert.throws(() => write(s, a), UnsupportedOpError);
+  assert.throws(() => s.listSpaces(), UnsupportedOpError);
+  assert.throws(() => s.getEntity(SP, a, { audiences: ['public'] }), UnsupportedOpError);
+  assert.throws(() => s.search(SP, '林', { audiences: ['public'] }), UnsupportedOpError);
+  assert.throws(() => s.recall(SP, { audiences: ['public'] }), UnsupportedOpError);
+  assert.throws(() => s.timeline(SP, { audiences: ['public'] }), UnsupportedOpError);
+  assert.throws(() => s.listMerges(SP), UnsupportedOpError);
+  s.close();
+});
+
+test('舊版略過並記成已處理的看不懂操作：開啟、補套、重建三條路徑都停下', () => {
+  const mk = () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    seed(s);
+    s.close();
+    const alien = { id: '01OLD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'insert_time_point', space: SP, data: {} };
+    fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
+    // 模擬舊版：記成已處理（繞過檢查）
+    const db = openDb(cfg.dbPath);
+    db.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run('01OLD', alien.hlc);
+    db.close();
+    return cfg;
+  };
+  const only = (e) => e instanceof UnsupportedOpError && e.opId === '01OLD' && /other-ZZZ\.jsonl 第 1 行/.test(e.message);
+  assert.throws(() => openStore(mk()), only); // 開啟
+  const c2 = mk(); // 補套：先讓 Store 在操作檔不含它時開啟，再把操作檔放進來（資料庫已記過）
+  const alienFile = path.join(c2.opsDir, 'other-ZZZ.jsonl');
+  const text = fs.readFileSync(alienFile, 'utf8');
+  fs.rmSync(alienFile);
+  const db = openDb(c2.dbPath); db.prepare('DELETE FROM applied WHERE op_id = ?').run('01OLD'); db.close();
+  const s2 = openStore(c2);
+  const db2 = s2.db; db2.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run('01OLD', '9999999999990-0000-ZZZ');
+  fs.writeFileSync(alienFile, text);
+  assert.throws(() => catchUp(s2), only);
+  assert.throws(() => rebuild(s2), only); // 重建
+  s2.close();
+});
+
+test('兩筆看不懂的操作（檔案順序與排序鍵相反）：三條路徑都回報排序鍵最前的那一筆', () => {
+  const mk = () => {
+    const cfg = mkdirs();
+    const s = openStore(cfg);
+    s.createSpace({ id: SP, name: '示範', kind: 'story', timeAxis: 'date' });
+    s.close();
+    const late = { id: '01LATE', dev: 'ZZZ', hlc: '9999999999005-0000-ZZZ', type: 'nope', space: SP, data: {} };
+    const early = { id: '01EARLY', dev: 'ZZZ', hlc: '9999999999001-0000-ZZZ', v: 7, type: 'create_entity', space: SP, data: {} };
+    // 檔案順序：晚的在前、早的在後
+    fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), [late, early].map((o) => JSON.stringify(o)).join('\n') + '\n');
+    return cfg;
+  };
+  const first = (e) => e instanceof UnsupportedOpError && e.opId === '01EARLY' && /第 2 行/.test(e.message);
+  assert.throws(() => openStore(mk()), first);
+  const c2 = mk();
+  const keep = fs.readFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), 'utf8');
+  fs.rmSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'));
+  const s2 = openStore(c2);
+  fs.writeFileSync(path.join(c2.opsDir, 'other-ZZZ.jsonl'), keep);
+  assert.throws(() => catchUp(s2), first);
+  assert.throws(() => rebuild(s2), first);
+  s2.close();
 });

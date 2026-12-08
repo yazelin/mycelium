@@ -73,6 +73,10 @@ function readTail(full) {
 }
 
 // 每個裝置一個 append-only 的 jsonl，放在本機 git repo；讀回的順序是檔案順序，排序由呼叫端負責。
+// 記下每筆讀回的操作來自哪個檔、第幾行（不放進操作本身，免得改動操作內容），錯誤訊息用。
+const SOURCES = new WeakMap();
+export const opSource = (op) => SOURCES.get(op);
+
 export class OpLog {
   constructor({ dir, device, deviceName, autoCommit = true }) {
     this.dir = dir;
@@ -284,7 +288,9 @@ export class OpLog {
       lines.forEach((line, i) => {
         if (line.trim() === '') return;
         try {
-          out.push(JSON.parse(line));
+          const op = JSON.parse(line);
+          if (op !== null && typeof op === 'object') SOURCES.set(op, { file: name, line: i + 1 });
+          out.push(op);
         } catch (e) {
           if (i === last) {
             console.warn(`略過不完整的最後一行：${name}`);
