@@ -372,15 +372,15 @@ test('correct 與 affected_facts：更正回傳受影響的事實；affected_fac
   assert.deepEqual({ ...st.db.prepare('SELECT canon, work FROM facts WHERE id = ?').get(f) }, { canon: 'source', work: w });
   const g = st.remember('demo', { subjectId: b, predicate: '知道', object: { kind: 'fact', id: f }, audience: 'public', author: 't' }).factId;
   const res = await rpc([
-    call(1, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', work: w2, fact: { objectText: '令牌' } }),
-    call(2, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', work: w2, fact: { objectText: '令牌', canon: 'source' } }),
+    call(1, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', audience: 'public', work: w2, fact: { objectText: '令牌' } }),
+    call(2, 'correct', { space: 'demo', oldFactId: f, reason: '續作改寫', audience: 'public', work: w2, fact: { objectText: '令牌', canon: 'source' } }),
     call(3, 'affected_facts', { space: 'demo' }),
     call(4, 'affected_facts', { space: 'demo', audiences: ['public'], work: w2 }),
     call(5, 'recall', { space: 'demo', names: ['甲某'], audiences: ['public'], work: w }),
     call(6, 'recall', { space: 'demo', names: ['甲某'], audiences: ['public'], work: w2 }),
     call(7, 'get_entity', { space: 'demo', entityId: b, audiences: ['public'], work: w2 }),
     call(8, 'remember', { space: 'demo', subjectId: a, predicate: '是', objectText: '工匠', validFrom: '一', audience: 'public', author: 't', canon: 'decided' }),
-    call(9, 'correct', { space: 'demo', oldFactId: f, fact: { objectText: '令牌' } }),
+    call(9, 'correct', { space: 'demo', oldFactId: f, fact: { objectText: '令牌' }, audience: 'public' }),
   ]);
   assert.equal(res[0].result.isError, true);
   assert.match(text(res[0]), /等級/);

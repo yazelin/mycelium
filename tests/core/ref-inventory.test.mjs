@@ -87,9 +87,9 @@ function exercise() {
   const f7 = call('remember', 'st', { ...base, subjectId: 甲, predicate: '是', objectText: '工匠', validFrom: 't1', canon: 'source', work: w,
     sourceRef: { path: '設定.md', locator: 'L1', quote_len: 2, quote_hash: 'sha256:x', context_hash: 'sha256:y' } }).factId;
   call('correct', 'st', f7, { fact: { subject: { kind: 'unit', id: c1 }, object: { kind: 'fact', id: f1 }, validFrom: 't1', validTo: 't2', canon: 'source', work: w2,
-    sourceEpisode: ep }, work: w2, reason: '續作改寫' });
+    sourceEpisode: ep }, work: w2, reason: '續作改寫', audience: 'public' });
   const f8 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '有', objectText: '刀' }).factId;
-  call('correct', 'st', f8, { reason: '寫錯了', canon: 'derived' });
+  call('correct', 'st', f8, { reason: '寫錯了', canon: 'derived', audience: 'public' });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);
@@ -109,7 +109,7 @@ function exercise() {
   call('invalidate', 'so', g3, '2026-03-01', g2);
   call('supersede', 'so', g2, { ...sbase, at: '2026-06-01', objectText: '城北' });
   const g4 = call('remember', 'so', { ...sbase, subjectId: 丁, predicate: '喜歡', objectText: '茶' }).factId;
-  call('correct', 'so', g4, { fact: { objectText: '咖啡' }, reason: '聽錯了' });
+  call('correct', 'so', g4, { fact: { objectText: '咖啡' }, reason: '聽錯了', audience: 'public' });
   const m2 = call('mergeEntities', 'so', 戊, 丁, '同一人');
   call('unmerge', 'so', m2);
   call('resolveMerge', 'so', m2);

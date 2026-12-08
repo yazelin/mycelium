@@ -90,8 +90,8 @@ export const TOOLS = [
       fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
       work: { ...S, description: '這次更正的作品範圍（可省；省略表示不分作品）' },
       canon: { ...S, description: `只撤回（不給 fact）時這次的等級。${CANON}` },
-      audience: { ...S, description: `這次根據的資訊來自哪個可見範圍，預設 'public'。${AUD_WRITE}` } },
-    ['space', 'oldFactId', 'reason']),
+      audience: { ...S, description: `這次根據的資訊來自哪個可見範圍（必填）。${AUD_WRITE}新事實沒給可見範圍時沿用舊事實的；沿用舊事實的主詞、謂詞或受詞時不能比舊事實寬。` } },
+    ['space', 'oldFactId', 'reason', 'audience']),
     run: (st, a) => st.correct(a.space, a.oldFactId, a),
   },
   {

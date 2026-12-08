@@ -127,7 +127,7 @@ test('Task 8：新版 Store 寫出的版本 4 remember、supersede、correct；a
   const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測', canon: 'source', work: w }).factId;
   s.supersede('s1', f, { at: '乙', objectText: '山上', audience: 'public', author: '測' });
   const g = s.remember('s1', { subjectId: e, predicate: '有', objectText: '刀', validFrom: '甲', audience: 'public', author: '測' }).factId;
-  s.correct('s1', g, { fact: { objectText: '劍' }, reason: '寫錯' });
+  s.correct('s1', g, { fact: { objectText: '劍' }, reason: '寫錯', audience: 'public' });
   const ops = s.oplog.readAll();
   s.close();
   const v4 = ops.filter((o) => o.v === 4).sort((a, b) => (a.hlc < b.hlc ? -1 : 1));

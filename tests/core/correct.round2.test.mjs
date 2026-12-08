@@ -207,3 +207,40 @@ test('C1：只在作品範圍內被更正的事實仍可取代（原作的時間
   assert.throws(() => s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }), /更正後的新事實.*已經被取代/);
   s.close();
 });
+
+// ---- I1、M4：可見範圍不能變寬；correct 的 audience 必填 ----
+
+test('I1（審查 e3）：correct 的 audience 必填（Store、MCP 的必填清單）；新事實沿用舊事實的主詞、謂詞或受詞時，可見範圍不能比舊事實寬', async () => {
+  const { s, 甲, 乙 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const n = s.oplog.readAll().length;
+  assert.throws(() => s.correct('s1', x, { fact: { canon: 'source' }, reason: '改寫' }), /audience|可見範圍/);
+  // 審查 e3：public 的新事實沿用私下事實的主詞、謂詞、受詞
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', canon: 'source' }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'person:丙', objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' }), /可見範圍.*寬/);
+  assert.equal(s.oplog.readAll().length, n);
+  assert.doesNotMatch(s.recall('s1', { names: ['甲某'], audiences: ['public'] }).text, /井底|樹下/);
+  // 沒給就沿用舊事實的可見範圍；同樣或較窄可以
+  const r = s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  assert.equal(fact(s, r.factId).audience, 'person:乙');
+  const pub = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', audience: 'public', author: 't' }).factId;
+  const r2 = s.correct('s1', pub, { fact: { objectText: '村裡', canon: 'source', audience: 'person:乙' }, reason: '只有乙知道', audience: 'public' });
+  assert.equal(fact(s, r2.factId).audience, 'person:乙');
+  // 主詞、謂詞、受詞都換掉：不算沿用
+  const y = s.remember('s1', { subjectId: 甲, predicate: '欠', objectText: '一筆錢', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', y, { fact: { subjectId: 乙, predicate: '住在', objectText: '城外', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' });
+  s.close();
+  const { TOOLS } = await import('../../core/mcp.mjs');
+  assert.ok(TOOLS.find((t) => t.name === 'correct').inputSchema.required.includes('audience'));
+});
+
+test('M4：supersede、remember.supersedes 用較寬的可見範圍改私下的事實（新事實沿用主詞與謂詞）一律拒絕', () => {
+  const { s, 甲 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  assert.throws(() => s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'public', author: 't' }), /可見範圍.*寬/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '樹下', validFrom: 't5', supersedes: [x], audience: 'public', author: 't' }), /可見範圍.*寬/);
+  s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'person:乙', author: 't' });
+  assert.doesNotMatch(s.recall('s1', { names: ['甲某'], at: 't6', audiences: ['public'] }).text, /藏寶/);
+  s.close();
+});
