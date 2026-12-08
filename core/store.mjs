@@ -865,7 +865,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       const sameKindActive = all_(
         `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, object_ref, audience FROM facts
-         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ?
+         WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ? AND status = 'active'
            AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
         space, predicate ?? null, subjKind, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)

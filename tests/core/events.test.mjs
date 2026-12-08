@@ -278,3 +278,50 @@ test('Store 寫入前拒絕引用不生效的事實（被擱置的新事實）�
   assert.equal(s2.oplog.readAll().length, n);
   s2.close();
 });
+
+// ---- Review Focus 4：held 的事實不從任何路徑漏出 ----
+function storeWithOps(ops) {
+  const root = mkTmp('events-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return openStore(cfg);
+}
+
+test('Review Focus 4：held 的事實不從任何查詢漏出；引用它的事實整條不呈現；sameKindActive 不含它', () => {
+  const named = [mkOp('create_space', { name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: Array.from({ length: 11 }, (_, i) => `t${i}`) }, 1),
+    ...['甲某', '乙某'].map((name, i) => mkOp('create_entity', { entityId: `e${i + 1}`, type: 'person', name }, i + 2)),
+    mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 6, { v: 2 }),
+    mkOp('create_unit', { unitId: 'c', parent: 'w', parentGen: 'op-A-0006', kind: '章', title: '一', ord: 'b' }, 7, { v: 2 })];
+  // 乙某用舊格式寫了「聽說 fb」（當時 fb 還不存在，照舊寫入）
+  const r1 = mkOp('remember', { factId: 'r1', subjectId: 'e2', predicate: '聽說', objectFact: 'fb', validFrom: 't0', audience: 'public' }, 12);
+  const u0 = mkOp('remember', { factId: 'u0', subjectId: 'c', subjectKind: 'unit', subjectGen: 'op-A-0007', predicate: '揭露', object: { kind: 'text', text: '秘密' },
+    audience: 'public' }, 13, { v: 2 });
+  const usup = (factId, text, at, k, dev) => mkOp('supersede', { oldFactId: 'u0', oldFactGen: 'op-A-0013', at, atGen: seedNode(at), route: null,
+    fact: { factId, subjectId: 'c', subjectKind: 'unit', subjectGen: 'op-A-0007', predicate: '揭露', object: { kind: 'text', text }, audience: 'public' } }, k, { dev, v: 2 });
+  const ops = [...named, f0, r1, u0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), usup('ua', '地圖', 't2', 22, 'A'), usup('ub', '船上的寶藏', 't1', 23, 'B')];
+  const d = assertThreeWay(ops);
+  assert.deepEqual(d.facts.filter((f) => f.status === 'held').map((f) => f.id), ['fb', 'ub']);
+  const s = storeWithOps(ops);
+  const A = ['public'];
+  const outs = {
+    recall: s.recall('s1', { names: ['甲某', '乙某'], audiences: A, at: 't1' }),
+    recallNow: s.recall('s1', { names: ['甲某', '乙某'], audiences: A }),
+    getEntity: [s.getEntity('s1', 'e1', { audiences: A }), s.getEntity('s1', 'e1', { audiences: A, at: 't1' }), s.getEntity('s1', 'e2', { audiences: A })],
+    timeline: [s.timeline('s1', { audiences: A }), s.timeline('s1', { audiences: A, entityId: 'e1' })],
+    neighbors: [s.neighbors('s1', 'e1', { audiences: A, hops: 2 }), s.neighbors('s1', 'e2', { audiences: A, hops: 2, at: 't1' })],
+    search: [s.search('s1', '船上', { audiences: A }), s.search('s1', '住在', { audiences: A }), s.search('s1', '聽說', { audiences: A })],
+    getUnit: [s.getUnit('s1', 'c', { audiences: A }), s.getUnit('s1', 'c', { audiences: A, at: 't1' })],
+  };
+  for (const [k, v] of Object.entries(outs)) {
+    const j = JSON.stringify(v);
+    for (const bad of ['"fb"', '"ub"', '"r1"', '船上']) assert.ok(!j.includes(bad), `${k} 漏出 ${bad}`);
+  }
+  // 對照：生效的那幾條查得到（濾網沒有把全部擋掉）
+  assert.ok(JSON.stringify(outs.getEntity[0]).includes('"fa"'));
+  assert.ok(JSON.stringify(outs.getUnit[0]).includes('"ua"'));
+  assert.ok(JSON.stringify(outs.search[1]).includes('"fa"'));
+  const { sameKindActive } = s.remember('s1', { subjectId: 'e1', predicate: '住在', objectText: '島上', validFrom: 't5', audience: 'public', author: '測' });
+  assert.deepEqual(sameKindActive.map((f) => f.factId), ['fa']);
+  s.close();
+});

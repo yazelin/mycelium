@@ -52,6 +52,10 @@ function timeKnown(store, sp, row, keys) {
 const quoteFts = (q) => `"${String(q).normalize('NFKC').replace(/"/g, '""')}"`;
 const chars = (s) => [...s];
 
+// 7b：只有 status = active 的事實會被查到（supersede 被擱置的新事實、決議時被撤下的先到者是 held）。
+// 所有查詢共用：visibleFacts、search 的事實分支、renderObject（客體）、cleanFact（superseded_by）、getUnit。舊資料沒有 status 欄的值視為 active。
+const live = (f) => f != null && (f.status == null || f.status === 'active');
+
 // 主體是不是實體（舊資料沒有 subject_kind，一律是實體）。主體是敘事單位的事實不進「以人物為主體」的查詢。
 const entitySubject = (f) => f.subject_kind == null || f.subject_kind === 'entity';
 
@@ -70,7 +74,7 @@ function renderObject(store, f, isVisible) {
   }
   if (f.object_fact) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', f.object_fact);
-    if (!g || !isVisible(g)) return { ok: false };
+    if (!g || !live(g) || !isVisible(g)) return { ok: false };
     const inner = renderObject(store, g, isVisible);
     if (!inner.ok) return { ok: false };
     return { ok: true, text: `「${subjectLabel(store, g)}${g.predicate}${inner.text ?? ''}」` };
@@ -85,16 +89,16 @@ function renderObject(store, f, isVisible) {
 function cleanFact(store, f, isVisible) {
   const out = { ...f };
   if (out.superseded_by) {
-    const g = get(store, 'SELECT audience FROM facts WHERE id = ?', out.superseded_by);
-    if (!g || !isVisible(g)) out.superseded_by = null;
+    const g = get(store, 'SELECT audience, status FROM facts WHERE id = ?', out.superseded_by);
+    if (!g || !live(g) || !isVisible(g)) out.superseded_by = null;
   }
   if (out.source_episode) {
     const ep = get(store, 'SELECT audience FROM episodes WHERE id = ?', out.source_episode);
     if (!ep || !isVisible(ep)) out.source_episode = null;
   }
   if (out.object_fact) {
-    const g = get(store, 'SELECT audience FROM facts WHERE id = ?', out.object_fact);
-    if (!g || !isVisible(g)) {
+    const g = get(store, 'SELECT audience, status FROM facts WHERE id = ?', out.object_fact);
+    if (!g || !live(g) || !isVisible(g)) {
       out.object_fact = null;
       if (out.object_ref === f.object_fact) out.object_ref = null;
     }
@@ -111,7 +115,7 @@ function visibleFacts(store, space, isVisible, subjects) {
         AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
     : all(store, 'SELECT * FROM facts WHERE space = ?', space);
   return rows.filter((f) => {
-    if (!isVisible(f)) return false;
+    if (!live(f) || !isVisible(f)) return false;
     if (!timeKnown(store, sp, f, ['valid_from', 'valid_to'])) return false;
     if (f.object_fact && !renderObject(store, f, isVisible).ok) return false;
     return true;
@@ -257,7 +261,7 @@ export function search(store, space, query, { audiences, limit = 20 } = {}) {
       if (e) push({ kind: 'entity', id: e.id, entityId: e.id, name: e.name, text: r.text });
     } else if (r.kind === 'fact') {
       const f = get(store, 'SELECT * FROM facts WHERE id = ?', r.ref_id);
-      if (f && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
+      if (f && live(f) && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
         push({ kind: 'fact', id: f.id, entityId: entitySubject(f) ? store.resolve(f.subject_id) : null, text: r.text, fact: cleanFact(store, f, isVisible) });
       }
     } else if (r.kind === 'episode') {
@@ -379,7 +383,7 @@ export function getUnit(store, space, unitId, { at, audiences, work } = {}) {
   const facts = all(store, `SELECT * FROM facts WHERE space = ?
       AND ((subject_kind = 'unit' AND subject_id = ?) OR (object_kind = 'unit' AND object_ref = ?)) ORDER BY hlc, id`,
   space, row.id, row.id)
-    .filter((f) => isVisible(f) && timeKnown(store, sp, f, ['valid_from', 'valid_to'])
+    .filter((f) => live(f) && isVisible(f) && timeKnown(store, sp, f, ['valid_from', 'valid_to'])
       && renderObject(store, f, isVisible).ok && activeAt(sp, f, at ?? null))
     .map((f) => cleanFact(store, f, isVisible));
   return { unit, present, facts };
