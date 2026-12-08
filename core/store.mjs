@@ -9,11 +9,14 @@ import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 import { opVersion } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation } from './timepoints.mjs';
+import { keyBetween } from './ordkey.mjs';
+import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
+  ROUTE_CLOSED } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
 export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'time_points',
-  'tp_alias', 'applied', 'fts', 'fts_rows'];
+  'tp_alias', 'units', 'unit_fields', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -211,6 +214,7 @@ function checkChaptersKept(db, space, chapters) {
 }
 
 const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
+  'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 
@@ -321,6 +325,35 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     return sp;
   };
 
+  // ---- 敘事單位 ----
+  const unitSpace = (space) => {
+    const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+    if (!sp) throw new Error(`找不到空間：${space}`);
+    if (sp.kind !== 'story') throw new Error(`敘事單位只能建在小說空間（${space} 是 ${sp.kind}）`);
+    return sp;
+  };
+  const unitIn = (space, id) => {
+    const u = typeof id === 'string' ? get('SELECT * FROM units WHERE id = ? AND space = ?', id, space) : null;
+    if (!u) throw new Error(`找不到敘事單位：${id}`);
+    return u;
+  };
+  // 單位的時間範圍：每個點都要在清單裡（日期軸要是 ISO 格式），而且開始不晚於結束。
+  const checkUnitTime = (sp, from, to) => {
+    checkTime(db, sp.id, from, to);
+    const bad = unitTimeProblem(db, sp, from, to);
+    if (bad) throw new Error(`敘事單位的時間範圍不對：${bad.detail}`);
+  };
+  // 同層的位置換算成排序鍵。sibs 是那一層依序的單位（不含要擺的那一個）。
+  // after 省略：排在最後；null：排在最前；單位 id：緊接在它之後（它後面有排序鍵相同的單位時，排到那一組之後）。
+  const ordAfter = (sibs, after) => {
+    if (after === undefined) return keyBetween(sibs.at(-1)?.ord ?? null, null);
+    if (after === null) return keyBetween(null, sibs[0]?.ord ?? null);
+    const i = sibs.findIndex((u) => u.id === after);
+    if (i < 0) throw new Error(`找不到同層的單位：${after}`);
+    const lo = sibs[i].ord;
+    return keyBetween(lo, sibs.slice(i + 1).find((u) => u.ord > lo)?.ord ?? null);
+  };
+
   const checkWidth = (space, writeAud, factId) => {
     const f = get('SELECT audience FROM facts WHERE id = ? AND space = ?', factId ?? null, space ?? null);
     if (!f) throw new Error(`找不到事實：${factId}`);
@@ -429,6 +462,96 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       // 帶上目前的節點：套用時跟移動同一套比對，別台重新擺放過這個點的話，這筆移除會被擱置
       const fromNode = get('SELECT node FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).node;
       emit('remove_time_point', space, { id, fromNode }, { strict: true });
+    },
+
+    // 建立敘事單位，回傳它的 id。最上層（parent 省略）只能是作品（kind: 'work'）；其他種類一定要有上層。
+    // after：同層的單位 id（緊接在它之後）、null（同層最前）、省略（同層最後）。id 省略時自動產生。
+    createUnit(space, { id, parent, kind, title, after, timeFrom, timeTo, route, status, source, present, basedOn } = {}) {
+      const sp = unitSpace(space);
+      if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
+      const unitId = id ?? ulid();
+      if (typeof unitId !== 'string' || unitId.trim() === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(id)}`);
+      if (get('SELECT 1 AS x FROM units WHERE id = ?', unitId)) throw new Error(`這個敘事單位已經存在：${unitId}`);
+      const up = parent ?? null;
+      const data = { unitId, parent: up, kind: unitFieldValue('kind', kind), title: unitFieldValue('title', title) };
+      checkKindLevel(data.kind, up === null);
+      if (up !== null) unitIn(space, up);
+      if (basedOn != null) {
+        if (data.kind !== 'work') throw new Error('basedOn 只能用在作品（work）上');
+        const base = get('SELECT kind FROM units WHERE id = ? AND space = ?', basedOn, space);
+        if (!base || base.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${basedOn}`);
+      }
+      const opt = { timeFrom: unitFieldValue('time_from', timeFrom), timeTo: unitFieldValue('time_to', timeTo),
+        status: unitFieldValue('status', status), source: unitFieldValue('source', source),
+        present: unitFieldValue('present', present), basedOn: basedOn ?? null };
+      checkPresent(db, space, opt.present);
+      checkUnitTime(sp, opt.timeFrom, opt.timeTo);
+      data.ord = ordAfter(siblings(db, space, up), after);
+      for (const [k, v] of Object.entries(opt)) if (v != null) data[k] = v;
+      emit('create_unit', space, data, { strict: true });
+      return unitId;
+    },
+
+    // 改單位的屬性：title、kind、status、source、present、timeFrom、timeTo。只寫有變的欄位，一欄一筆操作。
+    // 給 null 表示清掉（kind 不能清）。調順序、換上層用 moveUnit。
+    updateUnit(space, unitId, patch = {}) {
+      const sp = unitSpace(space);
+      const u = unitIn(space, unitId);
+      const FIELD = { title: 'title', kind: 'kind', status: 'status', source: 'source', present: 'present', timeFrom: 'time_from', timeTo: 'time_to' };
+      const next = {};
+      for (const [k, v] of Object.entries(patch ?? {})) {
+        if (v === undefined) continue;
+        if (k === 'route') { if (v != null && v !== '') throw new Error(ROUTE_CLOSED); continue; }
+        if (k === 'ord' || k === 'after') throw new Error('調順序請用 moveUnit（MCP：move_unit）');
+        if (!Object.hasOwn(FIELD, k)) throw new Error(`這個欄位不能用 updateUnit 改：${k}`);
+        next[FIELD[k]] = unitFieldValue(FIELD[k], v);
+      }
+      const cur = toUnit(u);
+      const now = { title: cur.title, kind: cur.kind, status: cur.status, source: cur.source,
+        present: u.present_json ? cur.present : null, time_from: cur.timeFrom, time_to: cur.timeTo };
+      const changed = Object.keys(next).filter((f) => JSON.stringify(next[f]) !== JSON.stringify(now[f]));
+      if ('kind' in next) checkKindLevel(next.kind, u.parent == null);
+      if ('present' in next) checkPresent(db, space, next.present);
+      const from = 'time_from' in next ? next.time_from : now.time_from;
+      const to = 'time_to' in next ? next.time_to : now.time_to;
+      if ('time_from' in next || 'time_to' in next) checkUnitTime(sp, from, to);
+      // 兩端一起改時，先寫不會讓中間狀態倒置的那一端（新的開始配舊的結束會倒置，就先改結束）
+      if (changed.includes('time_from') && changed.includes('time_to') && unitTimeProblem(db, sp, from, now.time_to)) {
+        changed.splice(changed.indexOf('time_to'), 1);
+        changed.splice(changed.indexOf('time_from'), 0, 'time_to');
+      }
+      for (const f of changed) emit('update_unit', space, { unitId, field: f, value: next[f] }, { strict: true });
+    },
+
+    // 換上層（parent）或在同層調順序（after 的意思同 createUnit；parent 省略表示留在原來的上層）。
+    // 作品不能移動，其他單位不能移到最上層。位置沒變就不寫操作。
+    moveUnit(space, unitId, { parent, after } = {}) {
+      unitSpace(space);
+      const u = unitIn(space, unitId);
+      if (u.parent == null) throw new Error(`作品不能移到別的單位底下：${unitId}`);
+      if (parent === null) throw new Error('最上層只能是作品，不能把單位移到最上層');
+      const up = parent ?? u.parent;
+      unitIn(space, up);
+      if (after === unitId) throw new Error(`敘事單位不能以自己為基準移動：${unitId}`);
+      if (wouldCycle(db, unitId, up)) throw new Error(`不能把 ${unitId} 移到自己或自己底下的單位（${up}）底下`);
+      const all = siblings(db, space, up);
+      const sibs = all.filter((x) => x.id !== unitId);
+      const ord = ordAfter(sibs, after);
+      // 目的地就是現在的位置：不寫操作（寫了只會讓別台並行的移動多一筆衝突）
+      if (up === u.parent) {
+        const at = all.findIndex((x) => x.id === unitId);
+        const prev = at > 0 ? all[at - 1].id : null;
+        if (after === undefined ? at === all.length - 1 : prev === after) return;
+      }
+      emit('move_unit', space, { unitId, parent: up, fromParent: u.parent, fromPlaced: u.placed_op, ord }, { strict: true });
+    },
+
+    // 依書裡的先後列出單位。parent 省略：整個空間（前序走訪）；null：最上層的作品；單位 id：它的直接下層。
+    listUnits(space, { parent } = {}) {
+      if (!get('SELECT 1 AS x FROM spaces WHERE id = ?', space ?? null)) throw new Error(`找不到空間：${space}`);
+      if (parent === undefined) return orderedUnits(db, space).map(toUnit);
+      if (parent !== null) unitIn(space, parent);
+      return siblings(db, space, parent).map(toUnit);
     },
 
     listSpaces() {

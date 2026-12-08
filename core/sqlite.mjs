@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS overwrites(
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT);
+-- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；placed_op 是目前這個位置是誰擺的（'create' 或移動操作的 id）。見 units.mjs。
+CREATE TABLE IF NOT EXISTS units(
+  id TEXT PRIMARY KEY, space TEXT, parent TEXT, kind TEXT, title TEXT, ord TEXT, time_from TEXT, time_to TEXT,
+  route TEXT, status TEXT, source TEXT, present_json TEXT, based_on TEXT, created_hlc TEXT, placed_op TEXT);
+-- 單位各欄位最後一次被 update_unit 寫入的時間戳（逐欄位較晚者勝）；沒有列的欄位用 units.created_hlc。
+CREATE TABLE IF NOT EXISTS unit_fields(unit_id TEXT, field TEXT, hlc TEXT, PRIMARY KEY(unit_id, field));
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
 -- 庫檔自己的紀錄（不是操作衍生的內容）：schema、vectors 兩列，記建表當時的結構指紋。
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -71,6 +77,8 @@ CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
 CREATE INDEX IF NOT EXISTS time_points_space_id ON time_points(space, id);
 CREATE INDEX IF NOT EXISTS tp_alias_node ON tp_alias(node);
 CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
+CREATE INDEX IF NOT EXISTS units_tree ON units(space, parent, ord);
+CREATE INDEX IF NOT EXISTS units_route ON units(space, route);
 `;
 
 // 向量不是操作衍生的（嵌入流程另外寫入），重播不回來：其他表的結構變了不清它，只有這一段變了才清。
@@ -80,7 +88,7 @@ CREATE TABLE IF NOT EXISTS vectors(
 `;
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental。
+// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、tp_alias、spaces.tp_incremental、units 與 unit_fields（敘事單位）。
 export const SCHEMA_VERSION = 4;
 // 結構指紋：建表文字原文的雜湊（不做任何正規化，改一個字就不同）。同一個格式版本的開發期間還會陸續加表加欄
 // （版本號在發布前只升一次），庫檔記下建表當時的指紋；版本相同但指紋不同，表示它是較早的開發中版本建的。
@@ -110,7 +118,7 @@ function expectedVectorColumns() {
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'tp_alias', 'applied', 'vectors', 'meta'];
+  'conflicts', 'time_points', 'tp_alias', 'units', 'unit_fields', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 

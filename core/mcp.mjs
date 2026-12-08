@@ -127,6 +127,46 @@ const TOOLS = [
     run: (st, a) => { st.removeTimePoint(a.space, a.id); return { ok: true }; },
   },
   {
+    name: 'create_unit',
+    description: "建立敘事單位（作品、卷、章、幕、場）。最上層只能是作品：不給 parent 時 kind 要是 'work'；其他種類一定要給 parent。書裡的先後由 after 決定：同層某個單位的 id（緊接在它之後）、null（同層最前）、省略（同層最後）。timeFrom、timeTo 是這一段涵蓋的故事時間點；present 是在場者的實體 id（只表示在場，不表示知道發生的事）；basedOn 只給作品用，指向它以哪一部作品為本。",
+    inputSchema: obj({ space, id: { ...S, description: '單位的 id，省略時自動產生' }, parent: { ...S, description: '上層單位的 id；作品不給' },
+      kind: { ...S, description: "種類：最上層固定是 'work'，其餘自由文字（卷、章、幕、場）" }, title: S,
+      after: { type: ['string', 'null'], description: '同層的單位 id：排在它之後；null：排在最前；省略：排在最後' },
+      timeFrom: S, timeTo: S, status: { ...S, description: '例如 未寫、草稿、完稿、棄用' }, source: { ...S, description: '原作的卷章或檔案位置' },
+      present: { type: 'array', items: S, description: '在場者的實體 id' }, basedOn: { ...S, description: '以哪一部作品為本（只有作品能給）' } }, ['space', 'kind']),
+    run: (st, a) => ({ unitId: st.createUnit(a.space, a) }),
+  },
+  {
+    name: 'update_unit',
+    description: '改敘事單位的屬性：title、kind、status、source、present、timeFrom、timeTo，只給要改的欄位；給 null 表示清掉。多台同時改同一欄時較晚的生效，被蓋掉的值留有紀錄。不要的單位把 status 標成棄用（沒有刪除）。調順序、換上層用 move_unit。',
+    inputSchema: obj({ space, unitId: S, title: { type: ['string', 'null'] }, kind: S, status: { type: ['string', 'null'] }, source: { type: ['string', 'null'] },
+      present: { type: ['array', 'null'], items: S }, timeFrom: { type: ['string', 'null'] }, timeTo: { type: ['string', 'null'] } }, ['space', 'unitId']),
+    run: (st, a) => {
+      const patch = {};
+      for (const k of ['title', 'kind', 'status', 'source', 'present', 'timeFrom', 'timeTo']) if (Object.hasOwn(a, k)) patch[k] = a[k];
+      st.updateUnit(a.space, a.unitId, patch);
+      return { ok: true };
+    },
+  },
+  {
+    name: 'move_unit',
+    description: '把敘事單位移到另一個上層（parent），或在同層調順序（after：同層的單位 id、null 表示最前、省略表示最後；parent 省略表示留在原來的上層）。作品不能移動；不能移到自己底下。',
+    inputSchema: obj({ space, unitId: S, parent: { ...S, description: '新的上層單位 id（省略：不換上層）' },
+      after: { type: ['string', 'null'], description: '排在同層哪個單位之後' } }, ['space', 'unitId']),
+    run: (st, a) => {
+      const to = {};
+      for (const k of ['parent', 'after']) if (Object.hasOwn(a, k)) to[k] = a[k];
+      st.moveUnit(a.space, a.unitId, to);
+      return { ok: true };
+    },
+  },
+  {
+    name: 'list_units',
+    description: '依書裡的先後列出敘事單位（跟故事時間無關）。parent 省略：整個空間（作品、卷、章依序展開）；給單位 id：只列它的直接下層。',
+    inputSchema: obj({ space, parent: { ...S, description: '只列這個單位的直接下層（可省）' } }, ['space']),
+    run: (st, a) => st.listUnits(a.space, a.parent == null ? {} : { parent: a.parent }),
+  },
+  {
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要。${AUD_READ}`,
     inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' } }, ['space', 'audiences']),

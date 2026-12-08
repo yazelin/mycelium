@@ -1,0 +1,385 @@
+// 敘事單位與作品（設計 5.2）：units 是一棵樹，最上層固定是作品（kind = 'work'），底下是卷、章、幕、場（自由文字）。
+// 書裡的先後：對樹做前序走訪，同層依 ord（可插入的排序鍵，見 ordkey.mjs）、再依 id。跟故事時間無關。
+//
+// 三種操作（都是版本 2）：
+//   create_unit { unitId, parent, kind, title, ord, timeFrom, timeTo, route, status, source, present, basedOn }
+//   update_unit { unitId, field, value }：field 是 title、kind、status、source、present、time_from、time_to、ord。
+//     逐欄位較晚者勝（unit_fields.hlc；還沒被改過的欄位用建立時的 hlc），平手比 JSON.stringify(value)。
+//     被蓋掉的值寫進 overwrites（entity_id 欄放單位 id，field 欄是 'unit.<欄位>'）。
+//   move_unit { unitId, parent, fromParent, fromPlaced, ord }：換上層，或在同一個上層裡調順序。
+//
+// 不變的性質（靠套用層的檢查維持，所以跟操作到達的順序無關）：
+//   - 最上層的單位一定是 work，非最上層的一定不是 work。「是不是最上層」建立後不會變：
+//     move_unit 不能把作品移到別人底下，也不能把別的單位移到最上層；update_unit 改 kind 不能跨過這條線。
+//   - 上層一定存在、在同一個空間；樹沒有環。沒有刪除操作（不要的單位把 status 標成棄用）。
+//   - based_on 只出現在作品上，指向建立當時已經存在的另一部作品；沒有操作能改它，所以不會成環。
+//
+// 並行時誰贏（原則：寧可多一筆待決定衝突，不可讓沒看過別人改動的操作靜默生效）：
+//   unit_moved：move_unit 帶 fromParent（寫入當下的上層）與 fromPlaced（寫入當下這個單位是誰擺的：
+//     還沒被移動過是字串 'create'，否則是上一筆生效的移動操作的 id；就是 units.placed_op）。
+//     套用時任一個對不上，表示另一台已經移動過它，擱置。
+//     建立用固定的 'create' 而不用操作 id：兩台各自建立內容相同的同一個單位視為同一筆，兩台之後的移動都對得上。
+//     只比上層不夠：另一台把它移走又移回原來的上層，上層相同但寫的人沒看過那兩次移動。沒帶 fromPlaced 的也擱置。
+//     作者選改採後到者時跳過這項比對。
+//   unit_cycle：移動後沿 parent 會走回自己，擱置（改採後到者時照查，環還在就維持待決定）。
+//   unit_clash：同一個 id 被建立兩次而且內容不同，後到者擱置；只能保留先到者（要後到者的內容，用 update_unit、move_unit 改）。
+//     內容與目前完全相同的重複建立視為同一筆。
+//   unit_time_inverted：time_from 晚於 time_to（另一台改了另一端、或移動了時間點）。設計 5.9 沒有規定，先擱置。
+//   unit_ref_held：引用的單位（上層、based_on、要改或要移的對象）不存在，但建立它的那筆操作還在待決定：跟著擱置。
+//     作者解決上面那筆之後，這些要一筆一筆選改採後到者（不會自動重試）。
+//   其餘「引用的對象不存在」（單位、時間點、在場的實體）照設計 5.9 整筆略過（丟一般的 Error，重播時略過並警告）。
+//
+// 已知的保守誤報與缺口：
+//   - 同一台連續移動同一個單位，前一筆合併後被擱置，後一筆帶的是前一筆的識別，也被擱置。
+//   - update_unit 的 ord 是純屬性（設計 5.9），不帶上層：另一台並行把單位移到別的上層時，這個鍵會用在新的上層裡。
+//     Store 不寫這種操作（調順序一律用 move_unit）。
+//
+// 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
+import { nul, holdOp, V2_TYPES } from './registry.mjs';
+import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
+import { isOrdKey } from './ordkey.mjs';
+
+for (const t of ['create_unit', 'update_unit', 'move_unit']) V2_TYPES.add(t);
+
+const get = (db, sql, ...p) => db.prepare(sql).get(...p);
+const all = (db, sql, ...p) => db.prepare(sql).all(...p);
+const run = (db, sql, ...p) => db.prepare(sql).run(...p);
+const blank = (v) => v == null || v === '';
+
+export const ROUTE_CLOSED = '路線在第 2 步才開放';
+// units.placed_op 的值：還沒被移動過的單位是這個字串，移動過的是那筆 move_unit 的操作 id。
+export const PLACED_BY_CREATE = 'create';
+// update_unit 的欄位 → units 的欄
+export const UNIT_FIELDS = { title: 'title', kind: 'kind', status: 'status', source: 'source', present: 'present_json',
+  time_from: 'time_from', time_to: 'time_to', ord: 'ord' };
+
+// ---- 時間點的引用與先後（登記到 timepoints.mjs）----
+// 被單位的 time_from、time_to 引用的時間點不能移除。
+REF_COUNTERS.push((db, space, id) => get(db,
+  'SELECT COUNT(*) AS n FROM units WHERE space = ? AND (time_from = ? OR time_to = ?)', space, id, id).n);
+// 單位的 time_from 不得晚於 time_to（移動時間點之後也要成立）。
+ORDER_CHECKS.push((db, space, rank, pointId) => {
+  const rows = pointId == null
+    ? all(db, 'SELECT id, time_from, time_to FROM units WHERE space = ? AND time_from IS NOT NULL AND time_to IS NOT NULL ORDER BY id', space)
+    : all(db, `SELECT id, time_from, time_to FROM units WHERE space = ? AND time_from IS NOT NULL AND time_to IS NOT NULL
+        AND (time_from = ? OR time_to = ?) ORDER BY id`, space, pointId, pointId);
+  for (const u of rows) {
+    const a = rank.get(u.time_from);
+    const b = rank.get(u.time_to);
+    if (a !== undefined && b !== undefined && a > b) {
+      return `敘事單位 ${u.id} 的開始（${u.time_from}）會晚於結束（${u.time_to}）`;
+    }
+  }
+  return null;
+});
+
+// 單位的時間範圍有沒有問題：回 null 或 { problem: 'missing' | 'inverted', detail }。
+// 章節軸查時間點清單（timeRefProblem）；日期軸只比字串先後（格式由 Store 寫入前檢查）。
+export function unitTimeProblem(db, sp, from, to) {
+  if (sp.time_axis === 'chapter') return timeRefProblem(db, sp.id, { intervals: [[from, to]], points: [from, to] });
+  if (!blank(from) && !blank(to) && from > to) return { problem: 'inverted', detail: `開始的時間（${from}）晚於結束的時間（${to}）` };
+  return null;
+}
+
+// ---- 讀取 ----
+const byOrd = (a, b) => (a.ord !== b.ord ? (a.ord < b.ord ? -1 : 1) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+// 同一個上層底下的單位，依書裡的先後。parent 為 null 表示最上層（作品）。
+export function siblings(db, space, parent) {
+  const rows = parent == null
+    ? all(db, 'SELECT * FROM units WHERE space IS ? AND parent IS NULL', nul(space))
+    : all(db, 'SELECT * FROM units WHERE space IS ? AND parent = ?', nul(space), parent);
+  return rows.sort(byOrd);
+}
+
+// 整個空間的單位列，依書裡的先後（前序走訪，同層依 ord、再依 id）。
+export function orderedUnits(db, space) {
+  const rows = all(db, 'SELECT * FROM units WHERE space IS ?', nul(space));
+  const kids = new Map();
+  for (const r of rows) {
+    const list = kids.get(r.parent);
+    if (list) list.push(r); else kids.set(r.parent, [r]);
+  }
+  for (const list of kids.values()) list.sort(byOrd).reverse(); // 堆疊後進先出
+  const out = [];
+  const stack = [...(kids.get(null) ?? [])];
+  while (stack.length) {
+    const u = stack.pop();
+    out.push(u);
+    const sub = kids.get(u.id);
+    if (sub) for (const c of sub) stack.push(c);
+  }
+  return out;
+}
+
+// 書裡的先後：單位 id 的陣列。
+export function unitOrder(db, space) {
+  return orderedUnits(db, space).map((u) => u.id);
+}
+
+// 這個單位屬於哪一部作品：沿 parent 走到最上層。單位不存在、或資料壞到走不到最上層，回 null。
+export function workOf(db, unitId) {
+  const seen = new Set();
+  let cur = unitId;
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const u = get(db, 'SELECT parent FROM units WHERE id = ?', nul(cur));
+    if (!u) return null;
+    if (u.parent == null) return cur;
+    cur = u.parent;
+  }
+  return null;
+}
+
+// [workId, 它的 based_on, 再上一部, …]；遇到重複或不存在的就停。workId 不存在回空陣列。
+export function workChain(db, workId) {
+  const out = [];
+  const seen = new Set();
+  let cur = workId;
+  while (cur != null && !seen.has(cur)) {
+    const u = get(db, 'SELECT based_on FROM units WHERE id = ?', nul(cur));
+    if (!u) break;
+    seen.add(cur);
+    out.push(cur);
+    cur = u.based_on;
+  }
+  return out;
+}
+
+// 把 unitId 掛到 parent 底下會不會成環：從 parent 沿上層往上走，碰到 unitId 就是。
+export function wouldCycle(db, unitId, parent) {
+  const seen = new Set();
+  let cur = parent;
+  while (cur != null && !seen.has(cur)) {
+    if (cur === unitId) return true;
+    seen.add(cur);
+    cur = get(db, 'SELECT parent FROM units WHERE id = ?', cur)?.parent ?? null;
+  }
+  return false;
+}
+
+// 資料列 → 對外的單位物件（present 一律是陣列）。
+export function toUnit(r) {
+  return { id: r.id, parent: r.parent, kind: r.kind, title: r.title, ord: r.ord, timeFrom: r.time_from, timeTo: r.time_to,
+    route: r.route, status: r.status, source: r.source, present: r.present_json ? JSON.parse(r.present_json) : [], basedOn: r.based_on };
+}
+
+// ---- 欄位值的檢查與整理（Store 寫入前與套用層共用；不合法就丟錯）----
+function text(v, what) {
+  if (v == null) return null;
+  if (typeof v !== 'string') throw new Error(`${what} 要是字串：${JSON.stringify(v)}`);
+  return v;
+}
+
+function presentList(v) {
+  if (v == null) return null;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || x === '') || new Set(v).size !== v.length) {
+    throw new Error(`present 要是實體 id 的陣列（不重複）：${JSON.stringify(v)}`);
+  }
+  return v;
+}
+
+// 回傳整理過的值：time_from、time_to 的空字串當成沒有；present 是陣列或 null；其餘是字串或 null。
+export function unitFieldValue(field, value) {
+  switch (field) {
+    case 'title': case 'status': case 'source': return text(value, field);
+    case 'kind':
+      if (typeof value !== 'string' || value === '') throw new Error(`kind 要是非空字串：${JSON.stringify(value)}`);
+      return value;
+    case 'present': return presentList(value);
+    case 'time_from': case 'time_to': return blank(value) ? null : text(value, field);
+    case 'ord':
+      if (!isOrdKey(value)) throw new Error(`排序鍵只能含 0-9a-z，而且結尾不能是 0：${JSON.stringify(value)}`);
+      return value;
+    default: throw new Error(`未知的敘事單位欄位：${field}`);
+  }
+}
+
+// 最上層只能是作品，作品只能在最上層。
+export function checkKindLevel(kind, top) {
+  if (top && kind !== 'work') throw new Error(`最上層的單位只能是作品（kind 要是 work）：${JSON.stringify(kind)}`);
+  if (!top && kind === 'work') throw new Error('作品（work）只能在最上層，不能有上層單位');
+}
+
+// present 裡的實體都要在這個空間。
+export function checkPresent(db, space, present) {
+  for (const id of present ?? []) {
+    if (!get(db, 'SELECT 1 AS x FROM entities WHERE id = ? AND space IS ?', id, nul(space))) {
+      throw new Error(`在場者不在這個空間：${id}`);
+    }
+  }
+}
+
+// ---- 套用層 ----
+function storySpace(db, op) {
+  const sp = get(db, 'SELECT * FROM spaces WHERE id = ?', nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  if (sp.kind !== 'story') throw new Error(`敘事單位只能建在小說空間（${op.space} 是 ${sp.kind}）`);
+  return sp;
+}
+
+const unitRow = (db, id) => get(db, 'SELECT * FROM units WHERE id = ?', id);
+
+// 單位不存在時：建立它的那筆操作還在待決定，回那筆衝突的 id（呼叫端跟著擱置）；否則回 null（呼叫端丟錯）。
+// 只在「引用的單位不存在」這條少見的路上才掃待決定清單。
+function pendingCreate(db, space, unitId) {
+  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ? AND status = 'pending'
+    AND kind IN ('unit_time_inverted', 'unit_ref_held') ORDER BY id`, nul(space));
+  for (const c of rows) {
+    const held = JSON.parse(c.held_json);
+    if (held.type === 'create_unit' && held.data?.unitId === unitId) return c.id;
+  }
+  return null;
+}
+
+// 引用的單位不存在：回 [種類, 對象, 說明]（要擱置），或丟錯（整筆略過）。
+function missingUnit(db, space, unitId, what) {
+  const against = pendingCreate(db, space, unitId);
+  if (against == null) throw new Error(`找不到敘事單位：${unitId}（${what}）`);
+  return ['unit_ref_held', against, `${what} ${unitId} 的建立還在待決定，這筆跟著擱置`];
+}
+
+function createUnit(db, op) {
+  const d = op.data ?? {};
+  const sp = storySpace(db, op);
+  if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
+  if (!blank(d.route)) throw new Error(ROUTE_CLOSED);
+  const id = d.unitId;
+  const parent = d.parent ?? null;
+  if (parent !== null && (typeof parent !== 'string' || parent === '')) throw new Error(`上層單位的 id 要是非空字串：${JSON.stringify(parent)}`);
+  if (parent === id) throw new Error(`敘事單位不能當自己的上層：${id}`);
+  const n = { parent, kind: unitFieldValue('kind', d.kind), title: unitFieldValue('title', d.title), ord: unitFieldValue('ord', d.ord),
+    time_from: unitFieldValue('time_from', d.timeFrom), time_to: unitFieldValue('time_to', d.timeTo),
+    status: unitFieldValue('status', d.status), source: unitFieldValue('source', d.source),
+    present: unitFieldValue('present', d.present), based_on: d.basedOn ?? null };
+  checkKindLevel(n.kind, parent === null);
+  if (n.based_on !== null) {
+    if (typeof n.based_on !== 'string' || n.based_on === '') throw new Error(`basedOn 要是作品的 id：${JSON.stringify(n.based_on)}`);
+    if (n.kind !== 'work') throw new Error('basedOn 只能用在作品（work）上');
+    if (n.based_on === id) throw new Error(`作品不能以自己為本：${id}`);
+  }
+  const presentJson = n.present ? JSON.stringify(n.present) : null;
+
+  const cur = unitRow(db, id);
+  if (cur) {
+    // 同一個 id 被建立兩次：內容與目前完全相同視為同一筆；否則擱置，而且重試也不套用（只能保留先到者）。
+    const same = cur.space === sp.id && cur.parent === n.parent && cur.kind === n.kind && cur.title === n.title && cur.ord === n.ord
+      && cur.time_from === n.time_from && cur.time_to === n.time_to && cur.status === n.status && cur.source === n.source
+      && cur.present_json === presentJson && cur.based_on === n.based_on;
+    if (same) return undefined;
+    return holdOp(db, op, 'unit_clash', id,
+      `敘事單位 ${id} 已經存在，內容不同；只能保留先到者，要改內容請用 update_unit、move_unit`);
+  }
+
+  // 先做完所有會丟錯的檢查，最後才擱置：被擱置的操作之後重試時不該才發現資料有誤。
+  let hold = null;
+  if (parent !== null) {
+    const p = unitRow(db, parent);
+    if (!p) hold ??= missingUnit(db, sp.id, parent, '上層單位');
+    else if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${parent}`);
+  }
+  if (n.based_on !== null) {
+    const b = unitRow(db, n.based_on);
+    if (!b) hold ??= missingUnit(db, sp.id, n.based_on, 'basedOn 指的作品');
+    else if (b.space !== sp.id || b.kind !== 'work') throw new Error(`basedOn 要指向同一個空間的另一部作品：${n.based_on}`);
+  }
+  checkPresent(db, sp.id, n.present);
+  const tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
+  if (tp?.problem === 'missing') throw new Error(tp.detail);
+  if (tp) hold ??= ['unit_time_inverted', null, `敘事單位 ${id}：${tp.detail}`];
+  if (hold) return holdOp(db, op, ...hold);
+
+  run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
+    created_hlc, placed_op) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`,
+  id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, n.status, n.source, presentJson, n.based_on,
+  nul(op.hlc), PLACED_BY_CREATE);
+  return undefined;
+}
+
+// overwrites 裡的值：字串照原樣，陣列存 JSON，沒有值存空值。
+const owText = (v) => (v == null ? null : typeof v === 'string' ? v : JSON.stringify(v));
+
+function updateUnit(db, op) {
+  const d = op.data ?? {};
+  const sp = storySpace(db, op);
+  if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
+  if (!Object.hasOwn(UNIT_FIELDS, d.field)) throw new Error(`未知的敘事單位欄位：${d.field}`);
+  const field = d.field;
+  const col = UNIT_FIELDS[field];
+  const value = unitFieldValue(field, d.value);
+  const u = unitRow(db, d.unitId);
+  if (!u) return holdOp(db, op, ...missingUnit(db, sp.id, d.unitId, '要改的單位'));
+  if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
+  if (field === 'kind') checkKindLevel(value, u.parent == null);
+  if (field === 'present') checkPresent(db, sp.id, value);
+  const isTime = field === 'time_from' || field === 'time_to';
+  let tp = null;
+  if (isTime) {
+    tp = field === 'time_from' ? unitTimeProblem(db, sp, value, u.time_to) : unitTimeProblem(db, sp, u.time_from, value);
+    // 只管這筆操作自己引用的點；另一端是先前寫入的，缺了也不是這筆的錯
+    if (tp?.problem === 'missing') {
+      const own = unitTimeProblem(db, sp, value, null);
+      if (own) throw new Error(own.detail);
+      tp = null;
+    }
+  }
+
+  // 較晚者勝；時間戳相同比 JSON 字串，結果與套用順序無關
+  const curValue = field === 'present' ? (u.present_json ? JSON.parse(u.present_json) : null) : u[col];
+  const curJ = JSON.stringify(curValue);
+  const newJ = JSON.stringify(value);
+  const fieldH = get(db, 'SELECT hlc FROM unit_fields WHERE unit_id = ? AND field = ?', u.id, field)?.hlc ?? null;
+  const curH = fieldH ?? u.created_hlc;
+  const wins = curH == null ? true : op.hlc !== curH ? op.hlc > curH : newJ > curJ;
+  // 建立時沒給、之後也沒人寫過的欄位，第一次填值不算蓋掉別人的值（比照實體的摘要）
+  const ow = (oldV, newV) => (fieldH == null && curValue == null) || run(db,
+    'INSERT OR IGNORE INTO overwrites(id, entity_id, field, old_value, new_value, hlc) VALUES (?,?,?,?,?,?)',
+    `${op.id}:unit:${field}`, u.id, `unit.${field}`, owText(oldV), owText(newV), nul(op.hlc));
+  if (!wins) {
+    if (curJ !== newJ) ow(value, curValue);
+    return undefined;
+  }
+  // 另一台改了另一端、或移動了時間點，這一筆會讓開始晚於結束：擱置（設計 5.9 沒有規定，先擱置）
+  if (tp) return holdOp(db, op, 'unit_time_inverted', null, `敘事單位 ${u.id}：${tp.detail}`);
+  if (curJ !== newJ) ow(curValue, value);
+  run(db, `UPDATE units SET ${col} = ? WHERE id = ?`, field === 'present' ? (value ? newJ : null) : value, u.id);
+  run(db, `INSERT INTO unit_fields(unit_id, field, hlc) VALUES (?,?,?)
+    ON CONFLICT(unit_id, field) DO UPDATE SET hlc = excluded.hlc`, u.id, field, nul(op.hlc));
+  return undefined;
+}
+
+function moveUnit(db, op, opts = {}) {
+  const d = op.data ?? {};
+  const sp = storySpace(db, op);
+  if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
+  if (d.parent == null) throw new Error('最上層只能是作品，不能把單位移到最上層');
+  if (typeof d.parent !== 'string' || d.parent === '') throw new Error(`上層單位的 id 要是非空字串：${JSON.stringify(d.parent)}`);
+  if (d.parent === d.unitId) throw new Error(`敘事單位不能移到自己底下：${d.unitId}`);
+  const ord = unitFieldValue('ord', d.ord);
+  const u = unitRow(db, d.unitId);
+  if (!u) return holdOp(db, op, ...missingUnit(db, sp.id, d.unitId, '要移動的單位'));
+  if (u.space !== sp.id) throw new Error(`敘事單位不在這個空間：${d.unitId}`);
+  if (u.parent == null) throw new Error(`作品不能移到別的單位底下：${d.unitId}`);
+  const p = unitRow(db, d.parent);
+  if (!p) return holdOp(db, op, ...missingUnit(db, sp.id, d.parent, '新的上層單位'));
+  if (p.space !== sp.id) throw new Error(`上層單位不在這個空間：${d.parent}`);
+  // 寫入當下看到的擺放（上層，以及是哪一筆操作擺的）跟現在不同：另一台已經移動過它。
+  // 移走又移回原來的上層也算（上層相同、擺它的操作不同）；沒帶 fromPlaced 的一律算對不上。
+  if (!opts.retry && !(d.fromParent === u.parent && typeof d.fromPlaced === 'string' && d.fromPlaced === u.placed_op)) {
+    return holdOp(db, op, 'unit_moved', u.placed_op === PLACED_BY_CREATE ? null : u.placed_op,
+      `敘事單位 ${u.id} 已經被另一筆操作移動過（現在在 ${u.parent} 底下），跟這次移動寫入時看到的不同`);
+  }
+  if (wouldCycle(db, u.id, d.parent)) {
+    return holdOp(db, op, 'unit_cycle', p.placed_op === PLACED_BY_CREATE ? null : p.placed_op, `把 ${u.id} 移到 ${d.parent} 底下會成環（${d.parent} 已經在 ${u.id} 底下）`);
+  }
+  run(db, 'UPDATE units SET parent = ?, ord = ?, placed_op = ? WHERE id = ?', d.parent, ord, String(op.id), u.id);
+  // ord 的欄位時間戳只往後走：被擱置的移動之後才重試時，不把時間戳倒回去
+  const curH = get(db, 'SELECT hlc FROM unit_fields WHERE unit_id = ? AND field = ?', u.id, 'ord')?.hlc ?? u.created_hlc;
+  if (curH == null || String(op.hlc) > curH) {
+    run(db, `INSERT INTO unit_fields(unit_id, field, hlc) VALUES (?,?,?)
+      ON CONFLICT(unit_id, field) DO UPDATE SET hlc = excluded.hlc`, u.id, 'ord', nul(op.hlc));
+  }
+  return undefined;
+}
+
+export const unitHandlers = { create_unit: createUnit, update_unit: updateUnit, move_unit: moveUnit };

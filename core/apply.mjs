@@ -29,6 +29,7 @@ export function assertDbNotNewer(db) {
 import { nameKey } from './names.mjs';
 import { nul, RESOLVERS } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
+import { unitHandlers } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -276,6 +277,7 @@ function resolveConflict(db, op) {
 export const HANDLERS = {
   create_space: createSpace,
   ...timePointHandlers, // set_chapters 與四種時間點增量操作
+  ...unitHandlers, // create_unit、update_unit、move_unit
   create_entity: createEntity,
   update_entity: updateEntity,
   add_alias: addAlias,

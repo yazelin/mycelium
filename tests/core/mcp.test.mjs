@@ -41,9 +41,9 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'get_entity', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
-    'list_time_points', 'log_episode', 'merge_entities', 'move_time_point', 'neighbors', 'recall', 'remember', 'remove_time_point',
-    'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'update_time_point', 'upsert_entity']);
+  assert.deepEqual(names, ['add_alias', 'create_unit', 'get_entity', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
+    'list_time_points', 'list_units', 'log_episode', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
+    'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -75,7 +75,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 23);
+  assert.equal(out[1].result.tools.length, 27);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -185,6 +185,41 @@ test('時間點工具：插入、改名、移動、移除、列出；違規回 i
   assert.deepEqual(body(out[9]).map((p) => p.label), ['序章', '一', '第二章', '三']);
   const ops = store.oplog.readAll();
   assert.equal(ops.length, 1 + 6); // 建立空間＋六筆成功的寫入
+  assert.ok(ops.slice(1).every((o) => o.v === 2));
+  assert.deepEqual(store.listConflicts('demo'), []);
+});
+
+test('敘事單位工具：建立、改屬性、調順序、換上層、列出；違規回 isError 且操作檔沒有新行', async () => {
+  const body = (r) => JSON.parse(r.result.content[0].text);
+  const { out, store } = await session([
+    call(1, 'create_unit', { space: 'demo', id: '作品', kind: 'work', title: '示範作品' }),
+    call(2, 'create_unit', { space: 'demo', id: '卷二', parent: '作品', kind: '卷', title: '第二卷' }),
+    call(3, 'create_unit', { space: 'demo', id: '卷一', parent: '作品', kind: '卷', title: '第一卷', after: null }),
+    call(4, 'create_unit', { space: 'demo', id: '章', parent: '卷二', kind: '章', title: '倒敘的一章', timeFrom: '一', timeTo: '二', status: '草稿' }),
+    call(5, 'update_unit', { space: 'demo', unitId: '章', title: '倒敘的第一章', status: null, timeTo: '一' }),
+    call(6, 'move_unit', { space: 'demo', unitId: '章', parent: '卷一' }),
+    call(7, 'move_unit', { space: 'demo', unitId: '卷二', after: null }),
+    call(8, 'list_units', { space: 'demo' }),
+    call(9, 'list_units', { space: 'demo', parent: '作品' }),
+    call(10, 'create_unit', { space: 'demo', kind: '卷', title: '沒有上層的卷' }),
+    call(11, 'create_unit', { space: 'demo', parent: '作品', kind: '章', title: '支線', route: 'r1' }),
+    call(12, 'update_unit', { space: 'demo', unitId: '章', timeFrom: '二' }),
+    call(13, 'move_unit', { space: 'demo', unitId: '卷一', parent: '章' }),
+    call(14, 'remove_time_point', { space: 'demo', id: '一' }),
+    call(15, 'create_unit', { space: 'demo', title: '沒給種類' }),
+  ]);
+  for (const i of [0, 1, 2, 3, 4, 5, 6]) assert.equal(out[i].result.isError, undefined, out[i].result.content[0].text);
+  assert.deepEqual(body(out[0]), { unitId: '作品' });
+  assert.deepEqual(body(out[7]).map((u) => u.id), ['作品', '卷二', '卷一', '章']);
+  assert.deepEqual(body(out[8]).map((u) => u.id), ['卷二', '卷一']);
+  const 章 = body(out[7])[3];
+  assert.deepEqual([章.title, 章.status, 章.timeFrom, 章.timeTo, 章.parent, 章.present], ['倒敘的第一章', null, '一', '一', '卷一', []]);
+  for (const [i, re] of [[9, /最上層/], [10, /路線在第 2 步才開放/], [11, /晚於/], [12, /底下/], [13, /已被引用/], [14, /缺少必填參數：kind/]]) {
+    assert.equal(out[i].result.isError, true);
+    assert.match(out[i].result.content[0].text, re);
+  }
+  const ops = store.oplog.readAll();
+  assert.equal(ops.length, 1 + 4 + 3 + 2); // 建立空間、四筆建立、三筆欄位更新、兩筆移動
   assert.ok(ops.slice(1).every((o) => o.v === 2));
   assert.deepEqual(store.listConflicts('demo'), []);
 });
