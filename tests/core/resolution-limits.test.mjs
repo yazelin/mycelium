@@ -131,8 +131,29 @@ const CASES = [];
     (db) => assert.deepEqual([fact(db, 'ra').status, fact(db, 'rb').status, fact(db, 'g0').superseded_by], ['held', 'active', 'rb'])]);
 }
 
-test('只有 double_supersede 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
-  assert.deepEqual(Object.keys(RESOLVERS), ['double_supersede']);
+// ---- Task 8：double_correct、canon_downgrade 有專屬的 RESOLVERS（不走 retry 重跑；兩者都不適用 keep_both）----
+{
+  const h0 = mkOp('remember', { factId: 'h0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source' }, 10, { v: 4 });
+  const co = (factId, k, dev, canon = 'source') => mkOp('correct', { oldFactId: 'h0', oldFactGen: h0.id, reason: '寫錯', audience: 'public',
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon } }, k, { dev, v: 4 });
+  const ca = co('ca', 20, 'A'); const cb = co('cb', 21, 'B');
+  // 先到者沒被引用：撤下先到者、後到者生效、corrected_by 換成後到者
+  CASES.push(['double_correct（先到者沒被引用）', [...baseOps(), h0, ca, cb], cb.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'ca').status, fact(db, 'cb').status, fact(db, 'h0').corrected_by], ['held', 'active', cb.id])]);
+  const dep = rf('rr', 22, { object: { kind: 'fact', id: 'ca' }, objectGen: ca.id });
+  CASES.push(['double_correct（先到者已被引用）', [...baseOps(), h0, ca, dep, cb], cb.id, 'pending']);
+  // 後到者的等級低於舊事實（同時是兩種擱置時先判 double_correct）：撤下先到者之後重查等級不過，維持待決
+  const cl = co('cl', 21, 'B', 'proposed');
+  CASES.push(['double_correct（後到者等級較低）', [...baseOps(), h0, ca, cl], cl.id, 'pending']);
+  const low = co('lo', 20, 'B', 'derived');
+  CASES.push(['canon_downgrade', [...baseOps(), h0, low], low.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'lo').status, fact(db, 'h0').corrected_by], ['active', low.id])]);
+  // 決議前另一筆同範圍的更正已經生效：重查不過，維持待決
+  CASES.push(['canon_downgrade（同範圍已有別的更正）', [...baseOps(), h0, low, co('ok', 21, 'A')], low.id, 'pending']);
+}
+
+test('只有 double_supersede、double_correct、canon_downgrade 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'double_correct', 'double_supersede']);
 });
 
 for (const [kind, ops, heldId, want, check] of CASES) {

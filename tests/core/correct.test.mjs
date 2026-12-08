@@ -385,3 +385,78 @@ test('Store.remember 的 sameKindActive 不含已被更正的事實；帶作品�
   assert.deepEqual(same(W1).sameKindActive.map((x) => x.factId).sort(), [h.factId, n].sort());
   s.close();
 });
+
+// ---- 8-4：決議（RESOLVERS.double_correct、canon_downgrade）----
+const pick = (id, choice, k = 90, dev = 'A') => mkOp('resolve_conflict', { conflictId: id, choice }, k, { dev, v: 2 });
+
+test('double_correct 的決議：take_second 撤下先到者（事件 ignored、新事實 held、held_by 是這筆衝突）、後到者生效；keep_both 維持待決；決議後每種到達順序相同', (t) => {
+  quiet(t);
+  const a = cor(20, 'A', { factId: 'na', text: '橋邊' });
+  const b = cor(21, 'B', { factId: 'nb', text: '河邊' });
+  const { d } = assertEveryArrival([...baseOps(), base()], [a, b, pick(b.id, 'take_second')]);
+  assert.deepEqual([row(d, 'na').status, row(d, 'na').held_by, row(d, 'nb').status, row(d, 'nb').held_by, row(d, 'f0').corrected_by],
+    ['held', b.id, 'active', null, b.id]);
+  assert.deepEqual([ev(d, a.id).status, ev(d, b.id).status], ['ignored', 'active']);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.status, c.resolution]), [[b.id, 'resolved', 'take_second']]);
+  const k = assertThreeWay([...baseOps(), base(), a, b, pick(b.id, 'keep_both')]);
+  assert.deepEqual([k.conflicts[0].status, row(k, 'nb').status, row(k, 'f0').corrected_by], ['pending', 'held', a.id]);
+  // 帶作品範圍的兩筆：撤下先到者不動 corrected_by（範圍更正不寫這一欄）
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const aw = cor(20, 'A', { factId: 'na', work: 'w', workGen: w.id });
+  const bw = cor(21, 'B', { factId: 'nb', work: 'w', workGen: w.id });
+  const r = assertEveryArrival([...baseOps(), w, base()], [aw, bw, pick(bw.id, 'take_second')]);
+  assert.deepEqual([ev(r.d, aw.id).status, ev(r.d, bw.id).status, row(r.d, 'f0').corrected_by, row(r.d, 'nb').status], ['ignored', 'active', null, 'active']);
+});
+
+test('double_correct 的決議：先到者的新事實已被引用（事實的客體、事件的對象）就維持待決、依賴寫回相關事實；只撤回的先到者沒有新事實可查', (t) => {
+  quiet(t);
+  const a = cor(20, 'A', { factId: 'na' });
+  const b = cor(21, 'B', { factId: 'nb' });
+  const byFact = mkOp('remember', { factId: 'r1', subjectId: 'e2', predicate: '知道', object: { kind: 'fact', id: 'na' }, objectGen: a.id, audience: 'public', canon: 'source' }, 22, { v: 4 });
+  const byEvent = mkOp('correct', { oldFactId: 'na', oldFactGen: a.id, reason: '再改', audience: 'public', canon: 'source' }, 22, { v: 4 });
+  for (const [name, dep, related] of [['事實的客體', byFact, 'r1'], ['事件的對象', byEvent, 'na']]) {
+    const d = assertThreeWay([...baseOps(), base(), a, dep, b, pick(b.id, 'take_second')]);
+    const c = d.conflicts.find((x) => x.id === b.id);
+    assert.equal(c.status, 'pending', name);
+    assert.match(c.detail, /已經被.*引用/, name);
+    assert.ok(JSON.parse(c.facts_json).includes(related), name);
+    assert.deepEqual([row(d, 'na').status, row(d, 'nb').status, row(d, 'f0').corrected_by], ['active', 'held', a.id], name);
+  }
+  // 先到者只撤回（沒有新事實）：沒有依賴可查，照常撤下
+  const ra = cor(20, 'A', {});
+  const d = assertThreeWay([...baseOps(), base(), ra, b, pick(b.id, 'take_second')]);
+  assert.deepEqual([ev(d, ra.id).status, ev(d, b.id).status, row(d, 'f0').corrected_by], ['ignored', 'active', b.id]);
+});
+
+test('canon_downgrade 的決議：take_second 是作者接受較低等級的更正，重查舊事實與同範圍更正後生效；keep_both 維持待決；決議後重播、keep_first 永久', (t) => {
+  quiet(t);
+  const low = cor(20, 'B', { factId: 'n1', canon: 'proposed' });
+  const { d } = assertEveryArrival([...baseOps(), base()], [low, pick(low.id, 'take_second')]);
+  assert.deepEqual([row(d, 'n1').status, row(d, 'n1').held_by, ev(d, low.id).status, row(d, 'f0').corrected_by], ['active', null, 'active', low.id]);
+  const k = assertThreeWay([...baseOps(), base(), low, pick(low.id, 'keep_both')]);
+  assert.deepEqual([k.conflicts[0].status, row(k, 'n1').status], ['pending', 'held']);
+  // 跟 double_supersede 交錯：舊事實 ga 是先到的取代的新事實，被一筆低等級更正擱置著（held 的事件也算引用）
+  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't1', validFromGen: seedNode('t1'), audience: 'public', canon: 'proposed' }, 10, { v: 4 });
+  const sup = (factId, at, k, dev) => mkOp('supersede', { oldFactId: 'g0', oldFactGen: g0.id, at, atGen: seedNode(at), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon: 'source' } }, k, { dev, v: 4 });
+  const sa = sup('ga', 't2', 20, 'A'); const sb = sup('gb', 't4', 21, 'B');
+  const lowGa = mkOp('correct', { oldFactId: 'ga', oldFactGen: sa.id, reason: '寫錯', audience: 'public',
+    fact: { factId: 'gx', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '海邊' }, audience: 'public', canon: 'proposed' } }, 22, { dev: 'C', v: 4 });
+  // 先對 double_supersede 選改採後到者：要撤下 ga，但 ga 已被 lowGa 的事件引用，維持待決；之後接受 lowGa，ga 仍生效所以照套
+  const dd = assertThreeWay([...baseOps(), g0, sa, sb, lowGa, pick(sb.id, 'take_second', 91), pick(lowGa.id, 'take_second', 92)]);
+  assert.deepEqual(dd.conflicts.map((c) => [c.id, c.status]).sort(), [[sb.id, 'pending'], [lowGa.id, 'resolved']].sort());
+  // keep_first 是永久決議：之後再選 take_second 也不生效
+  const p = assertThreeWay([...baseOps(), base(), low, pick(low.id, 'keep_first', 90), pick(low.id, 'take_second', 91, 'B')]);
+  assert.deepEqual([p.conflicts[0].resolution, row(p, 'n1').status, row(p, 'f0').corrected_by], ['keep_first', 'held', null]);
+});
+
+test('決議後重播：晚到一筆更早、同範圍的更正，先到者換了；原本的選擇照新的對象套用（每種到達順序相同）', (t) => {
+  quiet(t);
+  const a = cor(20, 'A', { factId: 'na' });
+  const b = cor(21, 'B', { factId: 'nb' });
+  const early = cor(15, 'C', { factId: 'ne' });
+  // 沒有 early 時：b 擱置、take_second 撤下 a。early 晚到之後：a、b 都被 early 擋住；對 b 的選擇撤下 early、b 生效，a 維持待決
+  const { d } = assertEveryArrival([...baseOps(), base()], [a, b, pick(b.id, 'take_second'), early]);
+  assert.deepEqual([ev(d, early.id).status, ev(d, a.id).status, ev(d, b.id).status, row(d, 'f0').corrected_by], ['ignored', 'held', 'active', b.id]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]).sort(), [[a.id, 'double_correct', 'pending'], [b.id, 'double_correct', 'resolved']].sort());
+});

@@ -10,7 +10,8 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
 import { REF_KINDS } from './refs.mjs';
-import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS } from './registry.mjs';
+import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts, nul } from './registry.mjs';
+import { factDependents } from './events.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -60,3 +61,85 @@ V4_WHEN.correct = () => true;
 // correct（Task 8）：被擱置時，它要建立的新事實（只撤回的沒有）是連鎖擱置的對象；新事實帶時間點的引用（validFrom、validTo）。
 HELD_TARGET.correct = (d) => ['fact', d.fact?.factId];
 TIME_REF_OPS.add('correct');
+
+// ---- 決議（計畫 Task 8「7b 之後的更新」第 5 點；決議限制表與 tests/core/resolution-limits.test.mjs）----
+// 兩種都在 SAVEPOINT 裡整筆重查，不過就退回、維持待決並更新說明（回 false）；keep_both 不適用（回 false）。
+const get = (db, sql, ...p) => db.prepare(sql).get(...p);
+const run = (db, sql, ...p) => db.prepare(sql).run(...p);
+const sameScope = (db, factId, work, exceptOp) => get(db, `SELECT * FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active'
+  AND work IS ? AND op_id IS NOT ? ORDER BY hlc, id LIMIT 1`, factId, nul(work), exceptOp) ?? null;
+
+function correctResolver(name, body) {
+  return (db, row, choice) => {
+    if (choice !== 'take_second') return false;
+    const note = (msg) => {
+      run(db, 'UPDATE conflicts SET detail = ? WHERE id = ?', msg, row.id);
+      return false;
+    };
+    const held = JSON.parse(row.held_json);
+    const opId = String(held.id);
+    const second = get(db, "SELECT * FROM fact_events WHERE id = ? AND kind = 'correct' AND status = 'held'", opId);
+    if (!second) return note('被擱置的更正沒有事件可以改（資料有誤），這次選擇不生效');
+    const sp = get(db, 'SELECT * FROM spaces WHERE id = ?', second.space);
+    db.exec(`SAVEPOINT ${name}`);
+    const fail = (msg, related = []) => {
+      db.exec(`ROLLBACK TO ${name}`);
+      db.exec(`RELEASE ${name}`);
+      if (related.length) addRelatedFacts(db, row.id, related);
+      return note(msg);
+    };
+    const why = body(db, { row, second, sp, opId, held, fail });
+    if (why !== null) return why;
+    // 共同的重查與啟用：舊事實還生效、同範圍沒有別的生效更正、新事實還在
+    const old = get(db, 'SELECT * FROM facts WHERE id = ?', second.fact_id);
+    if (!old || old.status !== 'active') return fail(`要更正的事實 ${second.fact_id} 目前沒有生效${old ? `（${old.status}）` : ''}，這次選擇不生效（維持待決）`);
+    const other = sameScope(db, old.id, second.work, opId);
+    if (other) return fail(`事實 ${old.id} 在這個範圍已經有生效的更正（事件 ${other.id}），這次選擇不生效（維持待決）`);
+    if (second.by_fact != null) {
+      const nf = get(db, 'SELECT status FROM facts WHERE id = ?', second.by_fact);
+      if (!nf) return fail(`更正的新事實 ${second.by_fact} 不存在（資料有誤），這次選擇不生效（維持待決）`);
+      run(db, "UPDATE facts SET status = 'active', held_by = NULL WHERE id = ?", second.by_fact);
+    }
+    run(db, "UPDATE fact_events SET status = 'active' WHERE id = ?", second.id);
+    if (second.work == null) run(db, 'UPDATE facts SET corrected_by = ? WHERE id = ?', second.id, old.id);
+    db.exec(`RELEASE ${name}`);
+    return true;
+  };
+}
+
+// canon_downgrade：take_second 是作者接受這筆較低等級的更正（不再比等級），其餘照共同重查。
+RESOLVERS.canon_downgrade = correctResolver('cd_resolve', () => null);
+
+// double_correct：先到者是決議當下同一事實、同一個 work 值生效的那筆更正（不憑 against 猜，更早的操作可能晚到）。
+//   它的新事實被引用（factDependents，除了先到那筆事件本身，其餘都算，含這筆自己的事件）就維持待決、依賴寫回相關事實；
+//   否則撤下（事件 ignored、新事實 held、held_by 填這筆衝突；不帶作品的清掉 corrected_by），再查等級（後到者不能低於舊事實），
+//   最後照共同重查啟用後到者。
+RESOLVERS.double_correct = correctResolver('dc_resolve', (db, { row, second, sp, opId, held, fail }) => {
+  const first = sameScope(db, second.fact_id, second.work, opId);
+  if (first) {
+    if (first.by_fact != null) {
+      const deps = factDependents(db, first.by_fact, first.id); // 不算要撤下的那筆事件本身；後到這筆的事件照算
+      if (deps.length) {
+        const depFacts = deps.flatMap((x) => {
+          if (x.kind === 'fact') return [x.id];
+          const e = get(db, 'SELECT fact_id, by_fact FROM fact_events WHERE id = ?', x.id);
+          return e ? [e.fact_id, e.by_fact] : [];
+        });
+        return fail(`改採後到者要撤下先到的更正（事件 ${first.id}）的新事實 ${first.by_fact}，但它已經被 ${deps.map((x) => `${x.kind === 'fact' ? '事實' : '事件'} ${x.id}`).join('、')} 引用；`
+          + '撤下會讓這些引用失去依據，這次選擇不生效（維持待決）。可以保留先到者，或先處理那些引用', [first.by_fact, ...depFacts]);
+      }
+      run(db, "UPDATE facts SET status = 'held', held_by = ? WHERE id = ?", row.id, first.by_fact);
+    }
+    run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", first.id);
+    if (first.work == null) run(db, 'UPDATE facts SET corrected_by = NULL WHERE id = ? AND corrected_by = ?', first.fact_id, first.id);
+  }
+  const old = get(db, 'SELECT canon FROM facts WHERE id = ?', second.fact_id);
+  if (canonRulesOn(sp) && old) {
+    const mine = held.data?.fact ? held.data.fact.canon : held.data?.canon;
+    if (rankOf(mine) < rankOf(old.canon)) {
+      return fail(`撤下先到者之後重查：這筆更正的等級（${mine ?? '未分級'}）低於事實 ${second.fact_id} 目前的等級（${old.canon}）。`
+        + '要接受它，請先保留先到者，再另寫一筆更正（或由作者接受較低等級的更正）；這次選擇不生效（維持待決）');
+    }
+  }
+  return null;
+});
