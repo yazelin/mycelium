@@ -74,6 +74,7 @@ const READ_CALLS = (i) => ({
   findByHandle: (s) => s.findByHandle('demo', null, 'x'),
   listMerges: (s) => s.listMerges('demo'),
   listConflicts: (s) => s.listConflicts('demo', { audiences: everyone(s) }),
+  affectedFacts: (s) => s.affectedFacts('demo', { audiences: ['public'] }),
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
   getUnit: (s) => s.getUnit('demo', '作品', {}),

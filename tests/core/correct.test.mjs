@@ -267,3 +267,121 @@ test('重播：被擱置的更正，它的新事實被別的操作引用時連�
   const c = d.conflicts[0];
   assert.deepEqual([c.ref_kind, c.ref_id, JSON.parse(c.facts_json)], ['fact', 'n1', ['f0', 'n1']]);
 });
+
+// ---- 8-3：查詢的作品範圍、更正濾網、待審閱標記、affectedFacts ----
+test('續作範圍內的更正不影響原作的查詢（設計 5.5 的例子）', () => {
+  const { s, 甲, W1 } = story();
+  const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
+  const f = s.remember('s1', { subjectId: 甲, predicate: '是', objectText: '乙的兄長', canon: 'source', work: W1, audience: 'public', author: 't', sourceRef: REF }).factId;
+  assert.throws(() => s.correct('s1', f, { fact: { objectText: '乙的表兄', canon: 'proposed' }, work: W2, reason: '續作改寫' }), (e) => e.existing?.id === f);
+  s.correct('s1', f, { fact: { objectText: '乙的表兄', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改寫' });
+  const text = (work) => s.recall('s1', { names: ['甲某'], audiences: ['public'], work }).text;
+  assert.ok(text(W1).includes('兄長') && !text(W1).includes('表兄'), text(W1));
+  assert.ok(text(W2).includes('表兄') && !text(W2).includes('兄長'), text(W2));
+  // 其他查詢也一樣
+  const objs = (work) => s.getEntity('s1', 甲, { audiences: ['public'], work }).activeFacts.map((x) => x.object_text).sort();
+  assert.deepEqual([objs(W1), objs(W2)], [['乙的兄長'], ['乙的表兄']]);
+  const tl = (work) => s.timeline('s1', { audiences: ['public'], work }).map((x) => x.object_text);
+  assert.deepEqual([tl(W1), tl(W2)], [['乙的兄長'], ['乙的表兄']]);
+  const se = (work) => s.search('s1', '兄', { audiences: ['public'], work }).filter((h) => h.kind === 'fact').map((h) => h.fact.object_text).sort();
+  assert.deepEqual([se(W1), se(W2)], [['乙的兄長'], ['乙的表兄']]);
+  // 給的 work 不是作品就丟錯
+  const c1 = s.createUnit('s1', { parent: W1, kind: '章', title: '第一章' });
+  for (const q of [() => text(c1), () => objs('沒有'), () => tl(c1), () => se(c1), () => s.neighbors('s1', 甲, { audiences: ['public'], work: c1 })]) {
+    assert.throws(q, /作品/);
+  }
+  s.close();
+});
+
+test('proposed 可以在之後的時間點取代 source；同一時間點的改寫要用 correct', () => {
+  const { s, 甲 } = story();
+  const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't', sourceRef: REF }).factId;
+  s.supersede('s1', f, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+  assert.ok(s.recall('s1', { names: ['甲某'], at: 't4', audiences: ['public'] }).text.includes('城裡'));
+  assert.ok(s.recall('s1', { names: ['甲某'], at: 't7', audiences: ['public'] }).text.includes('山上'));
+  assert.throws(() => s.correct('s1', f, { fact: { objectText: '海邊' }, reason: 'x' }), (e) => e.existing?.id === f);
+  s.close();
+});
+
+test('沒給作品時：被更正（不分作品）的事實不回傳，新事實回傳；作品範圍內的更正只在查那部作品（含續作鏈）時生效', () => {
+  const { s, 甲, W1 } = story();
+  const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
+  const W3 = s.createUnit('s1', { kind: 'work', title: '續作的續作', basedOn: W2 });
+  const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
+  const g = s.remember('s1', { subjectId: 甲, predicate: '有', objectText: '刀', audience: 'public', author: 't' }).factId;
+  s.correct('s1', f, { fact: { objectText: '橋邊' }, reason: '寫錯' });
+  s.correct('s1', g, { fact: { objectText: '劍' }, work: W2, reason: '續作改寫' });
+  const objs = (work) => s.getEntity('s1', 甲, { audiences: ['public'], work }).activeFacts.map((x) => x.object_text).sort();
+  assert.deepEqual(objs(undefined), ['刀', '劍', '橋邊']);
+  assert.deepEqual(objs(W1), ['刀', '橋邊']);
+  assert.deepEqual(objs(W2), ['劍', '橋邊']);
+  assert.deepEqual(objs(W3), ['劍', '橋邊']);
+  // 輸出的事實帶 work、canon
+  const one = s.getEntity('s1', 甲, { audiences: ['public'], work: W2 }).activeFacts.find((x) => x.object_text === '劍');
+  assert.deepEqual([one.work, one.canon], [W2, 'proposed']);
+  s.close();
+});
+
+test('correct 回傳受影響的事實（三層客體鏈）；它們在輸出帶待審閱標記，recall 文字也標；affectedFacts 列出待審閱的事實', () => {
+  const { s, 甲, 乙 } = story();
+  const 丙 = s.upsertEntity('s1', { type: 'person', name: '丙某' }).entityId;
+  const 丁 = s.upsertEntity('s1', { type: 'person', name: '丁某' }).entityId;
+  const X = s.remember('s1', { subjectId: 甲, predicate: '持有', objectText: '鑰匙', audience: 'public', author: 't' }).factId;
+  const Y = s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: X }, audience: 'public', author: 't' }).factId;
+  const Z = s.remember('s1', { subjectId: 丙, predicate: '聽說', object: { kind: 'fact', id: Y }, audience: 'public', author: 't' }).factId;
+  const Q = s.remember('s1', { subjectId: 丁, predicate: '懷疑', object: { kind: 'fact', id: Z }, audience: 'public', author: 't' }).factId;
+  const R = s.remember('s1', { subjectId: 丁, predicate: '記得', object: { kind: 'fact', id: Q }, audience: 'public', author: 't' }).factId;
+  const P = s.remember('s1', { subjectId: 丁, predicate: '暗中知道', object: { kind: 'fact', id: X }, audience: 'person:丁', author: 't' }).factId;
+  const r = s.correct('s1', X, { fact: { objectText: '令牌' }, reason: '原文寫錯' });
+  assert.deepEqual(r.affected, [Q, Y, Z].sort());
+  assert.equal(r.hiddenAffected, 1);
+  const y = s.getEntity('s1', 乙, { audiences: ['public'] }).activeFacts.find((x) => x.id === Y);
+  assert.equal(y.needs_review, true);
+  const z = s.getEntity('s1', 丙, { audiences: ['public'] }).activeFacts.find((x) => x.id === Z);
+  assert.equal(z.needs_review, true);
+  // 第四層之後不再標
+  const rr = s.getEntity('s1', 丁, { audiences: ['public'] }).activeFacts.find((x) => x.id === R);
+  assert.equal('needs_review' in rr, false);
+  // 沒被影響的不帶這個欄位
+  const x2 = s.getEntity('s1', 甲, { audiences: ['public'] }).activeFacts;
+  assert.ok(x2.every((x) => !('needs_review' in x)));
+  const text = s.recall('s1', { names: ['乙某'], audiences: ['public'], hops: 0 }).text;
+  assert.ok(text.includes('引用的設定已被更正，待審閱'), text);
+  assert.ok(text.includes('鑰匙'), `客體內容用被更正前的舊句子：${text}`);
+  assert.deepEqual(s.affectedFacts('s1', { audiences: ['public'] }), [Q, Y, Z].sort());
+  assert.deepEqual(s.affectedFacts('s1', { audiences: ['public', 'person:丁'] }), [P, Q, Y, Z].sort());
+  assert.throws(() => s.affectedFacts('s1', {}), /可見範圍/);
+  assert.throws(() => s.affectedFacts('s1'), /可見範圍/);
+  s.close();
+});
+
+test('客體在作品範圍外：跟看不到一樣整條不呈現；superseded_by 指向被更正或範圍外的事實時清成 null', () => {
+  const { s, 甲, 乙, W1 } = story();
+  const W2 = s.createUnit('s1', { kind: 'work', title: '另一部', basedOn: null });
+  const X = s.remember('s1', { subjectId: 甲, predicate: '持有', objectText: '鑰匙', work: W2, audience: 'public', author: 't' }).factId;
+  const Y = s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: X }, audience: 'public', author: 't' }).factId;
+  const ids = (work) => s.getEntity('s1', 乙, { audiences: ['public'], work }).activeFacts.map((x) => x.id);
+  assert.deepEqual([ids(W1), ids(W2), ids(undefined)], [[], [Y], [Y]]);
+  assert.equal(s.recall('s1', { names: ['乙某'], audiences: ['public'], work: W1 }).text.includes('鑰匙'), false);
+  // superseded_by：f 被 n 取代，n 被更正（不分作品）
+  const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', audience: 'public', author: 't' }).factId;
+  const n = s.supersede('s1', f, { at: 't6', objectText: '山上', audience: 'public', author: 't' }).factId;
+  const past = () => s.getEntity('s1', 甲, { audiences: ['public'] }).pastFacts.find((x) => x.id === f);
+  assert.equal(past().superseded_by, n);
+  s.correct('s1', n, { fact: { objectText: '海邊' }, reason: '寫錯' });
+  assert.equal(past().superseded_by, null);
+  s.close();
+});
+
+test('Store.remember 的 sameKindActive 不含已被更正的事實；帶作品時不含範圍外的事實', () => {
+  const { s, 甲, W1 } = story();
+  const W2 = s.createUnit('s1', { kind: 'work', title: '另一部' });
+  const f = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', audience: 'public', author: 't' }).factId;
+  const g = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', work: W2, audience: 'public', author: 't' }).factId;
+  const n = s.correct('s1', f, { fact: { objectText: '橋邊' }, reason: '寫錯' }).factId;
+  const same = (work) => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '海邊', audience: 'public', author: 't', work });
+  const h = same(undefined);
+  assert.deepEqual(h.sameKindActive.map((x) => x.factId).sort(), [g, n].sort());
+  assert.deepEqual(same(W1).sameKindActive.map((x) => x.factId).sort(), [h.factId, n].sort());
+  s.close();
+});

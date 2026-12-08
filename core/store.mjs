@@ -6,7 +6,7 @@ import { Hlc, ulid } from './ids.mjs';
 import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
-import { attachQueries } from './query.mjs';
+import { attachQueries, outOfScope, corrected } from './query.mjs';
 import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
@@ -14,7 +14,7 @@ import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt } from './events.mjs';
 import { checkCanon, checkSourceRef, rankOf } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
-  ROUTE_CLOSED } from './units.mjs';
+  ROUTE_CLOSED, workChain } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
@@ -237,7 +237,7 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -907,12 +907,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         subjIds = [subj, ...all_('SELECT id FROM entities WHERE space = ? AND merged_into IS NOT NULL', space)
           .map((r) => r.id).filter((id) => id !== subj && resolve(id) === subj)];
       }
+      // Task 8：不含已被更正的；帶作品時不含範圍外的（作品鏈之外的事實、在作品鏈內被更正的）
+      const sc = work != null ? { chain: new Set(workChain(db, work)) } : { chain: null };
       const sameKindActive = all_(
-        `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, object_ref, audience FROM facts
+        `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, object_ref, audience, work, corrected_by FROM facts
          WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ? AND status = 'active'
-           AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
+           AND corrected_by IS NULL AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
         space, predicate ?? null, subjKind, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)
+        .filter((f) => !outOfScope(f, sc) && !corrected(db, f, sc))
         .filter((f) => !(supersedes ?? []).includes(f.id))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
           object: f.object_entity ?? f.object_text ?? f.object_fact ?? f.object_ref ?? null }));
