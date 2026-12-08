@@ -694,11 +694,12 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       let obj = object != null ? refArg(object, 'object') : null;
       let subjId = sub ? sub.id : subjectId;
       const hasOld = Array.isArray(supersedes) && supersedes.length > 0;
-      const sp = sub || obj || hasOld ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
+      const refsFact = objectFact != null && objectFact !== '';
+      const sp = sub || obj || hasOld || refsFact ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
       if ((sub || obj) && !sp) throw new Error(`找不到空間：${space}`);
-      // 寫成版本 2 的條件：主體不是實體、客體用 object 給，或在小說空間取代舊事實（版本 2 才帶得了被取代那條的建立身分）。
-      // 社交空間一律不寫版本 2。
-      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || (hasOld && sp?.kind === 'story');
+      // 寫成版本 2 的條件：主體不是實體、客體用 object 給，或在小說空間取代舊事實、引用另一條事實（含舊欄位 objectFact；
+      // 版本 2 才帶得了那條事實的建立身分）。社交空間一律不寫版本 2。
+      let v2 = (sub != null && sub.kind !== 'entity') || obj != null || ((hasOld || refsFact) && sp?.kind === 'story');
       if (v2 && sp.kind !== 'story') {
         const plain = (!sub || sub.kind === 'entity') && ['entity', 'fact', 'text'].includes(obj?.kind ?? 'text');
         if (!plain) throw new Error(`敘事單位、時間點這類引用只能用在小說空間（${space} 是 ${sp.kind}）`);

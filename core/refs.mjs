@@ -69,6 +69,17 @@ function isRememberOf(conflict, factId) {
   return held.type === 'remember' && held.data?.factId === factId;
 }
 
+// 這個 id 的事實有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
+// 給不帶建立身分的引用用（版本 1 的 objectFact、supersedes）：只認 id 分不出指的是哪一筆寫入，
+// 只要這個 id 有寫入沒生效就跟著擱置，不讓引用懸空或接到別台同 id 的事實上。改採後到者而生效的不算。
+export function heldFactWrite(db, space, factId) {
+  const placeholders = FACT_CONFLICTS.map(() => '?').join(',');
+  const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ? AND kind IN (${placeholders})
+    AND (status = 'pending' OR resolution = 'keep_first') ORDER BY id`, nul(space), ...FACT_CONFLICTS);
+  for (const c of rows) if (isRememberOf(c, factId)) return c.id;
+  return null;
+}
+
 // 用 id 與建立身分（facts.created_op）找操作指的那條事實。回 { f }，或 { why: [種類, 對象, 說明] }（要擱置）；
 // 從來沒有這條事實、或它確實在別的空間，丟錯（引用的對象不存在，整筆略過）。
 // 給所有會引用事實的版本 2 操作共用（Task 7 的 supersede、correct 也用它）。

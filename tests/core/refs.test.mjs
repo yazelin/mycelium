@@ -234,8 +234,11 @@ test('只用舊欄位寫入，操作不帶 v', () => {
   assert.equal('v' in op, false);
   assert.equal(JSON.stringify(op.data), JSON.stringify({ factId: f, subjectId: 甲, predicate: '認識', validFrom: 't1', audience: 'public', author: 't',
     objectEntity: 乙, validTo: 't4', confidence: 0.5 }));
+  // 引用另一條事實：小說空間一律寫版本 2、帶那條事實的建立身分（舊欄位也是）
   s.remember('s1', { subjectId: 甲, predicate: '知道', objectFact: f, audience: 'public', author: 't' });
-  assert.equal('v' in lastOp(s), false);
+  op = lastOp(s);
+  assert.deepEqual([op.v, op.data.object, op.data.objectGen, 'objectFact' in op.data],
+    [2, { kind: 'fact', id: f }, s.db.prepare('SELECT created_op FROM facts WHERE id = ?').get(f).created_op, false]);
   s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', audience: 'public', author: 't', supersedes: [] });
   assert.equal('v' in lastOp(s), false);
   // 主體用新寫法但是實體、客體用舊欄位：寫出來的還是版本 1，欄位相同
@@ -743,6 +746,83 @@ test('保留先到者跨重播有效（敘事單位、時間點各一種衝突�
   // 移動沒到（移除自己不會被擱置）＋決議：一樣不採用
   const r5 = assertEveryArrival(baseOps(), [del, keep]);
   assert.deepEqual([r5.d.time_points.filter((p) => p.id === 't2').length, r5.d.conflicts.map((c) => [c.kind, c.status])], [1, [['declined', 'resolved']]]);
+});
+
+// 引用的事實被擱置或被決定不採用：不管用哪種格式引用，都跟著擱置，不留下指向不存在事實的資料。
+test('依賴鏈：被決定不採用的事實，用舊欄位引用它的（版本 1）、再引用那一筆的，都各自擱置；兩台實際 Store、決議先到後到都一樣', (t) => {
+  quiet(t);
+  // f1 的客體是 demo 種類：A 這台的程式不認得（擱置），B 這台認得（生效）
+  const f1 = rf('f1', 20, { predicate: '定稿圖是', object: { kind: 'demo', id: '圖一' } }, 'C');
+  // 較早版本的程式寫的版本 1 引用（現在的 Store 在小說空間會寫版本 2）
+  const f2old = v1('f2old', 21, { predicate: '知道', objectFact: 'f1' }, 'B');
+  const supOld = v1('f4old', 22, { predicate: '住在', objectText: '山上', validFrom: 't3', supersedes: ['f1'] }, 'B');
+  const base = [...baseOps(), f1, f2old, supOld];
+  const seed = (cfg) => {
+    fs.mkdirSync(cfg.opsDir, { recursive: true });
+    fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), base.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  };
+  const demo = { exists: () => true, label: (db, id) => `示範圖（${id}）`, asSubject: true };
+  // B：認得 demo。f1 生效，接著用 Store 寫引用 f1 的 f2、引用 f2 的 f3、引用舊格式 f2old 的 f3old
+  const cfgB = mkdirs(); seed(cfgB);
+  REF_KINDS.demo = demo;
+  let written;
+  let ids;
+  try {
+    const b = openStore(cfgB);
+    const n = lines(b);
+    const f2 = b.remember('s1', { subjectId: 'e1', predicate: '知道', objectFact: 'f1', audience: 'public', author: 't' }).factId;
+    const f3 = b.remember('s1', { subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: f2 }, audience: 'public', author: 't' }).factId;
+    const f3old = b.remember('s1', { subjectId: 'e2', predicate: '聽說', object: { kind: 'fact', id: 'f2old' }, audience: 'public', author: 't' }).factId;
+    assert.equal(b.getEntity('s1', 'e1', { audiences: ['public'] }).activeFacts.length, 3); // f2old、f4old、f2 都查得到（f1 被 f4old 取代了）
+    written = b.oplog.readAll().sort((x, y) => (x.hlc < y.hlc ? -1 : 1)).slice(n);
+    ids = { f2, f3, f3old };
+    assert.deepEqual(written.map((o) => o.v), [2, 2, 2]);
+    b.close();
+  } finally { delete REF_KINDS.demo; }
+  // A：不認得 demo。f1 被擱置，作者決定不採用（真的 Store 寫的決議，時間在 B 的寫入之後）
+  const cfgA = mkdirs(); seed(cfgA);
+  const a = openStore(cfgA);
+  a.resolveConflict('s1', f1.id, 'keep_first');
+  const decision = lastOp(a);
+  a.close();
+  const heldIds = [f2old.id, supOld.id, ...written.map((o) => o.id)].sort();
+  const expectAll = (d, f1Kind, tag) => {
+    assert.deepEqual(d.facts, [], tag); // 沒有任何事實留下，更沒有指向不存在事實的
+    assert.deepEqual(d.conflicts.filter((c) => c.id === f1.id).map((c) => [c.kind, c.status, c.resolution]), [[f1Kind, 'resolved', 'keep_first']], tag);
+    assert.deepEqual(d.conflicts.filter((c) => c.id !== f1.id).map((c) => [c.id, c.kind, c.status]).sort(),
+      heldIds.map((id) => [id, 'fact_ref_held', 'pending']), tag);
+  };
+  // A 的程式（不認得 demo）：B 的三筆與決議的每一種到達順序
+  const tail = [...written, decision];
+  const ra = assertEveryArrival(base, tail);
+  assert.equal(ra.count, 24);
+  expectAll(ra.d, 'fact_kind_unknown', 'A');
+  // B 的程式（認得 demo）：f1 本來生效，決議晚到把它撤回；先到後到都一樣
+  REF_KINDS.demo = demo;
+  try {
+    const rb = assertEveryArrival(base, tail);
+    expectAll(rb.d, 'declined', 'B');
+    assertThreeWay([...base, ...tail], { late: [decision.id] });
+    assertThreeWay([...base, ...tail], { late: [f1.id, written[0].id] });
+    // 真的 B：決議同步進來後重開，查不到這些事實，待決定清單看得到每一筆
+    fs.writeFileSync(path.join(cfgB.opsDir, 'from-a.jsonl'), JSON.stringify(decision) + '\n');
+    const b = openStore(cfgB);
+    for (const e of ['e1', 'e2']) assert.deepEqual(b.getEntity('s1', e, { audiences: ['public'] }).activeFacts, []);
+    assert.deepEqual(b.search('s1', '知道', { audiences: ['public'] }).facts ?? [], []);
+    assert.deepEqual(b.listConflicts('s1', { status: 'pending' }).map((c) => c.conflictId).sort(), heldIds);
+    assert.equal(b.db.prepare("SELECT COUNT(*) AS n FROM facts f WHERE f.object_kind = 'fact' AND NOT EXISTS (SELECT 1 FROM facts g WHERE g.id = f.object_ref)").get().n, 0);
+    b.close();
+    // 對照：沒有決議時（B 的程式），整條鏈照常生效，一筆衝突都沒有
+    const free = assertThreeWay([...base, ...written]);
+    assert.deepEqual([factIds(free), free.conflicts], [['f1', 'f2old', 'f4old', ids.f2, ids.f3, ids.f3old].sort(), []]);
+  } finally { delete REF_KINDS.demo; }
+  // 版本 1 引用的事實從來不存在：照舊寫入、不擱置（歷史語意不變）
+  const d0 = assertThreeWay([...baseOps(), v1('g1', 20, { predicate: '知道', objectFact: '沒有這條' }), v1('g2', 21, { objectText: '城裡', validFrom: 't1', supersedes: ['也沒有'] })]);
+  assert.deepEqual([factIds(d0), d0.conflicts], [['g1', 'g2'], []]);
+  // 還在待決定（沒下決議）也一樣跟著擱置；改採後到者：上游還沒生效就維持待決定
+  const d1 = assertThreeWay([...base, pick(f2old.id, 'take_second', 40)], { late: [f1.id] });
+  assert.deepEqual(d1.conflicts.map((c) => [c.id, c.kind, c.status, c.against]).sort((x, y) => (x[0] < y[0] ? -1 : 1)),
+    [[f2old.id, 'fact_ref_held', 'pending', f1.id], [supOld.id, 'fact_ref_held', 'pending', f1.id], [f1.id, 'fact_kind_unknown', 'pending', null]]);
 });
 
 // ---- Store ----

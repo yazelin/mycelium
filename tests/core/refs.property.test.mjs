@@ -138,6 +138,14 @@ function generate(seed) {
         { subjectKind: 'time_point', subjectId: 't0', object: { kind: 'text', text: '丁' } }, { object: { kind: 'text' } }]);
       op = rem({ factId: fid(), ...bad });
       invalid.add(op.id);
+    } else if (roll < 0.61 && facts.length) {
+      // 版本 1 的 remember（較早版本的程式寫的）：用舊欄位引用、或取代這台看到的事實，不帶任何身分。
+      // 目標多挑共用 id 與後來才寫的事實（合併後它的寫入可能被擱置、被決定不採用）
+      const sharedF = facts.filter((f) => SHARED_FACTS.includes(f.id));
+      const f = sharedF.length && r.next() < 0.5 ? r.pick(sharedF) : facts[facts.length - 1 - r.int(Math.min(3, facts.length))];
+      const data = { factId: fid(), subjectId: 'e1', predicate: '知道', audience: 'public', author: name };
+      if (r.next() < 0.7) data.objectFact = f.id; else { data.objectText = `取代${k}`; data.supersedes = [f.id]; }
+      op = mk('remember', data, k, name, 's1', 0);
     } else {
       // 版本 2 的 remember：主體、客體、時間各自隨機
       const data = { factId: fid() };
@@ -188,7 +196,7 @@ function generate(seed) {
 }
 
 const newStats = () => ({ remembers: 0, applied: 0, held: 0, rejected: 0, unitRefs: 0, unitHeld: 0, pointRefs: 0, pointHeld: 0, pointAfterEvent: 0,
-  factRefs: 0, factHeld: 0, clash: 0, supersedes: 0, supersedeEffects: 0, supersedeHeld: 0, timeChecks: 0, timeHeld: 0, viaResolve: 0, noGenHeld: 0, byKind: {} });
+  factRefs: 0, factHeld: 0, clash: 0, supersedes: 0, supersedeEffects: 0, supersedeHeld: 0, v1Refs: 0, v1Held: 0, declinedOps: 0, declinedWouldApply: 0, timeChecks: 0, timeHeld: 0, viaResolve: 0, noGenHeld: 0, byKind: {} });
 
 function stepCheck({ ops, seen, invalid }) {
   const db = openDb(':memory:');
@@ -286,7 +294,9 @@ function stepCheck({ ops, seen, invalid }) {
       else assert.ok(inSpace('entities', f.subject_id), `${where}：事實 ${f.id} 的主體實體不在同一個空間`);
       if (f.object_kind === 'unit') assert.ok(inSpace('units', f.object_ref), `${where}：事實 ${f.id} 的客體單位不在同一個空間`);
       if (f.object_kind === 'entity') assert.ok(inSpace('entities', f.object_ref), `${where}：事實 ${f.id} 的客體實體不在同一個空間`);
-      if (f.object_kind === 'fact') assert.ok(inSpace('facts', f.object_ref), `${where}：事實 ${f.id} 的客體事實不在同一個空間`);
+      if (f.object_kind === 'fact') assert.ok(inSpace('facts', f.object_ref), `${where}：事實 ${f.id} 的客體事實 ${f.object_ref} 不存在或不在同一個空間（懸空）`);
+      if (f.object_fact != null) assert.ok(inSpace('facts', f.object_fact), `${where}：事實 ${f.id} 的 object_fact ${f.object_fact} 不存在（懸空）`);
+      if (f.superseded_by != null) assert.ok(inSpace('facts', f.superseded_by), `${where}：事實 ${f.id} 的 superseded_by ${f.superseded_by} 不存在（懸空）`);
       if (f.object_kind === 'time_point') assert.ok(list.includes(f.object_ref), `${where}：事實 ${f.id} 引用的時間點 ${f.object_ref} 不在清單裡`);
       for (const t of [f.valid_from, f.valid_to]) if (t != null) assert.ok(list.includes(t), `${where}：事實 ${f.id} 的時間 ${t} 不在清單裡`);
       if (f.valid_from != null && f.valid_to != null) assert.ok(list.indexOf(f.valid_from) <= list.indexOf(f.valid_to), `${where}：事實 ${f.id} 的開始晚於結束`);
@@ -294,6 +304,13 @@ function stepCheck({ ops, seen, invalid }) {
     }
   };
 
+  // 被決定不採用的操作：測試自己從操作紀錄算（有一筆保留先到者指著它、同一個空間、排在它之後）
+  const declined = new Set();
+  for (const r of ops) {
+    if (r.type !== 'resolve_conflict' || r.data.choice !== 'keep_first') continue;
+    const x = byId.get(r.data.conflictId);
+    if (x && !['create_space', 'resolve_conflict'].includes(x.type) && x.space === r.space && compareOps(x, r) < 0) declined.add(x.id);
+  }
   let warned = [];
   const quiet = console.warn; console.warn = (m) => { warned.push(String(m)); };
   try {
@@ -311,7 +328,7 @@ function stepCheck({ ops, seen, invalid }) {
       const factsBefore = new Map(db.prepare('SELECT id, valid_to, superseded_by FROM facts').all().map((f) => [f.id, f]));
       const factsDump = isRem ? J(db.prepare('SELECT * FROM facts ORDER BY id').all()) : null;
       const heldUnitExisted = held?.type === 'create_unit' ? !!one('SELECT 1 AS x FROM units WHERE id = ?', held.data.unitId) : false;
-      replayOp(db, op);
+      replayOp(db, op, { declined });
       const after = listOf('s1');
       const conflict = one('SELECT kind, status FROM conflicts WHERE id = ?', op.id);
       const rejected = warned.some((m) => m.includes(`略過無法套用的操作 ${op.id}（`));
@@ -332,8 +349,25 @@ function stepCheck({ ops, seen, invalid }) {
       if (isRem && op.v !== 2 && !existed && one('SELECT 1 AS x FROM facts WHERE id = ?', d.factId)) factMaker.set(d.factId, op);
       // 作者選了改採後到者，被擱置的 remember 生效
       if (held?.type === 'remember' && !heldFactExisted && one('SELECT 1 AS x FROM facts WHERE id = ?', held.data.factId)) {
-        stats.viaResolve++;
-        checkApplied(byId.get(held.id), null, before, factsBefore);
+        assert.ok(!declined.has(held.id), `${held.id} 被決定不採用，卻因為較早的改採後到者而生效`);
+        if (held.v === 2) { stats.viaResolve++; checkApplied(byId.get(held.id), null, before, factsBefore); }
+        else factMaker.set(held.data.factId, byId.get(held.id));
+      }
+      // 被決定不採用的操作：不得生效，而且留著衝突紀錄
+      if (declined.has(op.id) && !rejected) {
+        stats.declinedOps++;
+        assert.ok(conflict, `${op.id} 被決定不採用，卻沒有衝突紀錄`);
+        if (conflict.kind === 'declined') stats.declinedWouldApply++;
+        if (isRem) assert.equal(one('SELECT 1 AS x FROM facts WHERE created_op = ?', op.id), undefined, `${op.id} 被決定不採用，卻寫出了事實`);
+        if (isRem) assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id} 被決定不採用，卻改了事實`);
+      }
+      // 版本 1 的引用（不帶身分）：結局只能是生效或擱置；生效的話它指的事實要在（下面 invariants 逐列查，不得懸空）
+      if (isRem && op.v !== 2 && seen.has(op.id) && (d.objectFact || d.supersedes)) {
+        stats.v1Refs++;
+        if (conflict) {
+          stats.v1Held++;
+          assert.equal(J(db.prepare('SELECT * FROM facts ORDER BY id').all()), factsDump, `${op.id}（版本 1）被擱置卻改了事實`);
+        } else assert.ok(!existed && one('SELECT 1 AS x FROM facts WHERE created_op = ?', op.id), `${op.id}（版本 1 的引用）沒生效也沒擱置`);
       }
       if (isRem && op.v === 2 && seen.has(op.id)) {
         stats.remembers++;
@@ -397,6 +431,8 @@ test(`引用種類性質測試：${FULL} 組到達順序＋${FULL + SPEC_ONLY} �
   enough(total.timeChecks > 60 && total.timeHeld > 15, `時間範圍的斷言或擱置太少：${J(total)}`);
   enough(total.viaResolve > 20 && total.noGenHeld > 20, `改採後到者而生效、沒帶身分而擱置的太少：${J(total)}`);
   enough(total.supersedes > 150 && total.supersedeEffects > 80 && total.supersedeHeld > 60, `取代的斷言或擱置太少：${J(total)}`);
+  // 「被決定不採用、但自己已經不會被擱置」（declinedWouldApply）產生器幾乎產不出來，由 refs.test 的定向測試負責
+  enough(total.v1Refs > 150 && total.v1Held > 15 && total.declinedOps > 30, `版本 1 的引用、被決定不採用的操作太少：${J(total)}`);
   for (const kind of ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash']) {
     enough((total.byKind[kind] ?? 0) > 0, `沒有產出 ${kind}：${J(total)}`);
   }

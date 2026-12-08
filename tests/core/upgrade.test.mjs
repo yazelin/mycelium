@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openStore, replayOp } from '../../core/store.mjs';
+import { openStore, replayOp, rebuildAll } from '../../core/store.mjs';
 import { compareOps } from '../../core/apply.mjs';
 import { OpLog, loadDevice } from '../../core/oplog.mjs';
 import { openDb, DatabaseSync, SCHEMA_VERSION } from '../../core/sqlite.mjs';
@@ -142,7 +142,7 @@ test('重播到一半當機（只套用了前幾筆）：下次開啟補完，�
 // ---- 同一個格式版本、開發中途加了表與欄位：靠結構指紋清空重建 ----
 // 格式 4 在發布前只升一次版本號，但每個任務都會加表。較早的開發版本開過的庫檔版本號相同、結構不同，
 // 只做 CREATE TABLE IF NOT EXISTS 補不了新欄位，applied 也不會清，新操作就不會重播。
-import { _hooks, SCHEMA_DERIVED, SCHEMA_VECTORS, SCHEMA_FINGERPRINT, schemaFingerprints, NewerDbError } from '../../core/sqlite.mjs';
+import { _hooks, SCHEMA_DERIVED, SCHEMA_VECTORS, SCHEMA_FINGERPRINT, schemaFingerprints, NewerDbError, REPLAY_REV } from '../../core/sqlite.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
 
 // 做出「只有待決定衝突、還沒有時間點」那個開發版本開過的庫檔：
@@ -301,6 +301,32 @@ test('指紋都相同：向量與其他表都不動；格式版本不同時照�
   db.close();
   openDb(cfg.dbPath).close();
   assert.deepEqual(peek(cfg.dbPath), { vectors: 0, marker: false, points: 0 });
+});
+
+// 重播語意版本（REPLAY_REV）：套用層的語意改過，舊快取裡照舊語意算出來的結果不能留著。
+test('庫檔記的重播語意版本跟程式不同、或沒記過：開啟時清空衍生表重播，結果等於整份重建；向量保留；再開一次不重播', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const want = (() => { const mem = openDb(':memory:'); rebuildAll(mem, [...baseOps(), mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 })]); const d = dumpDb(mem); mem.close(); return d; })();
+  for (const how of ['不同', '沒記過']) {
+    const cfg = storeWithVector(how === '不同' ? 'replay_rev' : null);
+    // 舊快取：衍生表的內容跟現在重播的結果不一樣（照舊語意算的）
+    const db = new DatabaseSync(cfg.dbPath);
+    db.exec("UPDATE entities SET name = '舊語意算出來的' WHERE id = 'e1'; DELETE FROM entities WHERE id = 'e2'");
+    if (how === '沒記過') db.exec("DELETE FROM meta WHERE key = 'replay_rev'");
+    db.close();
+    let s = openStore(cfg);
+    assert.deepEqual(dumpDb(s.db), want, how);
+    s.close();
+    assert.deepEqual(peek(cfg.dbPath), { vectors: 1, marker: false, points: 12 }, how);
+    assert.equal(new DatabaseSync(cfg.dbPath, { readOnly: true }).prepare("SELECT value FROM meta WHERE key = 'replay_rev'").get().value, String(REPLAY_REV));
+    // 再開一次：版本相同，不重播（在衍生表留一個記號，還在）
+    const db2 = new DatabaseSync(cfg.dbPath);
+    db2.exec("UPDATE entities SET summary = '記號' WHERE id = 'e1'");
+    db2.close();
+    s = openStore(cfg);
+    assert.equal(s.db.prepare("SELECT summary FROM entities WHERE id = 'e1'").get().summary, '記號', how);
+    s.close();
+  }
 });
 
 // ---- 指紋相同但少了表 ----

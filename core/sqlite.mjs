@@ -116,15 +116,20 @@ export const SCHEMA_FINGERPRINT = schemaFingerprints(SCHEMA_DERIVED, SCHEMA_VECT
 // 就跟結構指紋不同一樣清空衍生表後重播。用途：較舊的程式遇到它不認得的引用種類會把那筆 remember 擱置成 fact_kind_unknown；
 // 升級到登記了那個種類的程式之後，重播一次，那筆操作就照常生效。每次開啟時現算（測試會臨時登記種類）。
 export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
+
+// 重播語意版本。資料庫是從操作紀錄重播出來的快取：套用層的語意有任何改動（同一份操作紀錄重播出來的結果會不同），
+// 這個數字就加一。庫檔記著建它時的數字（meta 的 replay_rev）；開啟時不同、或庫檔沒記過，就清空衍生表重播（向量保留），
+// 舊快取裡照舊語意算出來的結果不會留著。只改結構（建表文字）不必動它，結構指紋自己會觸發重建。
+export const REPLAY_REV = 1;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
-  const rows = has ? db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors', 'ref_kinds')").all() : [];
+  const rows = has ? db.prepare("SELECT key, value FROM meta WHERE key IN ('schema', 'vectors', 'ref_kinds', 'replay_rev')").all() : [];
   const by = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  return { schema: by.schema ?? null, vectors: by.vectors ?? null, refKinds: by.ref_kinds ?? null };
+  return { schema: by.schema ?? null, vectors: by.vectors ?? null, refKinds: by.ref_kinds ?? null, replayRev: by.replay_rev ?? null };
 }
 const sameFingerprints = (f) => f.schema === SCHEMA_FINGERPRINT.schema && f.vectors === SCHEMA_FINGERPRINT.vectors
-  && f.refKinds === refKindsTag();
+  && f.refKinds === refKindsTag() && f.replayRev === String(REPLAY_REV);
 // 表的實際欄位（名稱、型別、非空、預設值、主鍵）攤成字串，用來核對沒記過指紋的 vectors 表。
 const columnsOf = (db, table) => JSON.stringify(db.prepare(`PRAGMA table_info(${table})`).all()
   .map((c) => [c.name, c.type, c.notnull, c.dflt_value, c.pk]));
@@ -209,11 +214,12 @@ export function openDb(path, { beforeCommit } = {}) {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
     const hasTables = tables.size > 0;
     const sameVersion = ver === SCHEMA_VERSION;
-    const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null, refKinds: null };
+    const stored = hasTables ? storedFingerprints(db) : { schema: null, vectors: null, refKinds: null, replayRev: null };
     // 缺任何一張裝衍生資料的表也算結構過期：只補一張空表的話，applied 還記著那些操作套用過，內容永遠補不回來。
     // 只缺索引不算，下面的建表文字會補上。
     const missing = REPLAYED.filter((t) => !tables.has(t));
-    const kindsChanged = stored.schema === SCHEMA_FINGERPRINT.schema && stored.refKinds !== refKindsTag();
+    const kindsChanged = stored.schema === SCHEMA_FINGERPRINT.schema
+      && (stored.refKinds !== refKindsTag() || stored.replayRev !== String(REPLAY_REV));
     const staleSchema = !sameVersion || (hasTables && (stored.schema !== SCHEMA_FINGERPRINT.schema || kindsChanged || missing.length > 0));
     // vectors：版本不同照舊清掉。版本相同時只有它自己的定義變了才清：記過指紋就比指紋；
     // 沒記過（較早的開發版本建的）就核對實際欄位，跟現在的定義相同才留著。
@@ -232,7 +238,7 @@ export function openDb(path, { beforeCommit } = {}) {
         : missing.length && stored.schema === SCHEMA_FINGERPRINT.schema
           ? `資料庫缺少資料表（${missing.join('、')}），清空重建（資料會從操作紀錄重播）`
           : kindsChanged && !missing.length
-            ? '程式登記的引用種類跟建這個資料庫時不同，清空重建（資料會從操作紀錄重播）'
+            ? '程式登記的引用種類或重播語意版本跟建這個資料庫時不同，清空重建（資料會從操作紀錄重播）'
           : `資料庫的資料表結構與程式不同（同一個格式版本 ${ver} 的較早開發版本建的），清空重建（資料會從操作紀錄重播）`);
       for (const t of DERIVED) if (t !== 'vectors') db.exec(`DROP TABLE IF EXISTS ${t}`);
     }
@@ -246,6 +252,7 @@ export function openDb(path, { beforeCommit } = {}) {
     put.run('schema', SCHEMA_FINGERPRINT.schema);
     put.run('vectors', SCHEMA_FINGERPRINT.vectors);
     put.run('ref_kinds', refKindsTag());
+    put.run('replay_rev', String(REPLAY_REV));
     if (!sameVersion) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     if (stale) beforeCommit?.(db);
     db.exec('COMMIT');

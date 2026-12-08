@@ -30,7 +30,7 @@ import { nameKey } from './names.mjs';
 import { nul, RESOLVERS, holdOp, DECLINED } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
-import { REF_KINDS, checkRef, refFact, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
+import { REF_KINDS, checkRef, refFact, heldFactWrite, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -169,6 +169,9 @@ function logEpisode(db, op) {
 }
 
 // 版本 1（不帶 v）的 remember：語意照舊，不檢查引用與時間（加了會改變舊操作的重播結果）。
+// 唯一的例外：它引用的事實（objectFact、supersedes 的每個目標）有寫入正被擱置或已被決定不採用時，整筆跟著擱置成 fact_ref_held。
+// 這只在衝突紀錄裡有那條事實的寫入時才發生（衝突紀錄只有版本 2 的操作會產生），沒有衝突的歷史重播結果不變。
+// 引用的事實從來不存在的，照舊不管。
 // 新欄位由舊欄位推出：主體一律是實體；客體的種類依 objectEntity、objectFact、objectText 的順序取第一個非空的。
 // 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
 function remember(db, op, opts = {}) {
@@ -176,6 +179,11 @@ function remember(db, op, opts = {}) {
   const d = op.data;
   checkAudience(d.audience);
   const obj = legacyObject(d);
+  const targets = [d.objectFact, ...(Array.isArray(d.supersedes) ? d.supersedes : [])];
+  for (const id of targets) {
+    const c = typeof id === 'string' && id !== '' ? heldFactWrite(db, op.space, id) : null;
+    if (c !== null) return hold(db, op, 'fact_ref_held', c, `引用的事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
+  }
   db.prepare(`INSERT OR IGNORE INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
     subject_kind, object_kind, object_ref, created_op)
