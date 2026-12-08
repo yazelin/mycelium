@@ -165,7 +165,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 13：Task 8：版本 4 的等級、作品範圍、出處；correct 與它的兩種衝突（double_correct、canon_downgrade）。
 // 14：Task 8 第二輪：更正的新事實沿用舊事實的終止、corrected_target、更正與取代的可見範圍與作品範圍規則。
 // 15：Task 8 第三輪：範圍互相包含的兩筆更正不再擱置成 corrected_target，可以同時生效（查詢時最具體的範圍勝出）。
-export const REPLAY_REV = 15;
+// 16：Task 8 第四輪 I-a：作品範圍的更正，新事實自己有取代時不沿用舊事實的終止；heirSupersede 只看不分作品的更正。
+export const REPLAY_REV = 16;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

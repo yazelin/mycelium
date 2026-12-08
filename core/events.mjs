@@ -76,12 +76,16 @@ export const activeSupersedes = (db, factId) => all(db, SUPS, factId);
 // Task 8 第二輪 C1：更正的新事實沿用舊事實的終止。新事實是某條事實 X 一筆生效的更正事件的 by_fact 時，
 // X 目前的主線快取（valid_to、superseded_by）也算新事實的一個終止（跟新事實自己的事件、自帶的結束一起取最早的；平手時沿用的優先）。
 // 用 X 存下的快取（版本 1 的 X 照舊程式的 UPDATE），X 的快取一變就往下重算（refreshHeirs）。回 { at, by, via } 或 null，via 是那筆更正事件。
+// 第四輪 I-a：作品範圍的更正，新事實自己有生效的取代（這部作品有自己的時間線）時不沿用（查詢時 X 往下的取代在這個範圍
+// 也不呈現，query.mjs 的 overridden）；scoped 標出這是作品範圍的沿用，取代的阻擋不算它（新事實可以自己往下走）。
 export function inheritedTerm(db, fact) {
-  const e = get(db, "SELECT id, fact_id FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1", nul(fact.id));
+  const e = get(db, "SELECT id, fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1", nul(fact.id));
   if (!e) return null;
+  const scoped = e.work != null && e.work !== '';
+  if (scoped && activeSupersedes(db, fact.id).length) return null;
   const x = get(db, 'SELECT valid_to, superseded_by FROM facts WHERE id = ?', e.fact_id);
   if (!x || (blank(x.valid_to) && x.superseded_by == null)) return null;
-  return { at: blank(x.valid_to) ? null : x.valid_to, by: x.superseded_by ?? null, via: e.id };
+  return { at: blank(x.valid_to) ? null : x.valid_to, by: x.superseded_by ?? null, via: e.id, scoped };
 }
 export const INHERITED_KEY = 0; // 沿用的終止排序鍵的第三位（跟事件一樣是 0），之後是空字串的 hlc、id，所以平手時排在事件之前
 
@@ -128,8 +132,8 @@ export function refreshHeirs(db, factId) {
 // 這條事實在 at 時是不是已經不成立：自帶的結束不晚於 at 回 'own'；有 active 的 end 事件不晚於 at 回那筆事件的 id；否則 null。
 // 比不出先後（時間點不在清單裡）也算擋住。
 export function endedAt(db, fact, at, rank = rankFor(db, fact.space)) {
-  const inh = inheritedTerm(db, fact); // 更正的新事實沿用的終止（C1）
-  if (inh && !blank(inh.at)) {
+  const inh = inheritedTerm(db, fact); // 更正的新事實沿用的終止（C1）；作品範圍的沿用不擋取代（第四輪 I-a）
+  if (inh && !inh.scoped && !blank(inh.at)) {
     const c = cmpAt(rank, inh.at, at);
     if (c === null || c <= 0) return inh.via;
   }
@@ -154,7 +158,7 @@ export function supersedeBlocker(db, fact, at, { except = null, exceptOp = null 
   if (sup) return sup.id;
   // 更正的新事實沿用了舊事實的取代（C1）：跟自己被取代一樣，不論時間
   const inh = inheritedTerm(db, fact);
-  if (inh?.by != null) return inh.via;
+  if (inh?.by != null && !inh.scoped) return inh.via;
   return endedAt(db, fact, at);
 }
 

@@ -1045,7 +1045,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const prev = activeSupersedes(db, old.id)[0]; // 不論有沒有時間（第二輪 I1）
       if (prev) throw new Error(`這條事實已經被 ${prev.by_fact} 取代，請改取代那一條`);
       const inh = inheritedTerm(db, old); // 更正的新事實沿用了舊事實的取代（Task 8 第二輪 C1）
-      if (inh?.by != null) throw new Error(`這條事實是更正後的新事實，它沿用了被更正那條的取代（已經被 ${inh.by} 取代），請改取代那一條`);
+      if (inh?.by != null && !inh.scoped) throw new Error(`這條事實是更正後的新事實，它沿用了被更正那條的取代（已經被 ${inh.by} 取代），請改取代那一條`);
       if (endedAt(db, old, at, rank) !== null) throw new Error(`這條事實在 ${at} 已經不成立`);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       const sub = subject != null ? refArgIn(space, subject, 'subject')

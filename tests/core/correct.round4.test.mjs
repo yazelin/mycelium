@@ -71,3 +71,78 @@ test('K1：續作範圍的更正會讓引用「勘誤的勘誤」新事實的事
   s.close();
 });
 
+// ---- I-a：續作範圍的更正自己有時間線 ----
+
+test('I-a 情況甲（審查 n6）：續作改寫後在續作裡 t5 搬家，原作仍能在 t6 取代原事實；W1、W2 每個時間點各一種說法', () => {
+  const { s, 甲, W1, W2 } = story();
+  const X = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  const w = s.correct('s1', X, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '續作改寫', audience: 'public' }).factId;
+  s.supersede('s1', w, { at: 't5', objectText: '海邊', audience: 'public', author: 't' });
+  s.supersede('s1', X, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+  const at = (work) => ['t3', 't5', 't6', 't7'].map((t) => ask(s, work, t));
+  assert.deepEqual(at(W1), [['城裡'], ['城裡'], ['山上'], ['山上']]);
+  assert.deepEqual(at(W2), [['村裡'], ['海邊'], ['海邊'], ['海邊']]);
+  s.close();
+});
+
+test('I-a 情況乙（審查 n6）：原作先在 t6 取代，續作改寫後仍能在續作裡 t5（或 t7）搬家；W1、W2 每個時間點各一種說法', () => {
+  for (const when of ['t5', 't7']) {
+    const { s, 甲, W1, W2 } = story();
+    const X = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+    s.supersede('s1', X, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+    const w = s.correct('s1', X, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '續作改寫', audience: 'public' }).factId;
+    // 還沒有自己的取代：續作沿用原作的 t6
+    assert.deepEqual(['t5', 't7'].map((t) => ask(s, W2, t)), [['村裡'], ['山上']]);
+    s.supersede('s1', w, { at: when, objectText: '海邊', audience: 'public', author: 't' });
+    const at = (work) => ['t3', 't5', 't6', 't7', 't8'].map((t) => ask(s, work, t));
+    assert.deepEqual(at(W1), [['城裡'], ['城裡'], ['山上'], ['山上'], ['山上']], when);
+    assert.deepEqual(at(W2), when === 't5' ? [['村裡'], ['海邊'], ['海邊'], ['海邊'], ['海邊']] : [['村裡'], ['村裡'], ['村裡'], ['海邊'], ['海邊']], when);
+    s.close();
+  }
+});
+
+// 重播用
+const W = (id, k, basedOn) => mkOp('create_unit', { unitId: id, parent: null, kind: 'work', title: id, ord: `a${k}`, ...(basedOn ? { basedOn: basedOn.id, basedOnGen: basedOn.gen } : {}) }, k, { v: 2 });
+const w1 = W('w1', 6); w1.gen = w1.id;
+const w2 = W('w2', 7, { id: 'w1', gen: w1.id });
+const named = () => baseOps().map((o) => (o.data?.entityId === 'e1' ? { ...o, data: { ...o.data, name: '甲某' } } : o));
+const base = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, work: 'w1', workGen: w1.id,
+  validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source' }, 10, { v: 4 });
+const wBase = () => [...named(), w1, w2, base];
+const wk = { w1, w2 };
+const corW2 = (k, dev) => mkOp('correct', { oldFactId: 'f0', oldFactGen: base.id, reason: '續作', audience: 'public', work: 'w2', workGen: w2.id,
+  fact: { factId: 'n2', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source', work: 'w2', workGen: w2.id } }, k, { dev, v: 4 });
+const sup = (k, dev, { oldFactId, oldFactGen, at, factId, text, work }) => mkOp('supersede', { oldFactId, oldFactGen, at, atGen: seedNode(at), route: null,
+  fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text }, audience: 'public', canon: 'source', work, workGen: wk[work].id } }, k, { dev, v: 4 });
+function storeOf(ops) {
+  const cfg = mkdirs();
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'all.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return openStore(cfg);
+}
+
+test('I-a：並行（續作更正、續作裡取代新事實、原作取代原事實）每種到達順序相同、沒有衝突；W1、W2 每個時間點各一種說法', (t) => {
+  quiet(t);
+  const c = corW2(20, 'A');
+  const s2 = sup(21, 'A', { oldFactId: 'n2', oldFactGen: c.id, at: 't5', factId: 'm2', text: '海邊', work: 'w2' });
+  const s1 = sup(22, 'B', { oldFactId: 'f0', oldFactGen: base.id, at: 't6', factId: 'm1', text: '山上', work: 'w1' });
+  const { d, count } = assertEveryArrival(wBase(), [c, s2, s1]);
+  assert.equal(count, 6);
+  assert.deepEqual([d.conflicts, cacheProblems(d)], [[], []]);
+  assertThreeWay([...wBase(), c, s2, s1], { late: [c.id] });
+  const s = storeOf([...wBase(), c, s2, s1]);
+  const at = (work) => ['t3', 't5', 't7'].map((x) => ask(s, work, x));
+  assert.deepEqual([at('w1'), at('w2')], [[['城裡'], ['城裡'], ['山上']], [['村裡'], ['海邊'], ['海邊']]]);
+  s.close();
+});
+
+test('I-a：不分作品的更正照舊沿用終止，新事實自己再被取代仍然擋（Store 拒絕）', () => {
+  const { s, 甲 } = story();
+  const X = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  s.supersede('s1', X, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
+  const g = s.correct('s1', X, { fact: { objectText: '村裡', canon: 'source' }, reason: '勘誤', audience: 'public' }).factId;
+  assert.throws(() => s.supersede('s1', g, { at: 't5', objectText: '海邊', audience: 'public', author: 't' }), /沿用了被更正那條的取代/);
+  assert.deepEqual(['t5', 't7'].map((x) => ask(s, null, x)), [['村裡'], ['山上']]);
+  s.close();
+});
+

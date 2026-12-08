@@ -72,8 +72,9 @@ export function globalCorrect(db, factId) {
 // 更正這條事實的新事實（一路往下，含更正的更正）有沒有自己生效的取代：有的話再取代舊事實，新事實沿用的終止跟它自己的取代
 // 會同時接上兩條後續，某些時間點就有兩種說法。回那筆取代事件與它的事實，或 null。
 export function heirSupersede(db, factId, seen = new Set()) {
+  // 第四輪 I-a：只看不分作品的更正（作品範圍的新事實自己有取代時不沿用，原作照常往下走）
   for (const e of db.prepare(`SELECT by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND by_fact IS NOT NULL
-      ORDER BY hlc, id`).all(nul(factId))) {
+      AND work IS NULL ORDER BY hlc, id`).all(nul(factId))) {
     if (seen.has(e.by_fact)) continue;
     seen.add(e.by_fact);
     const sup = activeSupersedes(db, e.by_fact)[0];

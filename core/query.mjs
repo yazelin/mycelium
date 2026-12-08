@@ -90,14 +90,26 @@ function overridden(db, f, sc) {
   const rank = (w) => (w == null ? order.length : order.indexOf(w));
   const seen = new Set();
   let cur = f.id;
+  const scopedCors = (id) => db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+    .all(id).map((o) => ({ ...o, r: order.indexOf(o.work) })).filter((o) => o.r >= 0);
   while (cur != null && !seen.has(cur)) {
     seen.add(cur);
     const e = db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1").get(cur);
-    if (!e) return false;
-    const mine = rank(e.work ?? null);
-    if (mine >= 0 && db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
-      .all(e.fact_id).some((o) => { const r = order.indexOf(o.work); return r >= 0 && r < mine; })) return true;
-    cur = e.fact_id;
+    if (e) {
+      const mine = rank(e.work ?? null);
+      if (mine >= 0 && scopedCors(e.fact_id).some((o) => o.r < mine)) return true;
+      cur = e.fact_id;
+      continue;
+    }
+    // 第四輪 I-a：cur 是取代來的新事實。前一條 p 在這個範圍最具體的作品範圍更正，它的新事實自己有取代（這部作品有自己的時間線，
+    // 不沿用 p 的終止，events.mjs 的 inheritedTerm）：p 往下的取代在這個範圍整支不呈現。
+    const s = db.prepare(`SELECT fact_id FROM fact_events WHERE by_fact = ? AND kind = 'supersede' AND status = 'active' AND (route IS NULL OR route = '')
+      ORDER BY hlc, id LIMIT 1`).get(cur);
+    if (!s) return false;
+    const best = scopedCors(s.fact_id).sort((a, b) => a.r - b.r)[0];
+    if (best?.by_fact != null && db.prepare(`SELECT 1 FROM fact_events WHERE fact_id = ? AND kind = 'supersede' AND status = 'active'
+      AND (route IS NULL OR route = '') LIMIT 1`).get(best.by_fact)) return true;
+    cur = s.fact_id;
   }
   return false;
 }

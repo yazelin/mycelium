@@ -73,11 +73,16 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
   // C1：更正的新事實沿用被更正那條的快取（生效的更正事件，依 hlc、id 取第一筆）
   const byId = new Map(d.facts.map((f) => [f.id, f]));
   const heirOf = new Map();
+  const heirEv = new Map();
   for (const e of [...d.fact_events].filter((x) => x.kind === 'correct' && x.status === 'active' && x.by_fact != null)
     .sort((a, b) => cmpKey([a.hlc ?? '', a.id], [b.hlc ?? '', b.id]))) {
-    if (!heirOf.has(e.by_fact)) heirOf.set(e.by_fact, e.fact_id);
+    if (!heirOf.has(e.by_fact)) { heirOf.set(e.by_fact, e.fact_id); heirEv.set(e.by_fact, e); }
   }
+  // 第四輪 I-a：作品範圍的更正，新事實自己有生效的取代時不沿用
+  const ownSup = (id) => d.fact_events.some((e) => e.fact_id === id && e.status === 'active' && blank(e.route) && e.kind === 'supersede');
   const inhOf = (f) => {
+    const ev = heirEv.get(f.id);
+    if (ev && !blank(ev.work) && ownSup(f.id)) return null;
     const x = byId.get(heirOf.get(f.id));
     if (!x || (blank(x.valid_to) && x.superseded_by == null)) return null;
     return { at: blank(x.valid_to) ? null : x.valid_to, by: x.superseded_by ?? null };
