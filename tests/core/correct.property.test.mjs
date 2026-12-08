@@ -5,6 +5,7 @@
 //   3. 生效的事實、事件不指向 held 的事實；held 的事實、事件都有對應的衝突紀錄（不靜默丟資料）。
 //   4. 小說空間裡生效的更正，等級不低於舊事實（作者用 canon_downgrade 的改採後到者明示接受的除外）。
 //   第二輪起另外統計 corrected_target（含改採後到者）與更正的新事實沿用終止的涵蓋量（快取一致由 cacheProblems 檢查）。
+//   5. 第三輪：用查詢層的濾網，查 w、w2 時同一條被更正的事實最多一種說法（最具體範圍勝出）；統計範圍互相包含、同時生效的組數。
 //   2、3、4 在前 FULL 組的每一筆補套之後都檢查。
 // 種子：環境變數 PROP_SEED（整數），預設 20261208。內容全是虛構的甲乙丙丁。
 import { test } from 'node:test';
@@ -12,6 +13,7 @@ import assert from 'node:assert/strict';
 import { openDb } from '../../core/sqlite.mjs';
 import { rebuildAll, catchUp } from '../../core/store.mjs';
 import { rankOf } from '../../core/canon.mjs';
+import { corrected, outOfScope } from '../../core/query.mjs';
 import { mkOp, baseOps, dumpDb, assertThreeWay } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
 
@@ -41,14 +43,16 @@ function gen(r) {
   const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '原作', ord: 'a' }, 6, { v: 2 });
   const w2 = mkOp('create_unit', { unitId: 'w2', parent: null, kind: 'work', title: '續作', ord: 'b', basedOn: 'w', basedOnGen: w.id }, 7, { v: 2 });
   const works = { w: w.id, w2: w2.id };
+  const f0work = r.int(2) ? 'w' : null;
   const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't1', validFromGen: seedNode('t1'),
-    audience: 'public', canon: r.pick(CANONS), ...(r.int(2) ? { work: 'w', workGen: w.id } : {}) }, 10, { v: 4 });
+    audience: 'public', canon: r.pick(CANONS), ...(f0work ? { work: 'w', workGen: w.id } : {}) }, 10, { v: 4 });
   const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', object: { kind: 'text', text: '鑰匙' }, audience: 'public', canon: r.pick(CANONS),
     validFrom: 't1', validFromGen: seedNode('t1') }, 11, { v: 4 });
   // 版本 1 的事實（未分級）
   const h0 = mkOp('remember', { factId: 'h0', subjectId: 'e3', predicate: '是', objectText: '工匠', audience: 'public' }, 12);
   const ops = [...baseOps(), w, w2, f0, g0, h0];
   const made = new Map([['f0', f0.id], ['g0', g0.id], ['h0', h0.id]]); // 事實 id → 建立它的操作
+  const workOf = new Map([['f0', f0work]]); // 事實 id → 作品（沒列的是不分作品）
   const held = []; // 可能被擱置、之後拿來決議的操作 id
   const n = 6 + r.int(9);
   for (let i = 0; i < n; i++) {
@@ -65,7 +69,13 @@ function gen(r) {
       // 等級偏向 source（等級較低的更正多半被擱置，double_correct 的改採後到者才有機會通過重查）
       const cn = r.pick(['source', 'source', ...CANONS]);
       if (r.int(4) === 0) data.canon = cn;
-      else data.fact = { factId: `c${i}`, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `第${i}說` }, audience: 'public', canon: cn };
+      else {
+        // 第三輪：新事實的作品等於更正的範圍（不分作品時等於舊事實的作品），偶爾故意給錯（格式錯、略過）
+        const fw = r.int(10) === 0 ? r.pick([null, 'w', 'w2']) : (scope ?? workOf.get(target) ?? null);
+        data.fact = { factId: `c${i}`, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `第${i}說` }, audience: 'public', canon: cn,
+          ...(fw ? { work: fw, workGen: works[fw] } : {}) };
+        workOf.set(`c${i}`, fw);
+      }
       op = mkOp('correct', data, k, { dev, v: 4 });
       if (data.fact) made.set(data.fact.factId, op.id);
       held.push(op.id, op.id); // 決議多半挑更正（double_correct、canon_downgrade 的涵蓋量）
@@ -85,6 +95,7 @@ function gen(r) {
       op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '聽說', object: { kind: 'fact', id: target }, objectGen: made.get(target), audience: 'public',
         canon: 'proposed', ...(r.int(3) === 0 ? { work: 'w2', workGen: w2.id } : {}) }, k, { dev, v: 4 });
       made.set(id, op.id);
+      if (op.data.work) workOf.set(id, 'w2');
     } else if (held.length) {
       op = mkOp('resolve_conflict', { conflictId: r.pick(held), choice: r.pick(['take_second', 'take_second', 'keep_both', 'keep_first']) }, k, { dev, v: 2 });
     } else continue;
@@ -97,6 +108,29 @@ function gen(r) {
     ops.push(mkOp('resolve_conflict', { conflictId: id, choice: r.pick(['take_second', 'take_second', 'take_second', 'keep_both', 'keep_first']) }, k++, { dev: r.pick(['A', 'B', 'C']), v: 2 }));
   }
   return { ops };
+}
+
+// 第三輪（最具體範圍勝出）：用查詢層同一套濾網，查 w、w2 時同一條被更正的事實，它本身與它直接的更正新事實合計最多呈現一條。
+// 回範圍互相包含、同時生效的更正組數（涵蓋量）。
+const CHAINS = { w: ['w'], w2: ['w2', 'w'] };
+function oneVersion(db, where) {
+  let nested = 0;
+  const facts = db.prepare('SELECT * FROM facts').all();
+  const byId = new Map(facts.map((f) => [f.id, f]));
+  const cors = db.prepare("SELECT * FROM fact_events WHERE kind = 'correct' AND status = 'active'").all();
+  for (const x of new Set(cors.map((e) => e.fact_id))) {
+    const mine = cors.filter((e) => e.fact_id === x);
+    const scopes = mine.map((e) => e.work ?? null);
+    if (scopes.includes(null) && scopes.some((w) => w != null)) nested++;
+    else if (scopes.includes('w') && scopes.includes('w2')) nested++;
+    for (const [q, chain] of Object.entries(CHAINS)) {
+      const sc = { chain: new Set(chain) };
+      const shown = [x, ...mine.map((e) => e.by_fact).filter((id) => id != null)]
+        .map((id) => byId.get(id)).filter((f) => f && f.status === 'active' && !outOfScope(f, sc) && !corrected(db, f, sc));
+      assert.ok(shown.length <= 1, `${where}查 ${q} 時事實 ${x} 有兩種以上說法：${shown.map((f) => f.id).join('、')}`);
+    }
+  }
+  return nested;
 }
 
 // 作者用 canon_downgrade 的改採後到者明示接受的更正
@@ -132,7 +166,7 @@ function invariants(d, where) {
 
 test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏、等級不降`, () => {
   const r = rng(SEED);
-  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0 };
+  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0, nested: 0 };
   const quiet = console.warn;
   console.warn = () => {};
   try {
@@ -143,6 +177,7 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
       const mem = openDb(':memory:');
       rebuildAll(mem, ops);
       const want = dumpDb(mem);
+      seen.nested += oneVersion(mem, where);
       mem.close();
       const tail = ops.slice(base);
       for (let i = tail.length - 1; i > 0; i--) { const j = r.int(i + 1); [tail[i], tail[j]] = [tail[j], tail[i]]; }
@@ -178,7 +213,7 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
   } finally { console.warn = quiet; }
   if (process.env.PROP_SHOW) console.error(J(seen));
   enough(seen.dc >= 20 && seen.cd >= 20 && seen.dcResolved >= 3 && seen.cdResolved >= 3 && seen.corrected >= 50 && seen.scoped >= 20
-    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10, `涵蓋量不足：${J(seen)}`);
+    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10 && seen.nested >= 10, `涵蓋量不足：${J(seen)}`);
 });
 
 // 拿來竄改的更正：生效、有新事實、不分作品、不是作者明示接受的較低等級
