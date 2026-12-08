@@ -510,17 +510,18 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    - 時間點移除後同 id 重插過：沒帶世代資訊的 `validFrom`、`validTo`、`at` 擱置成 `time_point_reinserted`。
 
    事件只在現有流程照舊執行到 UPDATE 之後才寫。被擱置的操作不寫事件（衝突紀錄已經留下）。下文寫的行號（「第 169–176 行」等）也已過時，改照函式名稱找（`apply.mjs` 的 `remember`、`invalidate`、`otherSpaceFact`、`crossHold`、`v1ReinsertWhy`）。
-2. **各類衝突的決議限制**。依 7a 第六輪實跑與程式核對；`take_second` 會帶 `retry` 重跑被擱置的操作，下表說明重跑時跳過哪些檢查。Task 7 新增的 `double_supersede` 等種類要在這張表登記，事件與快取的處理也要照這些限制：
+2. **各類衝突的決議限制**。依 7a 第七輪逐種實跑（`tests/core/resolution-limits.test.mjs` 釘住，改了 retry 行為要一起改這張表）。沒有種類登記專屬的 `RESOLVERS`，`take_second` 一律帶 `retry` 重跑被擱置的操作，下表說明重跑時跳過哪些檢查。Task 7 新增的 `double_supersede` 等種類要在這張表登記，事件與快取的處理也要照這些限制：
    - **只能保留先到者**（`take_second` 不套用，衝突維持 `pending`）：
      - `unit_clash`、`merge_clash`、`alias_clash`、`fact_clash`、`episode_clash`：同 id 兩筆內容不同。
      - `cross_space_ref`：版本 1 跨空間的相容例外。
    - **改採後到者照套**（重跑時跳過造成擱置的那項比對）：
      - `time_point_clash`、`time_point_reinserted`。
-     - 擺放比對不符的種類：時間點的移動、移除比對 `fromNode`；事實的時間點被重新擺放過；`move_unit` 比對 `fromParent`、`fromPlaced`。
+     - 擺放比對不符的種類：`time_point_moved`（時間點的移動、移除比對 `fromNode`）、`fact_time_moved`、`episode_time_moved`（帶的節點跟現在的擺放不同）、`unit_moved`（`move_unit` 比對 `fromParent`、`fromPlaced`）。
+     - `unit_time_missing`，**只限建立單位**（`create_unit`）：重跑時照樣建立，不在清單裡的那一端時間留空（`units.mjs` 的 `createUnit`）。改單位時間（`update_unit`）造成的 `unit_time_missing` 不在此列，見下面「其他種類」。
    - **連鎖擱置**（`time_point_ref_held`、`unit_ref_held`、`fact_ref_held`、`merge_ref_held`）：
      - 重跑時照查上游，所以上游還在待決時 `take_second` 不套用。上游先改採後到者之後，這筆的 `take_second` 才會生效。
      - 上游被選了保留先到者是永久的，這筆就永遠無法採用。Store 入口遇到這種情況會給改用別的對象或新 id 的做法。
-   - **其他種類**（`time_list_overwrite`、`*_time_inverted`、`*_time_missing`、時間點不在清單的 `time_point_violation`）：重跑時條件照查，條件已經消失才會套用。
+   - **其他種類**：重跑時條件照查，條件已經消失才會套用，否則維持待決。包括 `time_list_overwrite`；`unit_time_inverted`、`fact_time_inverted`；`fact_time_missing`、`episode_time_missing`、`update_unit` 造成的 `unit_time_missing`；時間點或錨點不存在、或已被引用不能移除的 `time_point_violation`。
    - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
 3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
    - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。

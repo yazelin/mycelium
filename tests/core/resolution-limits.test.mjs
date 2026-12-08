@@ -1,0 +1,124 @@
+// 各類衝突的決議限制（7a 第六、七輪）：每一種實際做出一筆擱置，選改採後到者（take_second）後整份重播，看衝突的狀態與效果。
+// Task 7 計畫開頭「7a 之後的更新」第 2 點的決議表以這裡為準；改了套用層的 retry 行為，這裡跟表要一起改。
+// 改採後到者一律是帶 retry 重跑被擱置的操作（沒有種類登記專屬的 RESOLVERS），所以結果取決於重跑時跳過哪些檢查。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../../core/sqlite.mjs';
+import { rebuildAll } from '../../core/store.mjs';
+import { RESOLVERS } from '../../core/registry.mjs';
+import { mkOp, baseOps } from './helpers/threeway.mjs';
+
+const seedNode = (i) => `op-A-0001:${i}`;
+const pick = (id, choice, space = 's1') => ({ id: `pick-${id}-${choice}`, dev: 'A', hlc: '0000000009000-0000-A', type: 'resolve_conflict', space, v: 2, data: { conflictId: id, choice } });
+const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+const c0 = mkOp('create_unit', { unitId: 'c0', parent: 'w', parentGen: w.id, kind: '章', title: '序章', ord: 'b' }, 9, { v: 2 });
+const unitBase = () => [...baseOps(), w, c0];
+const cu = (extra, k = 20, dev = 'B') => mkOp('create_unit', { unitId: 'u', parent: 'w', parentGen: w.id, kind: '章', title: '一', ord: 'c', ...extra }, k, { dev, v: 2 });
+const rf = (factId, k, extra = {}, dev = 'B') => mkOp('remember',
+  { factId, subjectId: 'e1', predicate: '相關', audience: 'public', author: '測', object: { kind: 'text', text: factId }, ...extra }, k, { dev, v: 2 });
+const v1 = (factId, k, extra = {}, dev = 'A', space = 's1') => mkOp('remember',
+  { factId, subjectId: 'e1', predicate: '住在', audience: 'public', author: '測', objectText: factId, ...extra }, k, { dev, space });
+const ep = (episodeId, at, atGen, k, dev = 'B') => mkOp('log_episode', { episodeId, at, atGen, source: '對話', audience: 'public', body: episodeId }, k, { dev, v: 2 });
+const mvA = mkOp('move_time_point', { id: 't3', after: 't8', fromNode: seedNode(3) }, 15, { dev: 'A', v: 2 }); // A 先把 t3 移走
+
+function decide(ops, heldId, choice = 'take_second', space = 's1') {
+  const quiet = console.warn; console.warn = () => {};
+  const db = openDb(':memory:');
+  try {
+    rebuildAll(db, ops);
+    const before = db.prepare('SELECT kind, status FROM conflicts WHERE id = ?').get(heldId);
+    rebuildAll(db, [...ops, pick(heldId, choice, space)]);
+    const after = db.prepare('SELECT kind, status, resolution FROM conflicts WHERE id = ?').get(heldId);
+    return { db, before: { ...before }, after: { ...after } };
+  } finally { console.warn = quiet; }
+}
+const unit = (db, id) => db.prepare('SELECT * FROM units WHERE id = ?').get(id);
+const fact = (db, id) => db.prepare('SELECT * FROM facts WHERE id = ?').get(id);
+
+// 每一列：[種類, 做出擱置的操作, 被擱置的那筆, 改採後到者的預期（'applied' 或 'pending'）, 套用後的效果檢查]
+const CASES = [];
+// ---- 只能保留先到者：重跑時照樣擱置 ----
+{
+  const a = v1('x', 10, { objectText: '甲' }); const b = v1('x', 11, { objectText: '乙' }, 'B');
+  CASES.push(['fact_clash', [...baseOps(), a, b], b.id, 'pending']);
+  const e1 = mkOp('log_episode', { episodeId: 'p', at: 't1', source: '對話', audience: 'public', body: '甲' }, 10);
+  const e2 = mkOp('log_episode', { episodeId: 'p', at: 't1', source: '對話', audience: 'public', body: '乙' }, 11, { dev: 'B' });
+  CASES.push(['episode_clash', [...baseOps(), e1, e2], e2.id, 'pending']);
+  const uA = cu({ title: '甲' }, 20, 'A'); const uB = cu({ title: '乙' }, 21, 'B');
+  CASES.push(['unit_clash', [...unitBase(), uA, uB], uB.id, 'pending']);
+  const s2 = mkOp('create_space', { name: '另一個', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1'] }, 6, { space: 's2' });
+  const f2 = mkOp('remember', { factId: 'y', subjectId: 'e1', predicate: '住在', audience: 'public', author: '測', objectText: '別處', validFrom: 't1' }, 10, { space: 's2' });
+  const iv = mkOp('invalidate', { factId: 'y', at: 't1' }, 11, { dev: 'B' });
+  CASES.push(['cross_space_ref', [...baseOps(), s2, f2, iv], iv.id, 'pending']);
+  const mA = mkOp('merge', { mergeId: 'm', fromId: 'e1', toId: 'e2', reason: '同一人' }, 20);
+  const mB = mkOp('merge', { mergeId: 'm', fromId: 'e3', toId: 'e4', reason: '同一人' }, 21, { dev: 'B' });
+  CASES.push(['merge_clash', [...baseOps(), mA, mB], mB.id, 'pending']);
+  const aA = mkOp('add_alias', { aliasId: 'a', entityId: 'e1', alias: '阿甲' }, 20);
+  const aB = mkOp('add_alias', { aliasId: 'a', entityId: 'e2', alias: '阿乙' }, 21, { dev: 'B' });
+  CASES.push(['alias_clash', [...baseOps(), aA, aB], aB.id, 'pending']);
+}
+// ---- 改採後到者照套：重跑時跳過造成擱置的那項比對 ----
+{
+  const a = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
+  const b = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't5' }, 11, { dev: 'B', v: 2 });
+  CASES.push(['time_point_clash', [...baseOps(), a, b], b.id, 'applied']);
+  const gone = mkOp('remove_time_point', { id: 't1', fromNode: seedNode(1) }, 10, { v: 2 });
+  const back = mkOp('insert_time_point', { id: 't1', label: 't1', after: 't8' }, 11, { v: 2 });
+  const ren = mkOp('update_time_point', { id: 't1', label: '新名' }, 12, { dev: 'B', v: 2 });
+  CASES.push(['time_point_reinserted', [...baseOps(), gone, back, ren], ren.id, 'applied',
+    (db) => assert.equal(db.prepare("SELECT label FROM time_points WHERE id = 't1' AND vacated = 0").get().label, '新名')]);
+  const mvB = mkOp('move_time_point', { id: 't3', after: 't0', fromNode: seedNode(3) }, 16, { dev: 'B', v: 2 });
+  CASES.push(['time_point_moved（移動）', [...baseOps(), mvA, mvB], mvB.id, 'applied']);
+  const rmB = mkOp('remove_time_point', { id: 't3', fromNode: seedNode(3) }, 16, { dev: 'B', v: 2 });
+  CASES.push(['time_point_moved（移除）', [...baseOps(), mvA, rmB], rmB.id, 'applied',
+    (db) => assert.equal(db.prepare("SELECT COUNT(*) AS n FROM time_points WHERE id = 't3' AND vacated = 0").get().n, 0)]);
+  const fm = rf('fm', 16, { validFrom: 't3', validFromGen: seedNode(3) });
+  CASES.push(['fact_time_moved', [...baseOps(), mvA, fm], fm.id, 'applied', (db) => assert.equal(fact(db, 'fm').valid_from, 't3')]);
+  const em = ep('pm', 't3', seedNode(3), 16);
+  CASES.push(['episode_time_moved', [...baseOps(), mvA, em], em.id, 'applied']);
+  const c1 = mkOp('create_unit', { unitId: 'c1', parent: 'w', parentGen: w.id, kind: '章', title: '一', ord: 'c' }, 10, { v: 2 });
+  const mA = mkOp('move_unit', { unitId: 'c0', unitGen: c0.id, parent: 'w', parentGen: w.id, fromParent: 'w', fromPlaced: c0.id, ord: 'd' }, 20, { v: 2 });
+  const mB = mkOp('move_unit', { unitId: 'c0', unitGen: c0.id, parent: 'w', parentGen: w.id, fromParent: 'w', fromPlaced: c0.id, ord: 'a5' }, 21, { dev: 'B', v: 2 });
+  CASES.push(['unit_moved', [...unitBase(), c1, mA, mB], mB.id, 'applied', (db) => assert.equal(unit(db, 'c0').ord, 'a5')]);
+  // unit_time_missing（建立）：例外，照樣建立，不在清單的那一端留空（units.mjs 的 createUnit）
+  const um = cu({ timeFrom: 'gone', timeTo: 't5' });
+  CASES.push(['unit_time_missing（建立）', [...unitBase(), um], um.id, 'applied',
+    (db) => assert.deepEqual([unit(db, 'u').time_from, unit(db, 'u').time_to], [null, 't5'])]);
+}
+// ---- 其他：重跑時條件照查，條件還在就維持待決 ----
+{
+  const uu = mkOp('update_unit', { unitId: 'c0', unitGen: c0.id, field: 'time_from', value: 'gone' }, 20, { dev: 'B', v: 2 });
+  CASES.push(['unit_time_missing（改時間）', [...unitBase(), uu], uu.id, 'pending']);
+  const ui = cu({ timeFrom: 't5', timeTo: 't1' });
+  CASES.push(['unit_time_inverted', [...unitBase(), ui], ui.id, 'pending']);
+  const fmiss = rf('fx', 10, { validFrom: 'gone', validFromGen: 'op-Z:0' });
+  CASES.push(['fact_time_missing', [...baseOps(), fmiss], fmiss.id, 'pending']);
+  const finv = rf('fi', 10, { validFrom: 't5', validFromGen: seedNode(5), validTo: 't1', validToGen: seedNode(1) });
+  CASES.push(['fact_time_inverted', [...baseOps(), finv], finv.id, 'pending']);
+  const emiss = ep('px', 'gone', 'op-Z:0', 10);
+  CASES.push(['episode_time_missing', [...baseOps(), emiss], emiss.id, 'pending']);
+  const iv = mkOp('insert_time_point', { id: 'q', label: 'q', after: 'gone' }, 10, { dev: 'B', v: 2 });
+  CASES.push(['time_point_violation', [...baseOps(), iv], iv.id, 'pending']);
+  const f0 = v1('f0', 10, { validFrom: 't1' });
+  const list = mkOp('set_chapters', { chapters: ['t0', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'] }, 11, { dev: 'B', v: 2 });
+  CASES.push(['time_list_overwrite', [...baseOps(), f0, list], list.id, 'pending']);
+}
+
+test('沒有任何衝突種類登記專屬的 RESOLVERS：改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS), []);
+});
+
+for (const [kind, ops, heldId, want, check] of CASES) {
+  test(`決議限制：${kind} 選改採後到者 → ${want === 'applied' ? '照套' : '維持待決'}；保留先到者 → 結案`, () => {
+    const base = kind.replace(/（.*）$/, '');
+    const r = decide(ops, heldId);
+    assert.deepEqual([r.before.kind, r.before.status], [base, 'pending'], '情境要先做出這種擱置');
+    if (want === 'applied') assert.deepEqual([r.after.status, r.after.resolution], ['resolved', 'take_second']);
+    else assert.deepEqual([r.after.status, r.after.resolution], ['pending', null]);
+    check?.(r.db);
+    r.db.close();
+    const k = decide(ops, heldId, 'keep_first');
+    assert.deepEqual([k.after.status, k.after.resolution], ['resolved', 'keep_first']);
+    k.db.close();
+  });
+}
