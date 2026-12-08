@@ -13,6 +13,7 @@
 //     check    套用層做的核對
 //     held     對象的寫入被擱置、被決定不採用時的結局
 //     gone     對象被並行移除、移動、同 id 重建時的結局
+//     guard    原本是例外、後來補上的防線說明（字串）。
 //     open     已知、這一輪不補、要主控裁定的（字串）。exception：裁定為明確例外（{ why, worst, visible }）。每一列的狀態（status：已防護、待裁定、不適用）由下面的 statusOf 推出，
 //              ref-inventory.test 把每一列的狀態整份釘住：任何一列的狀態變了都要回來改測試。不再用「缺口為零」表示沒有漏報。
 //   plain：其餘不指向任何對象的欄位。
@@ -61,7 +62,7 @@ export const INVENTORY = {
     creates: {},
     refs: {
       id: { to: 'time_point', gen: null, check: '點要在清單裡；同 id 有被擱置的插入就連鎖擱置', held: '連鎖擱置成 time_point_ref_held', gone: '不在：擱置成 time_point_violation',
-        exception: { why: 'label 是純屬性（設計 5.9 較晚者勝）；同 id 有被擱置的插入已連鎖擱置成 time_point_ref_held（第三輪 6）。剩下「移除後同 id 重新插入」要帶擺放身分（格式變更，留給 7b）', worst: '改名套到同 id 重新插入的新點上', visible: '清單裡那個點顯示新名稱；改名不丟資料，作者可以再改' } },
+        guard: '第四輪 I3：移除後同 id 重插過的點，沒帶世代資訊的引用擱置成 time_point_reinserted（只有重插那台、排在重插之後寫的照套；作者選改採後到者照套）' },
     },
     plain: ['label'],
   },
@@ -95,8 +96,8 @@ export const INVENTORY = {
       parent: { to: 'unit', gen: 'parentGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '單位沒有刪除；同 id 另一次建立：unit_ref_held' },
       basedOn: { to: 'unit', gen: 'basedOnGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '同上' },
       timeFrom: { to: 'time_point', gen: null, check: '在清單裡、開始不晚於結束；同 id 有被擱置的插入就連鎖擱置', held: '連鎖擱置成 time_point_ref_held', gone: '不在：unit_time_missing；倒置：unit_time_inverted',
-        exception: { why: '同 id 有被擱置的插入已連鎖擱置成 time_point_ref_held（第三輪 6，比照錨點）。剩下「點被移除後同 id 重新插入」要在操作裡帶擺放身分（格式變更，留給 7b）', worst: '單位接到同 id 重新插入的新點，位置可能跟寫的人看到的不同。被引用的點不能移除（time_point_violation），所以只有另一台並行移除、移除時引用還沒到才會發生', visible: '單位的時間顯示新點的名稱與在清單裡的位置；不丟資料，作者可以用 update_unit 改' } },
-      timeTo: { to: 'time_point', gen: null, check: '同 timeFrom', held: '同 timeFrom', gone: '同 timeFrom', exception: { why: '同 id 有被擱置的插入已連鎖擱置成 time_point_ref_held（第三輪 6，比照錨點）。剩下「點被移除後同 id 重新插入」要在操作裡帶擺放身分（格式變更，留給 7b）', worst: '單位接到同 id 重新插入的新點，位置可能跟寫的人看到的不同。被引用的點不能移除（time_point_violation），所以只有另一台並行移除、移除時引用還沒到才會發生', visible: '單位的時間顯示新點的名稱與在清單裡的位置；不丟資料，作者可以用 update_unit 改' } },
+        guard: '第四輪 I3：移除後同 id 重插過的點，沒帶世代資訊的引用擱置成 time_point_reinserted（只有重插那台、排在重插之後寫的照套；作者選改採後到者照套）' },
+      timeTo: { to: 'time_point', gen: null, check: '同 timeFrom', held: '同 timeFrom', gone: '同 timeFrom', guard: '第四輪 I3：移除後同 id 重插過的點，沒帶世代資訊的引用擱置成 time_point_reinserted（只有重插那台、排在重插之後寫的照套；作者選改採後到者照套）' },
       present: { to: 'entity', gen: null, check: '在場的實體要在這個空間（不在就略過整筆）', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
       afterUnit: { to: 'unit', gen: 'afterUnitGen', check: 'Store 換算成排序鍵之外，指的單位與建立身分也寫進操作；套用層 refUnit 核對（第四輪 I4）',
         held: '連鎖擱置成 unit_ref_held', gone: '同 id 另一次建立：unit_ref_held' },
@@ -110,7 +111,7 @@ export const INVENTORY = {
     refs: {
       unitId: { to: 'unit', gen: 'unitGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '同 id 另一次建立：unit_ref_held' },
       value: { to: 'time_point｜entity（依 field）', gen: null, check: 'time_from、time_to：在清單裡、不倒置，同 id 有被擱置的插入就連鎖擱置；present：實體要在', held: '時間欄位：連鎖擱置成 time_point_ref_held',
-        gone: '不在：unit_time_missing；倒置：unit_time_inverted', exception: { why: '同 id 有被擱置的插入已連鎖擱置成 time_point_ref_held（第三輪 6，比照錨點）。剩下「點被移除後同 id 重新插入」要在操作裡帶擺放身分（格式變更，留給 7b）', worst: '單位接到同 id 重新插入的新點，位置可能跟寫的人看到的不同。被引用的點不能移除（time_point_violation），所以只有另一台並行移除、移除時引用還沒到才會發生', visible: '單位的時間顯示新點的名稱與在清單裡的位置；不丟資料，作者可以用 update_unit 改' } },
+        gone: '不在：unit_time_missing；倒置：unit_time_inverted', guard: '第四輪 I3：移除後同 id 重插過的點，沒帶世代資訊的引用擱置成 time_point_reinserted（只有重插那台、排在重插之後寫的照套；作者選改採後到者照套）' },
     },
     plain: ['field', 'unitGen'],
   },
@@ -149,7 +150,7 @@ export const INVENTORY = {
     creates: { aliasId: '同 id 再寫：內容相同視為同一筆；不同就擱置成 alias_clash（7a 第二輪）。資料表與全文索引都留先到者' },
     refs: {
       entityId: { to: 'entity', gen: null, check: '不核對', held: '不適用', gone: '不適用', note: ENTITY_NOTE,
-        exception: { why: '實體沒有建立身分，不會被擱置或移除，並行造不出「指到別的對象」；只有呼叫端給錯 id 才會發生', worst: '別名指向不存在的實體，成了孤兒列：用這個別名找人找不到任何人', visible: '用這個別名查詢沒有結果；aliases 表直接看得到這一列' } },
+        guard: '第四輪 I5：Store 拒絕不存在或在別的空間的人物；歷史操作照舊寫入並 console.warn' },
     },
     plain: ['alias', 'platform', 'isHandle', 'audience'],
   },
@@ -160,7 +161,7 @@ export const INVENTORY = {
     refs: {
       at: { to: 'time_point', gen: 'atGen', check: '版本 2（小說空間的章節軸）：比對擺放；版本 1 不核對（歷史語意）', held: '不適用',
         gone: '不在：episode_time_missing；被移動、同 id 重新插入、沒帶節點：episode_time_moved',
-        exception: { why: '全域約束：社交空間的操作格式不變（社交空間的版本 1 操作逐欄位不變）', worst: '章節軸的社交空間裡，點被並行移除後紀錄或事實指向不存在的時間點', visible: '查詢時那個時間不在清單裡（顯示原始 id）；紀錄與事實本身沒有遺失' } },
+        guard: '第四輪 I3：版本 1 碰到移除後重插過的點擱置成 time_point_reinserted；只移除不重插時，recall 排除相關紀錄與事實並 console.warn 一次' },
       entityIds: { to: 'entity', gen: null, check: '不核對', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
     },
     plain: ['source', 'audience', 'body'],
@@ -182,8 +183,8 @@ export const INVENTORY = {
         held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；會讓舊事實倒置：fact_time_inverted' },
       validFrom: { to: 'time_point', gen: 'validFromGen', check: '版本 2：在清單裡、不倒置、比對擺放；版本 1 不核對（歷史語意）', held: '不適用',
         gone: '不在：fact_time_missing；被移動、同 id 重新插入、沒帶節點：fact_time_moved；倒置：fact_time_inverted',
-        exception: { why: '全域約束：社交空間的操作格式不變（社交空間的版本 1 操作逐欄位不變）', worst: '章節軸的社交空間裡，點被並行移除後紀錄或事實指向不存在的時間點', visible: '查詢時那個時間不在清單裡（顯示原始 id）；紀錄與事實本身沒有遺失' } },
-      validTo: { to: 'time_point', gen: 'validToGen', check: '同 validFrom', held: '不適用', gone: '同 validFrom', exception: { why: '全域約束：社交空間的操作格式不變（社交空間的版本 1 操作逐欄位不變）', worst: '章節軸的社交空間裡，點被並行移除後紀錄或事實指向不存在的時間點', visible: '查詢時那個時間不在清單裡（顯示原始 id）；紀錄與事實本身沒有遺失' } },
+        guard: '第四輪 I3：版本 1 碰到移除後重插過的點擱置成 time_point_reinserted；只移除不重插時，recall 排除相關紀錄與事實並 console.warn 一次' },
+      validTo: { to: 'time_point', gen: 'validToGen', check: '同 validFrom', held: '不適用', gone: '同 validFrom', guard: '第四輪 I3：版本 1 碰到移除後重插過的點擱置成 time_point_reinserted；只移除不重插時，recall 排除相關紀錄與事實並 console.warn 一次' },
       sourceEpisode: { to: 'episode', gen: 'sourceEpisodeGen', check: 'Store 寫入前要在這個空間；版本 2：refEpisode 核對建立身分；版本 1：那筆紀錄有寫入被擱置、不採用就連鎖擱置',
         held: '連鎖擱置成 fact_ref_held', gone: '紀錄沒有刪除；同 id 相撞：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）並警告' },
     },
@@ -197,7 +198,7 @@ export const INVENTORY = {
       factId: { to: 'fact', gen: 'factGen', check: '版本 2：refFact 核對建立身分、檢查改完的區間；版本 1（社交空間）：那個 id 有寫入被擱置、不採用、相撞過就連鎖擱置，只改同一個空間的事實',
         held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；會讓事實倒置：fact_time_inverted；從來不存在：版本 2 略過並警告，版本 1 無聲略過（歷史語意）' },
       at: { to: 'time_point', gen: 'atGen', check: '版本 2：比對擺放；版本 1 不核對（歷史語意）', held: '不適用',
-        gone: '不在：fact_time_missing；被移動、同 id 重新插入、沒帶節點：fact_time_moved', exception: { why: '全域約束：社交空間的操作格式不變（社交空間的版本 1 操作逐欄位不變）', worst: '章節軸的社交空間裡，點被並行移除後紀錄或事實指向不存在的時間點', visible: '查詢時那個時間不在清單裡（顯示原始 id）；紀錄與事實本身沒有遺失' } },
+        gone: '不在：fact_time_missing；被移動、同 id 重新插入、沒帶節點：fact_time_moved', guard: '第四輪 I3：版本 1 碰到移除後重插過的點擱置成 time_point_reinserted；只移除不重插時，recall 排除相關紀錄與事實並 console.warn 一次' },
       by: { to: 'fact', gen: 'byGen', check: 'Store 寫入前要在這個空間；版本 2：refFact；版本 1：同 factId', held: '連鎖擱置成 fact_ref_held',
         gone: '同 id 另一條：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）' },
     },
@@ -256,12 +257,12 @@ export function statusOf(r) {
 //   writer：Store 方法；arg：收到的參數；becomes：轉成操作裡的什麼；protect：轉換後受什麼保護；status：同上。
 export const CONVERSIONS = [
   { writer: 'insertTimePoint', arg: 'before', becomes: 'after（before 前一個點的 id；before 是第一個點時 after = null）',
-    protect: '轉成 after 之後同 insert_time_point.after：錨點要在、錨點 id 有被擱置的插入就連鎖擱置。before 本身不帶擺放：另一台並行在 before 前面插了點，新點會排在那個點之後、before 之前的位置就變了',
-    status: '明確例外', exception: { why: 'before 在 Store 轉成 after（前一個點）才寫出，after 受錨點核對與連鎖擱置保護；要保護 before 本身得在操作裡多帶欄位（格式變更）', worst: '另一台並行在 before 前面插了點，新點排在那個點之前而不是緊貼 before', visible: '清單順序看得到，作者可以用 move_time_point 調整；不丟資料' } },
-  { writer: 'moveTimePoint', arg: 'before', becomes: 'after（同上）', protect: '同 move_time_point.after；before 不帶擺放（同上）', status: '明確例外', exception: { why: 'before 在 Store 轉成 after（前一個點）才寫出，after 受錨點核對與連鎖擱置保護；要保護 before 本身得在操作裡多帶欄位（格式變更）', worst: '另一台並行在 before 前面插了點，新點排在那個點之前而不是緊貼 before', visible: '清單順序看得到，作者可以用 move_time_point 調整；不丟資料' } },
+    protect: '第四輪 I4：before 也原樣寫進版本 2 操作，套用層核對（被擱置的插入、不在、重插過就擱置）。轉成 after 之後同 insert_time_point.after：錨點要在、錨點 id 有被擱置的插入就連鎖擱置。before 本身不帶擺放：另一台並行在 before 前面插了點，新點會排在那個點之後、before 之前的位置就變了',
+    status: '已防護' },
+  { writer: 'moveTimePoint', arg: 'before', becomes: 'after（同上）', protect: '第四輪 I4：before 也原樣寫進版本 2 操作，核對同 insertTimePoint；after 同 move_time_point.after', status: '已防護' },
   { writer: 'createUnit', arg: 'after', becomes: 'ord（排序鍵，用寫入當下同層單位的排序鍵算出）',
-    protect: '排序鍵是值、不指向對象：另一台並行移動或刪不掉 after 指的單位，新單位照排序鍵排（排序鍵相同時依 id）。after 指的單位被擱置或不存在時 Store 寫入前就拒絕', status: '明確例外', exception: { why: 'after 轉成排序鍵（是值、不指向對象）；after 指的單位被擱置或不存在時 Store 寫入前就拒絕', worst: '並行移動之後，新單位的相對位置跟寫的人看到的不同', visible: '單位列表的順序看得到，可以用 move_unit 調整；不丟資料' } },
-  { writer: 'moveUnit', arg: 'after', becomes: 'ord（同上）', protect: '同 createUnit.after；移動本身另有 fromParent、fromPlaced 比對擺放', status: '明確例外', exception: { why: 'after 轉成排序鍵（是值、不指向對象）；after 指的單位被擱置或不存在時 Store 寫入前就拒絕', worst: '並行移動之後，新單位的相對位置跟寫的人看到的不同', visible: '單位列表的順序看得到，可以用 move_unit 調整；不丟資料' } },
+    protect: '第四輪 I4：after 指的單位與建立身分（afterUnit、afterUnitGen）也寫進操作，refUnit 核對，被擱置或同 id 另一次建立就擱置。排序鍵是值、不指向對象：另一台並行移動或刪不掉 after 指的單位，新單位照排序鍵排（排序鍵相同時依 id）。after 指的單位被擱置或不存在時 Store 寫入前就拒絕', status: '已防護' },
+  { writer: 'moveUnit', arg: 'after', becomes: 'ord（同上）', protect: '同 createUnit.after（afterUnit、afterUnitGen）；移動本身另有 fromParent、fromPlaced 比對擺放', status: '已防護' },
 ];
 
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
@@ -286,7 +287,7 @@ export function toMarkdown() {
       out.push(`| ${type} | ${f}（建立） | — | ${v} | — | ${why} | — | — | ${e.creates.open ? `待裁定：${e.creates.open}` : '已防護'} |`);
     }
     for (const [f, r] of Object.entries(e.refs)) {
-      out.push(`| ${type} | ${f} | ${r.to} | ${v} | ${r.gen ?? '無'} | ${r.check}${r.note ? `（${r.note}）` : ''} | ${r.held} | ${r.gone} | ${statusOf(r)}${r.open ? `：${r.open}` : ''}${r.exception ? `：為何不補：${r.exception.why}；最壞：${r.exception.worst}；作者怎麼看到：${r.exception.visible}` : ''} |`);
+      out.push(`| ${type} | ${f} | ${r.to} | ${v} | ${r.gen ?? '無'} | ${r.check}${r.note ? `（${r.note}）` : ''} | ${r.held} | ${r.gone} | ${statusOf(r)}${r.open ? `：${r.open}` : ''}${r.guard ? `：${r.guard}` : ''}${r.exception ? `：為何不補：${r.exception.why}；最壞：${r.exception.worst}；作者怎麼看到：${r.exception.visible}` : ''} |`);
     }
   }
   out.push('', '先轉換才寫進操作的引用：', '', '| Store 方法 | 參數 | 轉成 | 轉換後的保護 | 狀態 |', '|---|---|---|---|---|');
