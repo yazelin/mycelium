@@ -525,3 +525,15 @@ test('版本 1 沒有衝突紀錄時重播結果不變：同一組版本 1 操�
   assert.deepEqual(x, y);
   a.close(); b.close();
 });
+
+test('決議後重播：keep_first 是永久決議，整份重建、晚到更早的取代之後，後到者的新事實仍是 held、不外漏', () => {
+  const ops = [...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't4', 21, 'B'), pick('op-B-0021', 'keep_first', 30)];
+  let d = assertThreeWay(ops, { late: ['op-B-0021'] });
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.status, c.resolution]), [['op-B-0021', 'resolved', 'keep_first']]);
+  assert.deepEqual([row(d, 'fa').status, row(d, 'fb').status, row(d, 'f0').superseded_by], ['active', 'held', 'fa']);
+  assert.deepEqual(cacheProblems(d), []);
+  d = assertThreeWay([...ops, sup('fz', '橋下', 't1', 15, 'C')], { late: ['op-C-0015'] });
+  assert.equal(row(d, 'fb').status, 'held');
+  assert.equal(row(d, 'f0').superseded_by, 'fz');
+  assert.deepEqual(cacheProblems(d), []);
+});
