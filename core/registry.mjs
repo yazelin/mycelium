@@ -30,6 +30,10 @@ export function holdOp(db, op, kind, against = null, detail = null) {
   return 'held';
 }
 
+// 作者對一筆被擱置的操作選了保留先到者（keep_first），就是決定「這筆操作不採用」，之後怎麼重播都有效（見 apply.mjs 的 declinedOps）。
+// 重播時那筆操作自己不再被擱置（例如當初擋住它的條件消失了），就用這個通用種類留下紀錄；原本的種類已經無從得知。
+export const DECLINED = 'declined';
+
 // 各種衝突自己的解決方式：kind → (db, conflictRow, choice, resolveOp) => boolean（是否已解決）。
 // 沒有登記的種類，take_second 預設用 { retry: true } 重新套用被擱置的操作。
 export const RESOLVERS = {};

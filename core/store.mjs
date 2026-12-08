@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
@@ -66,7 +66,8 @@ export function rebuildAll(db, ops) {
     const dbVer = db.prepare('PRAGMA user_version').get().user_version;
     if (dbVer > SCHEMA_VERSION) throw new NewerDbError(dbVer, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
     for (const t of TABLES) db.exec(`DELETE FROM ${t}`);
-    for (const op of valid) replayOp(db, op);
+    const opts = { declined: declinedOps(valid) };
+    for (const op of valid) replayOp(db, op, opts);
     db.exec('RELEASE rebuild_all');
   } catch (e) {
     db.exec('ROLLBACK TO rebuild_all');
@@ -79,9 +80,9 @@ export function rebuildAll(db, ops) {
 // 每台裝置都略過同一筆，結果一致。
 // 例外：程式看不懂的操作（格式版本太新、類型不認得）一律停下往外丟，不略過、不記 applied；
 // 升級程式後就會補套。
-export function replayOp(db, op) {
+export function replayOp(db, op, opts) {
   try {
-    applyOp(db, op);
+    applyOp(db, op, opts);
   } catch (e) {
     if (e instanceof NewerDbError || e.infra) throw e; // 庫比程式新、或基礎設施錯誤：不略過、不記 applied
     if (e instanceof UnsupportedOpError) {
@@ -120,11 +121,25 @@ export function catchUp({ db, oplog, hlc }) {
     rebuildAll(db, all);
     return { applied: missing.length, rebuilt: true };
   }
+  // 保留先到者的決議晚到：它指的那筆操作已經套用過、而且不是「還在待決定」（當時沒被擱置而生效了，
+  // 或被別的選擇結案了）。已經生效的操作沒辦法單獨撤回，整個重建，重建時那筆操作不採用。
+  const declined = declinedOps(all);
+  const lateDecision = missing.some((op) => {
+    if (op.type !== 'resolve_conflict' || op.data?.choice !== 'keep_first') return false;
+    const target = op.data.conflictId;
+    if (!declined.has(target) || !appliedIds.has(target)) return false;
+    const c = db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(target);
+    return !c || (c.status !== 'pending' && c.resolution !== 'keep_first');
+  });
+  if (lateDecision) {
+    rebuildAll(db, all);
+    return { applied: missing.length, rebuilt: true };
+  }
   // 檢查與補套在同一個交易內；每筆 applyOp 還會各自再檢查一次（讀操作檔期間庫被升級也擋得住）。
   db.exec('SAVEPOINT catch_up');
   try {
     assertDbNotNewer(db);
-    for (const op of missing) replayOp(db, op);
+    for (const op of missing) replayOp(db, op, { declined });
     db.exec('RELEASE catch_up');
   } catch (e) {
     db.exec('ROLLBACK TO catch_up');
@@ -286,6 +301,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。
     if (opVersion(type, data) === 2) op.v = 2;
+    // 寫入端的不變條件：建立身分欄位（名稱以 Gen 結尾）只有版本 2 的套用層會核對，帶了卻寫成版本 1 等於沒有保護。
+    const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$/.test(k) && data[k] !== undefined);
+    if (gens.length) throw new Error(`內部錯誤：${type} 帶了建立身分欄位（${gens.join('、')}）卻不是版本 2 的操作，沒有寫入`);
     db.exec('SAVEPOINT emit_op');
     try {
       if (applyOp(db, op) === 'held' && strict) {
@@ -707,7 +725,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         // 舊的客體欄位在版本 2 的操作裡一律換成 object（主體是單位、客體用舊欄位給的情況）
         if (!obj) {
           const given = [['entity', objectEntity], ['fact', objectFact], ['text', objectText]].filter(([, v]) => v != null);
-          if (given.length > 1) throw new Error('主體用 subject 給敘事單位時，客體只能給一個');
+          if (given.length > 1) throw new Error('這筆事實要寫成版本 2 的操作（主體是敘事單位，或在小說空間取代舊事實），客體只能給一個');
           if (given.length) obj = refArg(given[0][0] === 'text' ? { kind: 'text', text: given[0][1] } : { kind: given[0][0], id: given[0][1] }, 'object');
           for (const k of ['objectEntity', 'objectFact', 'objectText']) delete data[k];
         }

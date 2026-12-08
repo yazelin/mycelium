@@ -25,7 +25,8 @@ import { rebuildAll, replayOp } from '../../core/store.mjs';
 import { compareOps } from '../../core/apply.mjs';
 import { assertThreeWay } from './helpers/threeway.mjs';
 
-const SEED = 20261208;
+// 預設固定一組種子；要多跑幾組就設環境變數 PROP_SEED（整數）
+const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
 const FULL = 40; // 跑三向比對的組數
 const SPEC_ONLY = 260; // 另外只跑逐筆斷言的組數
 const DEVS = ['A', 'B', 'C'];

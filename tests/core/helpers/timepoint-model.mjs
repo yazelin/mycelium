@@ -36,9 +36,28 @@ export const sortOps = (ops) => ops.slice().sort((a, b) => {
   return 0;
 });
 
-export function newState() {
-  return { spaces: new Map(), conflicts: new Map(), facts: new Map(), episodes: new Map(), overwrites: [] };
+// declined：作者決定不採用的操作 id（見 declined()）。
+export function newState(declinedIds = new Set()) {
+  return { spaces: new Map(), conflicts: new Map(), facts: new Map(), episodes: new Map(), overwrites: [], declined: declinedIds };
 }
+
+// 保留先到者是永久的決議：有一筆 keep_first 指著它、同一個空間、排在它之後的操作，一律不採用。
+// 模型自己從操作紀錄算，不借用實作的函式。
+export function declined(ops) {
+  const byId = new Map(ops.map((o) => [o.id, o]));
+  const out = new Set();
+  for (const r of ops) {
+    if (r.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;
+    const x = byId.get(r.data.conflictId);
+    if (!x || ['create_space', 'resolve_conflict'].includes(x.type)) continue;
+    if ((x.space ?? null) === (r.space ?? null) && sortOps([r, x])[0] === x && x !== r) out.add(x.id);
+  }
+  return out;
+}
+
+const PARTS = ['spaces', 'conflicts', 'facts', 'episodes', 'overwrites'];
+const snapshot = (st) => structuredClone(Object.fromEntries(PARTS.map((k) => [k, st[k]])));
+const restore = (st, saved) => { for (const k of PARTS) st[k] = saved[k]; };
 
 const keyOf = (op, idx) => [String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx];
 // 鍵較大的排前面
@@ -340,7 +359,13 @@ function run(st, op, retry = false) {
       if (!c || c.space !== (op.space ?? null) || c.status !== 'pending') return 'applied'; // 找不到：不生效
       let done = false;
       if (d.choice === 'keep_first') done = true;
-      else if (d.choice === 'take_second') done = run(st, c.op, true) !== 'held';
+      else if (d.choice === 'take_second') {
+        // 之後被決定不採用的操作：這次改採後到者就算條件符合也不讓它生效，維持待決定
+        if (st.declined?.has(d.conflictId)) {
+          const saved = snapshot(st);
+          if (run(st, c.op, true) !== 'held') restore(st, saved);
+        } else done = run(st, c.op, true) !== 'held';
+      }
       if (done) { c.status = 'resolved'; c.resolution = d.choice; }
       return 'applied';
     }
@@ -354,7 +379,13 @@ export function apply(st, op) {
   if (st.seen.has(op.id)) return { result: 'applied' };
   st.seen.add(op.id);
   try {
-    const r = run(st, op);
+    let r;
+    if (st.declined?.has(op.id)) {
+      // 被決定不採用：自己會被擱置就照原本的種類擱置；會生效就退回，改用通用種類擱置
+      const saved = snapshot(st);
+      r = run(st, op);
+      if (r !== 'held') { restore(st, saved); r = hold(st, op, 'declined'); }
+    } else r = run(st, op);
     if (r === 'held') return { result: 'held', kind: st.conflicts.get(op.id)?.kind };
     return { result: 'applied' };
   } catch (e) {
@@ -364,7 +395,7 @@ export function apply(st, op) {
 }
 
 export function replay(ops) {
-  const st = newState();
+  const st = newState(declined(ops));
   for (const op of sortOps(ops)) apply(st, op);
   return st;
 }

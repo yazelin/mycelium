@@ -17,7 +17,12 @@ import { orderedIds } from '../../core/timepoints.mjs';
 import { dumpDb, assertThreeWay } from './helpers/threeway.mjs';
 import * as M from './helpers/timepoint-model.mjs';
 
-const SEED = 20261208;
+// 被決定不採用的操作（保留先到者是永久的決議）：逐筆套用時要帶著，跟重播、重建一樣。用模型自己算的那份。
+const declCache = new WeakMap();
+const DECL = (ops) => { if (!declCache.has(ops)) declCache.set(ops, M.declined(ops)); return declCache.get(ops); };
+
+// 預設固定一組種子；要多跑幾組就設環境變數 PROP_SEED（整數）
+const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
 const SEQUENCES = 300;
 const SPEC_ONLY = 1500; // 另外只跑規格斷言的組數（不比模型、不比到達順序，便宜）
 const SP = 's1';
@@ -224,7 +229,7 @@ function specCheck(ops, seen) {
       const before = listOf();
       const pending = new Set(db.prepare("SELECT id FROM conflicts WHERE status = 'pending'").all().map((c) => c.id));
       let skipped = false;
-      try { applyOp(db, op); } catch { skipped = true; db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(op.id, op.hlc); }
+      try { applyOp(db, op, { declined: DECL(ops) }); } catch { skipped = true; db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(op.id, op.hlc); }
       if (skipped) continue;
       const after = listOf();
       const held = !!conflictOf(op.id);
@@ -270,7 +275,7 @@ function check(ops, seed, { tamper, seen } = {}) {
   const r = rng(seed ^ 0x9e3779b9);
   const sorted = M.sortOps(ops);
   const db = openDb(':memory:');
-  const st = M.newState();
+  const st = M.newState(DECL(ops));
   const fail = (cat, msg) => ({ cat, msg });
   try {
     for (const op of sorted) {
@@ -278,7 +283,7 @@ function check(ops, seed, { tamper, seen } = {}) {
       const before = M.view(st, SP);
       const predicted = M.apply(st, op); // 先由模型預測，再看實作
       let skipped = false;
-      try { applyOp(db, op); } catch {
+      try { applyOp(db, op, { declined: DECL(ops) }); } catch {
         skipped = true; // 同 replayOp：資料有誤的操作略過並記成已處理
         db.prepare('INSERT OR IGNORE INTO applied(op_id, hlc) VALUES (?,?)').run(op.id, op.hlc);
       }
@@ -375,7 +380,7 @@ test(`性質測試：${SEQUENCES} 組亂數操作序列（種子 ${SEED}），�
       assert.fail(`種子 ${seed} 失敗（${bad.cat}）：${check(small, seed, { seen }).msg}\n縮小後的重現序列（${small.length} 筆，不保證最短）：\n${small.map((o) => `${J(o)}  // 看過 ${J([...(seen.get(o.id) ?? [])].filter((id) => small.some((x) => x.id === id)))}`).join('\n')}`);
     }
     // 統計用：模型逐筆重播，數「還沒用過增量操作時」被擱置的整份清單
-    const st = M.newState();
+    const st = M.newState(DECL(ops));
     for (const op of M.sortOps(ops)) {
       const inc = st.spaces.get(SP)?.inc;
       const at = op.type === 'move_time_point' ? M.placement(st, SP, op.data.id) : null;

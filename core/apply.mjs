@@ -27,7 +27,7 @@ export function assertDbNotNewer(db) {
   if (v > SCHEMA_VERSION) throw new NewerDbError(v, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
 }
 import { nameKey } from './names.mjs';
-import { nul, RESOLVERS } from './registry.mjs';
+import { nul, RESOLVERS, holdOp, DECLINED } from './registry.mjs';
 import { timePointHandlers, applyList } from './timepoints.mjs';
 import { unitHandlers, unitTimeProblem, hold } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
@@ -338,7 +338,7 @@ const CHOICES = ['keep_first', 'take_second', 'keep_both'];
 
 // 處理函式簽名 (db, op, opts)：opts.retry === true 表示作者選了改採後到者，
 // 只因並行才有的檢查（同名、from 不符）要跳過。回傳 'held' 表示這筆被擱置成衝突。
-function resolveConflict(db, op) {
+function resolveConflict(db, op, opts = {}) {
   const { conflictId, choice } = op.data ?? {};
   if (!CHOICES.includes(choice)) throw new Error(`未知的衝突選擇：${choice}`);
   const row = db.prepare('SELECT * FROM conflicts WHERE id = ? AND space IS ?').get(nul(conflictId), nul(op.space));
@@ -348,16 +348,25 @@ function resolveConflict(db, op) {
     console.warn(`找不到待決定的衝突，這次選擇不生效：${conflictId}（${op.id}）`);
     return;
   }
+  const other = () => {
+    if (RESOLVERS[row.kind]) return RESOLVERS[row.kind](db, row, choice, op);
+    if (choice !== 'take_second') return false; // keep_both 沒有專屬處理：維持待決定
+    const held = JSON.parse(row.held_json);
+    return HANDLERS[held.type](db, held, { retry: true }) !== 'held';
+  };
   let done;
   if (choice === 'keep_first') {
     done = true;
-  } else if (RESOLVERS[row.kind]) {
-    done = RESOLVERS[row.kind](db, row, choice, op);
-  } else if (choice === 'take_second') {
-    const held = JSON.parse(row.held_json);
-    done = HANDLERS[held.type](db, held, { retry: true }) !== 'held';
+  } else if (opts.declined?.has(row.id)) {
+    // 作者之後對這筆選了保留先到者（不採用）：在那之前的其他選擇不得讓它生效。
+    // 照常試一次（條件仍不符時衝突紀錄的理由會更新，跟當時一樣）；試了會生效就整個退回、維持待決定。
+    db.exec('SAVEPOINT declined_retry');
+    done = other();
+    if (done) db.exec('ROLLBACK TO declined_retry');
+    db.exec('RELEASE declined_retry');
+    done = false;
   } else {
-    done = false; // keep_both 沒有專屬處理：維持待決定
+    done = other();
   }
   if (done) db.prepare(`UPDATE conflicts SET status = 'resolved', resolution = ? WHERE id = ?`).run(choice, row.id);
 }
@@ -411,6 +420,49 @@ export function assertSupported(op, where) {
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
 }
 
+// ---- 保留先到者是永久的決議 ----
+// 作者對一筆被擱置的操作選了保留先到者，就是決定「這筆操作不採用」。這個決議跨重播有效：之後整份重播時，
+// 就算當初擋住它的條件消失了（例如引用種類後來登記了、更早的操作晚到讓衝突的對象換了），它也不會生效。
+// 對所有衝突種類一體適用。回傳操作紀錄裡被決定不採用的操作 id：有一筆 keep_first 的解決操作指著它、
+// 兩筆在同一個空間、解決操作排在它之後。只看操作紀錄本身，每台裝置算出來一樣。
+// create_space、resolve_conflict 不會被擱置，不在此列。
+export function declinedOps(ops) {
+  const byId = new Map();
+  for (const op of ops) if (op && typeof op.id === 'string') byId.set(op.id, op);
+  const out = new Set();
+  for (const r of ops) {
+    if (r?.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;
+    const x = byId.get(r.data.conflictId);
+    if (!x || x.type === 'create_space' || x.type === 'resolve_conflict') continue;
+    if (nul(x.space) !== nul(r.space) || compareOps(x, r) >= 0) continue;
+    out.add(x.id);
+  }
+  return out;
+}
+
+// 套用一筆被決定不採用的操作：照常試一次，它自己被擱置就留著那筆衝突紀錄（種類是原本的）；
+// 不會被擱置（會生效）就整個退回，改留一筆通用種類的衝突紀錄。兩種情況後面那筆 keep_first 都會把它結案。
+// 操作本身無效（丟錯）照舊往外丟，由重播略過。
+function applyDeclined(db, op, handler, opts) {
+  db.exec('SAVEPOINT declined_op');
+  let result;
+  try {
+    result = handler(db, op, opts);
+  } catch (e) {
+    db.exec('ROLLBACK TO declined_op');
+    db.exec('RELEASE declined_op');
+    throw e;
+  }
+  if (result === 'held' && db.prepare('SELECT 1 AS x FROM conflicts WHERE id = ?').get(op.id)) {
+    db.exec('RELEASE declined_op');
+    return 'held';
+  }
+  db.exec('ROLLBACK TO declined_op');
+  db.exec('RELEASE declined_op');
+  return holdOp(db, op, DECLINED, null, '作者已經決定不採用這筆操作（保留先到者）；當初擋住它的理由現在不成立，但決議照舊有效');
+}
+
+// opts.declined：被決定不採用的操作 id（declinedOps 算的）。重播、補套、重建都會帶；單獨套用一筆時可以不帶。
 export function applyOp(db, op, opts = {}) {
   assertSupported(op);
   const handler = HANDLERS[op.type];
@@ -421,7 +473,7 @@ export function applyOp(db, op, opts = {}) {
       db.exec('RELEASE apply_op');
       return undefined;
     }
-    const result = handler(db, op, opts);
+    const result = opts.declined?.has(op.id) ? applyDeclined(db, op, handler, opts) : handler(db, op, opts);
     db.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run(nul(op.id), nul(op.hlc));
     db.exec('RELEASE apply_op');
     return result; // 'held' 表示這筆被擱置成待決定衝突（Store 寫入時用來擋下自己寫出的衝突）

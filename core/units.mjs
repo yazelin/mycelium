@@ -60,7 +60,7 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { createHash } from 'node:crypto';
-import { nul, holdOp, V2_TYPES, TIME_REF_OPS } from './registry.mjs';
+import { nul, holdOp, V2_TYPES, TIME_REF_OPS, DECLINED } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
 
@@ -262,7 +262,7 @@ function isCreateOf(conflict, unitId) {
 // 否則回 null（呼叫端丟錯）。只在「引用的單位不存在」這條少見的路上才掃衝突紀錄。
 function pendingCreate(db, space, unitId) {
   const rows = all(db, `SELECT id, held_json FROM conflicts WHERE space IS ?
-    AND kind IN ('unit_clash', 'unit_time_inverted', 'unit_time_missing', 'unit_ref_held') ORDER BY id`, nul(space));
+    AND kind IN ('unit_clash', 'unit_time_inverted', 'unit_time_missing', 'unit_ref_held', ?) ORDER BY id`, nul(space), DECLINED);
   for (const c of rows) if (isCreateOf(c, unitId)) return c.id;
   return null;
 }

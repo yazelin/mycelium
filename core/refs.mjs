@@ -50,18 +50,19 @@
 //     Task 7 的 supersede、correct 要引用事實時用 refFact（帶 facts.created_op 當身分）。
 //
 // 處理函式不讀系統時間、亂數、檔案系統。
-import { nul, V2_FIELDS, TIME_REF_OPS } from './registry.mjs';
+import { nul, V2_FIELDS, TIME_REF_OPS, DECLINED } from './registry.mjs';
 import { refUnit } from './units.mjs';
 import { refPoint, pointNode } from './timepoints.mjs';
 
-V2_FIELDS.remember = ['subjectKind', 'object'];
+// 建立身分欄位也算：帶了就一定是版本 2（版本 1 的套用層不看這些欄位，寫成版本 1 等於沒有保護）
+V2_FIELDS.remember = ['subjectKind', 'object', 'subjectGen', 'objectGen', 'supersedesGen'];
 TIME_REF_OPS.add('remember'); // 版本 2 的 remember：validFrom、validTo、客體是時間點
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
 
 // 被擱置的 remember 會用到的衝突種類。
-export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash', 'fact_kind_unknown'];
+export const FACT_CONFLICTS = ['fact_ref_held', 'fact_time_moved', 'fact_time_missing', 'fact_time_inverted', 'fact_clash', 'fact_kind_unknown', DECLINED];
 
 function isRememberOf(conflict, factId) {
   const held = JSON.parse(conflict.held_json);
