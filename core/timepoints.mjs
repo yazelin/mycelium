@@ -42,6 +42,7 @@ V2_WHEN.create_space = hasObjectItem;
 
 // 物件形式的清單項目只在版本 2 的操作裡有意義；不帶 v 的舊操作一律照舊語意。
 const isV2 = (op) => op?.v === 2;
+const srcOf = (op) => (isV2(op) ? 'v2' : 'v1');
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);
 const all = (db, sql, ...p) => db.prepare(sql).all(...p);
@@ -196,23 +197,26 @@ function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx, 
   node, nul(space), id, nul(label), nul(labelHlc), nul(afterNode), nul(afterId),
   String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx, via);
   // 這個 id 被移除過、還沒記重插：這筆就是重插（第四輪 I3）
-  run(db, 'UPDATE tp_removed SET reinsert_op = ?, reinsert_hlc = ?, reinsert_dev = ? WHERE space IS ? AND id = ? AND reinsert_op IS NULL',
-    String(op.id), String(op.hlc ?? ''), String(op.dev ?? ''), nul(space), id);
+  run(db, 'UPDATE tp_removed SET reinsert_op = ?, reinsert_hlc = ?, reinsert_dev = ?, reinsert_src = ? WHERE space IS ? AND id = ? AND reinsert_op IS NULL',
+    String(op.id), String(op.hlc ?? ''), String(op.dev ?? ''), srcOf(op), nul(space), id);
   return node;
 }
 
-// 記一筆移除（第四輪 I3）
+// 記一筆移除（第四輪 I3），標上移除那筆的格式（第五輪 I1）
 function recordRemoval(db, op, space, id) {
-  run(db, 'INSERT OR IGNORE INTO tp_removed(space, id, op, hlc) VALUES (?,?,?,?)', nul(space), id, String(op.id), String(op.hlc ?? ''));
+  run(db, 'INSERT OR IGNORE INTO tp_removed(space, id, op, hlc, src) VALUES (?,?,?,?,?)', nul(space), id, String(op.id), String(op.hlc ?? ''), srcOf(op));
 }
 
 // 沒帶世代資訊、只用 id 引用時間點的操作（改名、單位的時間欄位、版本 1 的紀錄、事實起訖與失效）：這個 id 被移除後又重插過，
 // 寫的人看過重插沒有？操作紀錄沒有因果資訊，只認得一種情況：寫這筆的就是重插那台、而且排在重插之後。其餘一律當成沒看過，
 // 擱置成 time_point_reinserted（寧可誤報；作者選改採後到者就照套）。回 null 或 [衝突種類, 對象, 說明]。
+// 版本 1 的引用碰到「版本 1 清單移除、又被版本 1 清單加回」的紀錄不算：那是舊程式本來就允許的歷史，重播結果要跟以前一樣（第五輪 I1）。
+// 移除或重插任一筆是新格式，或引用本身是新格式，都照上面的規則。
 export function reinsertWhy(db, sp, id, op, opts = {}, what = '引用的時間點') {
   if (opts.retry || id == null || id === '' || sp?.time_axis !== 'chapter') return null;
   const r = get(db, `SELECT reinsert_op, reinsert_hlc, reinsert_dev FROM tp_removed WHERE space IS ? AND id = ? AND reinsert_op IS NOT NULL
-    ORDER BY reinsert_hlc DESC, reinsert_op DESC LIMIT 1`, nul(sp.id), id);
+    AND NOT (? AND src IS 'v1' AND reinsert_src IS 'v1')
+    ORDER BY reinsert_hlc DESC, reinsert_op DESC LIMIT 1`, nul(sp.id), id, isV2(op) ? 0 : 1);
   if (!r) return null;
   if (String(op.dev ?? '') === r.reinsert_dev && String(op.hlc ?? '') > r.reinsert_hlc) return null;
   return ['time_point_reinserted', r.reinsert_op,
@@ -332,8 +336,9 @@ export function seedList(db, op, items) {
       run(db, 'UPDATE time_points SET label = ?, label_hlc = ? WHERE space IS ? AND id = ? AND vacated = 0', nul(p.label), nul(op.hlc), space, p.id);
     }
   } else {
-    // 版本 2 的整份清單拿掉的點也算移除（第四輪 I3）；版本 1（舊程式寫的）照舊不記，重播結果不變
-    if (isV2(op)) {
+    // 整份清單拿掉的點也算移除（第四輪 I3）。版本 1 的也記、標來源 v1（第五輪 I1）：只拿來保護之後的新格式引用與新格式的重插，
+    // 純版本 1 的引用碰到純版本 1 的移除重插照舊套用（見 reinsertWhy）
+    {
       const keep = new Set(points.map((p) => p.id));
       for (const id of cur) if (!keep.has(id)) recordRemoval(db, op, space, id);
     }

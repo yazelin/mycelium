@@ -31,9 +31,9 @@ CREATE TABLE IF NOT EXISTS time_points(
   c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0, via TEXT);
 -- 節點的別名：alias 這個節點識別指的位置，現在由 node 這個節點代表（只有內容相同的插入合併時記）。見 timepoints.mjs。
 CREATE TABLE IF NOT EXISTS tp_alias(alias TEXT PRIMARY KEY, space TEXT, node TEXT);
--- 時間點的移除紀錄（第四輪 I3）：remove_time_point 或版本 2 的整份清單拿掉一個點時記一列；之後同 id 的點再被加進來（重插），
+-- 時間點的移除紀錄（第四輪 I3）：remove_time_point 或整份清單拿掉一個點時記一列（src：移除那筆是 'v1' 舊格式或 'v2' 以上，第五輪 I1）；之後同 id 的點再被加進來（重插），
 -- 記下重插那筆操作。沒帶世代資訊的引用碰到重插過的點時，用來判斷寫的人看過重插沒有。見 timepoints.mjs 的 reinsertWhy。
-CREATE TABLE IF NOT EXISTS tp_removed(space TEXT, id TEXT, op TEXT, hlc TEXT, reinsert_op TEXT, reinsert_hlc TEXT, reinsert_dev TEXT,
+CREATE TABLE IF NOT EXISTS tp_removed(space TEXT, id TEXT, op TEXT, hlc TEXT, src TEXT, reinsert_op TEXT, reinsert_hlc TEXT, reinsert_dev TEXT, reinsert_src TEXT,
   PRIMARY KEY(space, id, op));
 CREATE TABLE IF NOT EXISTS entities(
   id TEXT PRIMARY KEY, space TEXT, type TEXT, name TEXT, summary TEXT, merged_into TEXT,
@@ -139,7 +139,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //    版本 1 跨空間的取代、失效擱置成 cross_space_ref；改名、單位的時間欄位指向的時間點 id 有被擱置的插入就連鎖擱置。
 // 5：建立單位的時間擱置檢查排在同內容等同之前；cross_space_ref 認得別的空間被擱置的事實；移除後同 id 重插過的點，
 //    沒帶世代資訊的引用擱置成 time_point_reinserted；before、afterUnit 指向被擱置的對象就連鎖擱置。
-export const REPLAY_REV = 5;
+// 6：版本 1 的整份清單拿掉的點也記移除（標來源），新格式的引用、新格式的重插受保護，純版本 1 照舊；
+//    本空間已有同 id 事實時，仍認得別的空間被擱置的同 id 建立（cross_space_ref）。
+export const REPLAY_REV = 6;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

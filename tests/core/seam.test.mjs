@@ -476,9 +476,9 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
 });
 
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
-test('重播語意版本：7a 第二輪之後是 3', async () => {
+test('重播語意版本：7a 第五輪之後是 6', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 5);
+  assert.equal(REPLAY_REV, 6);
 });
 
 // ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----
@@ -686,6 +686,36 @@ test('章節軸社交空間：A 移除 t1 再同 id 重插；B 的版本 1 紀�
   const r = assertEveryArrival([...baseOps(), cs, ent, f0], [gone, back, ep, fr, fto, iv]);
   assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind]).sort(), [ep, fr, fto, iv].map((o) => [o.id, 'time_point_reinserted']).sort());
   assert.equal(fact(r.d, 'f0').valid_to, null);
+});
+
+// ---- 第五輪 I1：版本 1 的整份清單拿掉的點也記移除（標來源 v1）。純 v1 的歷史照舊；v2 的引用、v2 重插後的引用受保護 ----
+const NO_T1 = ['t0', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10'];
+const WITH_T1 = ['t0', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't1', 't9', 't10'];
+test('A 用版本 1 清單拿掉 t1、再用 v2 同 id 重插；B 的改名、單位時間、版本 1 的事實起點：擱置成 time_point_reinserted（120 種排列）', () => {
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const gone = mkOp('set_chapters', { chapters: NO_T1 }, 20, { dev: 'A' });
+  const back = ins('t1', 't8', 21, 'A');
+  const ren = mkOp('update_time_point', { id: 't1', label: '新名' }, 22, { dev: 'B', v: 2 });
+  const cu = mkOp('create_unit', { unitId: 'c1', parent: 'w', parentGen: w.id, kind: '章', title: '第一章', ord: 'g', timeFrom: 't1' }, 23, { dev: 'B', v: 2 });
+  const f1 = v1('f1', 24, { objectText: '海邊', validFrom: 't1' }, 'B');
+  const r = assertEveryArrival([...baseOps(), w], [gone, back, ren, cu, f1]);
+  assert.deepEqual(conflicts(r.d), sortRows([[ren.id, 'time_point_reinserted', 'pending'], [cu.id, 'time_point_reinserted', 'pending'], [f1.id, 'time_point_reinserted', 'pending']]));
+  assert.deepEqual(r.d.tp_removed.map((x) => [x.id, x.src, x.reinsert_src]), [['t1', 'v1', 'v2']]);
+});
+
+test('純版本 1 的歷史不變：v1 清單拿掉 t1 又加回，v1 的紀錄、事實起訖照常套用；同一段移除重插碰到 v2 引用就擱置', () => {
+  const gone = mkOp('set_chapters', { chapters: NO_T1 }, 20, { dev: 'A' });
+  const back = mkOp('set_chapters', { chapters: WITH_T1 }, 21, { dev: 'A' });
+  const f1 = v1('f1', 22, { objectText: '海邊', validFrom: 't1' }, 'B');
+  const ep = mkOp('log_episode', { episodeId: 'p1', at: 't1', source: '對話', audience: 'public', body: '甲說的話' }, 23, { dev: 'B' });
+  const r = assertEveryArrival(baseOps(), [gone, back, f1, ep]);
+  assert.deepEqual(r.d.conflicts, []);
+  assert.equal(fact(r.d, 'f1').valid_from, 't1');
+  assert.deepEqual(r.d.tp_removed.map((x) => [x.id, x.src, x.reinsert_src]), [['t1', 'v1', 'v1']]);
+  // 同一段 v1 移除重插，之後的 v2 引用（帶新格式的寫入者）要受保護
+  const ren = mkOp('update_time_point', { id: 't1', label: '新名' }, 24, { dev: 'B', v: 2 });
+  const held = assertEveryArrival(baseOps(), [gone, back, f1, ren]).d;
+  assert.deepEqual(conflicts(held), [[ren.id, 'time_point_reinserted', 'pending']]);
 });
 
 // ---- 第四輪 I4：轉換型引用（before、單位的 after）保留引用資訊，上游被擱置就連鎖擱置 ----

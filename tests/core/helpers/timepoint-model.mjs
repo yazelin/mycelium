@@ -115,7 +115,7 @@ function hold(st, op, kind, against = null) {
 function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }, via = 'list') {
   const node = `${op.id}:${idx}`;
   sp.nodes.set(node, { node, id, label, labelHlc, parent, afterId, key: keyOf(op, idx), vacated: false, names: new Set([node]), via });
-  for (const r of sp.removed?.get(id) ?? []) if (!r.re) r.re = { op: op.id, hlc: op.hlc, dev: op.dev }; // 第四輪 I3：重插
+  for (const r of sp.removed?.get(id) ?? []) if (!r.re) r.re = { op: op.id, hlc: op.hlc, dev: op.dev, src: op.v >= 2 ? 'v2' : 'v1' }; // 第四輪 I3：重插（第五輪 I1 記來源）
   return node;
 }
 
@@ -127,12 +127,13 @@ const heldFact = (st, space, id) => (id == null ? null : [...st.conflicts.entrie
 function recordRemoval(sp, op, id) {
   if (!sp.removed) sp.removed = new Map();
   if (!sp.removed.has(id)) sp.removed.set(id, []);
-  if (!sp.removed.get(id).some((r) => r.op === op.id)) sp.removed.get(id).push({ op: op.id, re: null });
+  if (!sp.removed.get(id).some((r) => r.op === op.id)) sp.removed.get(id).push({ op: op.id, re: null, src: op.v >= 2 ? 'v2' : 'v1' });
 }
 function reinsertHeld(st, op, retry, pointId) {
   const sp = st.spaces.get(op.space ?? null);
   if (retry || pointId == null || pointId === '' || sp?.axis !== 'chapter') return null;
-  const rs = (sp.removed?.get(pointId) ?? []).filter((r) => r.re).map((r) => r.re)
+  // 第五輪 I1：版本 1 的引用不理會「版本 1 移除、版本 1 加回」的紀錄
+  const rs = (sp.removed?.get(pointId) ?? []).filter((r) => r.re && !(!(op.v >= 2) && r.src === 'v1' && r.re.src === 'v1')).map((r) => r.re)
     .sort((a, b) => (a.hlc !== b.hlc ? (a.hlc < b.hlc ? 1 : -1) : a.op < b.op ? 1 : -1));
   if (!rs.length) return null;
   if (String(op.dev ?? '') === rs[0].dev && String(op.hlc ?? '') > rs[0].hlc) return null;
@@ -201,7 +202,7 @@ function applyList(st, op, items) {
       // 順序完全相同：沒有人動位置，只換 label
       for (const p of points) { const n = live(sp, p.id); n.label = p.label; n.labelHlc = op.hlc; }
     } else {
-      if (op.v === 2) { const keep = new Set(points.map((p) => p.id)); for (const id of cur) if (!keep.has(id)) recordRemoval(sp, op, id); }
+      { const keep = new Set(points.map((p) => p.id)); for (const id of cur) if (!keep.has(id)) recordRemoval(sp, op, id); } // 第五輪 I1：版本 1 也記
       sp.nodes = new Map();
       let prev = null;
       points.forEach((p, i) => {
