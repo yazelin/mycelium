@@ -516,6 +516,9 @@ function updateTimePoint(db, op) {
   const sp = chapterSpace(db, op);
   const id = pointId(d);
   if (typeof d.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(d.label)}`);
+  // 只認 id：同 id 有一筆插入被擱置，認不出改的是哪一個點，比照錨點連鎖擱置（第三輪 6）
+  const held = anchorHeld(db, sp.id, id);
+  if (held) return holdOp(db, op, 'time_point_ref_held', held, `改名的時間點 ${id} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要改名的時間點不存在：${id}`);
   setLabel(db, op, node, d.label);

@@ -24,3 +24,23 @@ test('紀錄、別名用另一個操作 id 重送相同內容：零衝突、資�
   const r = assertEveryArrival(baseOps(), [ep, al, ...again]);
   assert.deepEqual([r.d.conflicts, r.d.episodes.length, r.d.aliases.length], [[], 1, 1]);
 });
+
+// 第三輪 5：對 v1 的相容例外。task6-done 的版本 1 取代、失效不分空間，可以改到別的空間的事實；7a 起加了空間條件，
+// 這種操作不再生效。為了不讓它零衝突又不生效（作者看不到），改成整筆擱置成 cross_space_ref，留在待決定清單。
+test('版本 1 跨空間的取代、失效（相容例外）：整筆擱置成 cross_space_ref，別的空間的事實不動', () => {
+  const s2 = mkOp('create_space', { name: '另一個故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1', 't2'] }, 6, { space: 's2' });
+  const other = mkOp('remember', { factId: 'o', subjectId: 'e1', predicate: '住在', audience: 'public', author: '測', objectText: '別處', validFrom: 't0' }, 7, { space: 's2' });
+  const z = v1('z', 8, { objectText: '城裡', validFrom: 't1' });
+  const sup = v1('x', 10, { objectText: '山上', validFrom: 't2', supersedes: ['o'] }, 'B');
+  const inv = mkOp('invalidate', { factId: 'o', at: 't2' }, 11, { dev: 'B' });
+  const invBy = mkOp('invalidate', { factId: 'z', at: 't2', by: 'o' }, 12, { dev: 'B' });
+  const r = assertEveryArrival([...baseOps(), s2], [other, z, sup, inv, invBy]);
+  const held = r.d.conflicts.map((c) => [c.id, c.kind, c.status]).sort();
+  assert.deepEqual(held, [[sup.id, 'cross_space_ref', 'pending'], [inv.id, 'cross_space_ref', 'pending'], [invBy.id, 'cross_space_ref', 'pending']].sort());
+  assert.deepEqual([row(r.d, 'o').valid_to, row(r.d, 'o').superseded_by], [null, null]);
+  assert.deepEqual([row(r.d, 'z').valid_to, row(r.d, 'z').superseded_by], [null, null]);
+  assert.equal(row(r.d, 'x'), undefined, '擱置的 remember 整筆不寫入');
+  // 同空間的照舊生效、零衝突
+  const ok = assertEveryArrival(baseOps(), [z, v1('y', 10, { objectText: '山上', validFrom: 't2', supersedes: ['z'] }, 'B')]);
+  assert.deepEqual([ok.d.conflicts, row(ok.d, 'z').valid_to, row(ok.d, 'z').superseded_by], [[], 't2', 'y']);
+});

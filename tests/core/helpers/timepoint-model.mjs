@@ -293,6 +293,8 @@ function update(st, op) {
   const sp = chapterSpace(st, op);
   const id = pid(d);
   if (typeof d.label !== 'string') skip('label 不合法');
+  const ah = anchorHeld(st, op.space ?? null, id); // 同 id 有被擱置的插入：連鎖擱置（第三輪 6）
+  if (ah) return hold(st, op, 'time_point_ref_held', ah);
   const n = live(sp, id);
   if (!n) return hold(st, op, 'time_point_violation');
   setLabel(st, n, op, d.label);

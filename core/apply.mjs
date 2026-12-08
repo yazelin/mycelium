@@ -211,6 +211,16 @@ function logEpisode(db, op, opts = {}) {
 //      改採後到者時照樣檢查。要改那條事實，用新版的 Store 重寫（它會帶建立身分）。
 // 引用的對象從來不存在的，照舊寫入。取代只改同一個空間的事實。
 // 新欄位由舊欄位推出：主體一律是實體；客體的種類依 objectEntity、objectFact、objectText 的順序取第一個非空的。
+// 版本 1 的取代、失效指向別的空間的事實（第三輪 5，對 v1 的相容例外）：task6-done 不分空間會改到它，7a 起加了空間條件、
+// 不再生效。為了不零衝突又不生效，整筆擱置成 cross_space_ref，作者在待決定清單看得到。回那個事實所在的空間，或 null。
+function otherSpaceFact(db, space, id) {
+  if (typeof id !== 'string' || id === '') return null;
+  const f = db.prepare('SELECT space FROM facts WHERE id = ?').get(id);
+  return f && f.space !== nul(space) ? (f.space ?? '（沒有空間）') : null;
+}
+const crossHold = (db, op, id, where, what) => hold(db, op, 'cross_space_ref', null,
+  `${what}的事實 ${id} 在別的空間（${where}），版本 1 的跨空間引用不再生效；這筆整筆擱置`);
+
 // 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
 function remember(db, op, opts = {}) {
   if (op.v === 2) return rememberV2(db, op, opts);
@@ -226,6 +236,10 @@ function remember(db, op, opts = {}) {
     const c = heldFactWrite(db, op.space, id);
     if (c !== null) return hold(db, op, 'fact_ref_held', c, `引用的事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
   }
+  for (const id of Array.isArray(d.supersedes) ? d.supersedes : []) {
+    const where = otherSpaceFact(db, op.space, id);
+    if (where !== null) return crossHold(db, op, id, where, '要取代');
+  }
   const ce = heldEpisodeWrite(db, op.space, d.sourceEpisode);
   if (ce !== null) return hold(db, op, 'fact_ref_held', ce, `來源紀錄 ${d.sourceEpisode} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆跟著擱置`);
   // 來源紀錄從來不存在（較早的程式寫入時不檢查）：結果照舊（寫入，查詢時看不到來源），留警告讓人知道資料有懸空的引用
@@ -240,7 +254,7 @@ function remember(db, op, opts = {}) {
     .run(nul(d.factId), nul(op.space), nul(d.subjectId), nul(d.predicate), nul(d.objectEntity), nul(d.objectText),
       nul(d.objectFact), nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
       d.confidence ?? 1, nul(d.author), nul(op.hlc), obj.kind, nul(obj.ref), String(op.id), contentSig(op));
-  // 被取代的舊事實依約定已存在；若不存在（或在別的空間），UPDATE 不影響任何列，略過是安全的。
+  // 被取代的舊事實依約定已存在；若不存在，UPDATE 不影響任何列，略過（在別的空間的上面已經擱置）。
   for (const oldId of d.supersedes ?? []) {
     db.prepare(`UPDATE facts SET valid_to = ?, superseded_by = ? WHERE id = ? AND space IS ? AND (valid_to IS NULL OR valid_to = '')`)
       .run(nul(d.validFrom), nul(d.factId), nul(oldId), nul(op.space));
@@ -355,6 +369,10 @@ function invalidate(db, op, opts = {}) {
     const c = heldFactWrite(db, op.space, id);
     if (c !== null) return hold(db, op, 'fact_ref_held', c, `事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆失效跟著擱置`);
   }
+  for (const [id, what] of [[d.factId, '要失效'], [d.by, '取代它']]) {
+    const where = otherSpaceFact(db, op.space, id);
+    if (where !== null) return crossHold(db, op, id, where, what);
+  }
   const f = db.prepare('SELECT space, valid_to FROM facts WHERE id = ? AND space IS ?').get(nul(d.factId), nul(op.space));
   if (!f) return undefined; // 依排序約定，失效操作晚於該事實的建立；不存在代表資料有誤，略過
   if (f.valid_to != null && f.valid_to !== '' && cmpAt(db, f.space, f.valid_to, d.at) <= 0) return undefined;
@@ -441,7 +459,11 @@ function resolveMerge(db, op) {
   const held = heldWrite(db, op.space, 'merge', op.data?.keepMergeId);
   if (held !== null) return holdOp(db, op, 'merge_ref_held', held, `合併 ${op.data.keepMergeId} 有一筆寫入被擱置，認不出指的是哪一筆，這筆跟著擱置`);
   const keep = db.prepare('SELECT from_id, to_id FROM merges WHERE id = ?').get(nul(op.data.keepMergeId));
-  if (!keep || keep.from_id == null) return; // 依排序約定，保留的合併必先於此操作存在；缺少時略過
+  if (!keep || keep.from_id == null) {
+    // 依排序約定，保留的合併必先於此操作存在；缺少代表資料有誤。結果照舊（略過），留警告讓人看得到（第三輪 6）
+    console.warn(`要保留的合併不存在，這筆選定略過：${op.data?.keepMergeId}（${op.id}）`);
+    return;
+  }
   db.prepare(`UPDATE merges SET status = 'undone' WHERE from_id = ? AND id != ? AND status != 'undone'`)
     .run(keep.from_id, nul(op.data.keepMergeId));
   db.prepare(`UPDATE merges SET status = 'active' WHERE id = ?`).run(nul(op.data.keepMergeId));

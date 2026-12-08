@@ -99,6 +99,12 @@ ORDER_CHECKS.push((db, space, rank, pointId) => {
 
 // 單位的時間範圍有沒有問題：回 null 或 { problem: 'missing' | 'inverted', detail }。
 // 章節軸查時間點清單（timeRefProblem）；日期軸只比字串先後（格式由 Store 寫入前檢查）。
+// 章節軸的空間裡，時間點 id 有一筆插入被擱置（還在待決定，或作者選了保留先到者）：回那筆衝突的 id，否則 null
+function timeHeld(db, sp, t) {
+  if (sp.time_axis !== 'chapter' || blank(t)) return null;
+  return heldWrite(db, sp.id, 'time_point', t);
+}
+
 export function unitTimeProblem(db, sp, from, to) {
   if (sp.time_axis === 'chapter') return timeRefProblem(db, sp.id, { intervals: [[from, to]], points: [from, to] });
   if (!blank(from) && !blank(to) && from > to) return { problem: 'inverted', detail: `開始的時間（${from}）晚於結束的時間（${to}）` };
@@ -367,6 +373,11 @@ function createUnit(db, op, opts = {}) {
   }
 
   checkPresent(db, sp.id, n.present);
+  // 時間欄位只認 id：同 id 有一筆插入被擱置，認不出指的是哪一個點，比照錨點連鎖擱置（第三輪 6）
+  for (const t of [n.time_from, n.time_to]) {
+    const h = timeHeld(db, sp, t);
+    if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
+  }
   let tp = unitTimeProblem(db, sp, n.time_from, n.time_to);
   if (tp?.problem === 'missing') {
     // 作者對「時間點不在清單」那筆衝突選了改採後到者：照樣建立，還是不在清單裡的那一端留空
@@ -407,6 +418,8 @@ function updateUnit(db, op) {
   const isTime = field === 'time_from' || field === 'time_to';
   let tp = null;
   if (isTime) {
+    const h = timeHeld(db, sp, value);
+    if (h) return hold(db, op, 'time_point_ref_held', h, `敘事單位 ${d.unitId} 的時間點 ${value} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
     tp = field === 'time_from' ? unitTimeProblem(db, sp, value, u.time_to) : unitTimeProblem(db, sp, u.time_from, value);
     // 只管這筆操作自己引用的點；另一端是先前寫入的，缺了也不是這筆的錯
     if (tp?.problem === 'missing') tp = unitTimeProblem(db, sp, value, null);

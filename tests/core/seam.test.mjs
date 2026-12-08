@@ -607,3 +607,28 @@ test('增量模式的版本 2 清單：歷史懸空的端點被補回、排在�
   assert.equal(lines(s), n);
   s.close();
 });
+
+// ---- 第三輪 6：只認 id 的時間點引用，比照錨點：同 id 有一筆插入被擱置（認不出指的是哪一個點）就連鎖擱置 ----
+test('改名、單位的時間欄位指向的時間點 id 有被擱置的插入：連鎖擱置成 time_point_ref_held', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const xB = ins('x', 't5', 22, 'B');
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const c0 = mkOp('create_unit', { unitId: 'c0', parent: 'w', parentGen: w.id, kind: '章', title: '序章', ord: 'a' }, 9, { v: 2 });
+  const ren = mkOp('update_time_point', { id: 'x', label: '新名' }, 23, { dev: 'B', v: 2 });
+  const cu = mkOp('create_unit', { unitId: 'c1', parent: 'w', parentGen: w.id, kind: '章', title: '第一章', ord: 'g', timeFrom: 'x' }, 24, { dev: 'B', v: 2 });
+  const uu = mkOp('update_unit', { unitId: 'c0', unitGen: c0.id, field: 'time_to', value: 'x' }, 25, { dev: 'B', v: 2 });
+  const r = assertEveryArrival([...baseOps(), w, c0], [xA, xB, ren, cu, uu]);
+  assert.deepEqual(conflicts(r.d), sortRows([[xB.id, 'time_point_clash', 'pending'], [ren.id, 'time_point_ref_held', 'pending'],
+    [cu.id, 'time_point_ref_held', 'pending'], [uu.id, 'time_point_ref_held', 'pending']]));
+  // 對照：沒有撞 id 時照常生效
+  const ok = assertEveryArrival([...baseOps(), w, c0], [xA, ren, cu, uu]).d;
+  assert.deepEqual(ok.conflicts, []);
+});
+
+test('resolve_merge 指向從來不存在的合併：照舊略過（重播結果不變），但留警告', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const rm = mkOp('resolve_merge', { keepMergeId: '沒有這筆' }, 20, { dev: 'B' });
+  const d = assertThreeWay([...baseOps(), rm]);
+  assert.deepEqual(d.conflicts, []);
+  assert.ok(warn.mock.calls.some((x) => String(x.arguments[0]).includes('沒有這筆')), '要留警告');
+});

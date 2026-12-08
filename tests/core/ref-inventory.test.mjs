@@ -167,7 +167,7 @@ test('（輔助）靜態掃描：store.mjs 裡寫進操作 data 的欄位名都�
   assert.deepEqual(missing, [], `store.mjs 寫進 data 的欄位沒有登記在盤點表：${missing.join('、')}`);
 });
 
-// 每一列的狀態整份釘住（已防護、待裁定、不適用）。任何一列的狀態變了、或新增一列，都要回來改這份清單並寫明理由。
+// 每一列的狀態整份釘住（已防護、待裁定、明確例外、不適用）。任何一列的狀態變了、或新增一列，都要回來改這份清單並寫明理由。
 test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一致', () => {
   const got = {};
   for (const [type, e] of Object.entries(INVENTORY)) {
@@ -176,7 +176,9 @@ test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一�
   }
   for (const c of CONVERSIONS) got[`${c.writer}(${c.arg})`] = c.status;
   const pending = Object.entries(got).filter(([, v]) => v === '待裁定').map(([k]) => k).sort();
-  assert.deepEqual(pending, [
+  assert.deepEqual(pending, [], '第三輪 6 起沒有待裁定的列：每一列要嘛已防護、要嘛寫成明確例外');
+  const exceptions = Object.entries(got).filter(([, v]) => v === '明確例外').map(([k]) => k).sort();
+  assert.deepEqual(exceptions, [
     'add_alias.entityId',
     'create_space.chapters', 'set_chapters.chapters',
     'create_unit.timeFrom', 'create_unit.timeTo', 'update_unit.value',
@@ -184,7 +186,11 @@ test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一�
     'invalidate.at', 'log_episode.at', 'remember.validFrom', 'remember.validTo',
     'resolve_merge.keepMergeId', 'update_time_point.id',
   ].sort());
-  assert.ok(Object.values(got).every((v) => ['已防護', '待裁定', '不適用'].includes(v)));
+  // 明確例外每一條都要寫齊為何不補、最壞情況、作者怎麼看得到
+  const exc = [...Object.values(INVENTORY).flatMap((e) => Object.values(e.refs)), ...CONVERSIONS].filter((r) => r.exception);
+  assert.equal(exc.length, 16);
+  for (const r of exc) for (const k of ['why', 'worst', 'visible']) assert.ok(typeof r.exception[k] === 'string' && r.exception[k].length > 5, `明確例外缺 ${k}`);
+  assert.ok(Object.values(got).every((v) => ['已防護', '待裁定', '明確例外', '不適用'].includes(v)));
   assert.ok(Object.keys(got).length > 40, `盤點的列數太少：${Object.keys(got).length}`);
 });
 
