@@ -179,13 +179,13 @@ function normalize(items, objects) {
 function applyList(st, op, items) {
   const space = op.space ?? null;
   let sp = st.spaces.get(space);
-  const { points, regular } = normalize(items, op.v === 2);
+  const { points, regular } = normalize(items, op.v >= 2);
   if (!sp?.inc) {
     if (sp?.axis === 'chapter') {
       const keep = new Set(points.map((p) => p.id));
       if (order(sp).some((id) => !keep.has(id) && refs(st, space, id) > 0)) return hold(st, op, 'time_list_overwrite');
       // 版本 2 的整份覆寫：換序讓事實從不倒置變成倒置就擱置（版本 1 照舊語意）。這個模型沒有敘事單位。
-      if (op.v === 2) {
+      if (op.v >= 2) {
         const was = new Map(order(sp).map((id, i) => [id, i]));
         const now = new Map(points.map((p, i) => [p.id, i]));
         const blank = (v) => v == null || v === '';
@@ -225,7 +225,7 @@ function applyList(st, op, items) {
     addNode(s, op, i, { id: p.id, label: p.label, labelHlc: op.hlc, parent: prev == null ? null : live(s, prev).node, afterId: prev });
   });
   // 版本 2：先在複本上加點，用實際的新順序檢查有沒有新的倒置（第三輪 2）
-  if (op.v === 2) {
+  if (op.v >= 2) {
     const copy = { ...sp, removed: new Map(), nodes: new Map([...sp.nodes].map(([k, n]) => [k, { ...n, names: new Set(n.names ?? []) }])) };
     addNew(copy);
     const was = new Map(cur.map((id, i) => [id, i]));
@@ -383,10 +383,10 @@ function run(st, op, retry = false) {
     case 'move_time_point': return move(st, op, retry);
     case 'remove_time_point': return remove(st, op, retry);
     case 'remember':
-      if (op.v !== 2) {
+      if (!(op.v >= 2)) {
         for (const t of [d.objectFact, ...(d.supersedes ?? [])]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
       }
-      if (op.v !== 2 && (reinsertHeld(st, op, retry, d.validFrom) || reinsertHeld(st, op, retry, d.validTo))) return 'held';
+      if (!(op.v >= 2) && (reinsertHeld(st, op, retry, d.validFrom) || reinsertHeld(st, op, retry, d.validTo))) return 'held';
       if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
       // 被取代的舊事實：還沒有失效點的，失效點設成新事實的生效點
       for (const old of d.supersedes ?? []) {
@@ -395,12 +395,12 @@ function run(st, op, retry = false) {
       }
       return 'applied';
     case 'invalidate': {
-      if (op.v !== 2) for (const t of [d.factId, d.by]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
+      if (!(op.v >= 2)) for (const t of [d.factId, d.by]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
       // 舊格式的失效：事實不存在就沒事；已有失效點而且不晚於這次的，不動；否則失效點改成這次的。
       // 章節軸比先後要兩個點都在清單裡，不在就是資料有誤（整筆略過）。
       const f = st.facts.get(d.factId);
       if (!f) return 'applied';
-      if (op.v !== 2 && reinsertHeld(st, op, retry, d.at)) return 'held';
+      if (!(op.v >= 2) && reinsertHeld(st, op, retry, d.at)) return 'held';
       if (f.to != null && f.to !== '') {
         const sp = st.spaces.get(f.space);
         let a = f.to;
@@ -418,7 +418,7 @@ function run(st, op, retry = false) {
       return 'applied';
     }
     case 'log_episode':
-      if (op.v !== 2 && !st.episodes.has(d.episodeId) && reinsertHeld(st, op, retry, d.at)) return 'held';
+      if (!(op.v >= 2) && !st.episodes.has(d.episodeId) && reinsertHeld(st, op, retry, d.at)) return 'held';
       if (!st.episodes.has(d.episodeId)) st.episodes.set(d.episodeId, { space: op.space ?? null, at: d.at ?? null });
       return 'applied';
     case 'resolve_conflict': {

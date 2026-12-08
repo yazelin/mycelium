@@ -186,7 +186,7 @@ test('時間點工具：插入、改名、移動、移除、列出；違規回 i
   assert.deepEqual(body(out[9]).map((p) => p.label), ['序章', '一', '第二章', '三']);
   const ops = store.oplog.readAll();
   assert.equal(ops.length, 1 + 6); // 建立空間＋六筆成功的寫入
-  assert.ok(ops.slice(1).every((o) => o.v === 2));
+  assert.ok(ops.slice(1).every((o) => o.v === (o.data.before !== undefined || o.data.afterUnit !== undefined ? 3 : 2)), JSON.stringify(ops.map((o) => [o.type, o.v]))); // 帶新引用欄位的寫版本 3（第五輪 I2）
   assert.deepEqual(store.listConflicts('demo'), []);
 });
 
@@ -229,7 +229,7 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
   assert.deepEqual(body(out[19]).map((u) => u.id), ['續作', '作品']); // 作品也能調順序
   const ops = store.oplog.readAll();
   assert.equal(ops.length, 1 + 5 + 3 + 3); // 建立空間、五筆建立、三筆欄位更新、三筆移動
-  assert.ok(ops.slice(1).every((o) => o.v === 2));
+  assert.ok(ops.slice(1).every((o) => o.v === (o.data.before !== undefined || o.data.afterUnit !== undefined ? 3 : 2)), JSON.stringify(ops.map((o) => [o.type, o.v]))); // 帶新引用欄位的寫版本 3（第五輪 I2）
   assert.deepEqual(store.listConflicts('demo'), []);
 });
 

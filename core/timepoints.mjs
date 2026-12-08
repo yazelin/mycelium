@@ -32,16 +32,19 @@
 // 新節點是錨點底下最晚建立的那個時（依排序重播時一定是），新清單直接由舊清單接上一項算出，不必整棵走訪。
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
-import { nul, holdOp, heldWrite, V2_TYPES, V2_WHEN } from './registry.mjs';
+import { nul, holdOp, heldWrite, V2_TYPES, V2_WHEN, V3_FIELDS } from './registry.mjs';
 
 for (const t of ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point']) V2_TYPES.add(t);
 // 清單裡出現 { id, label } 物件的 set_chapters、create_space 要寫成版本 2：舊程式會把物件原樣寫進章節清單，之後比不出先後。
 const hasObjectItem = (d) => Array.isArray(d?.chapters) && d.chapters.some((c) => c !== null && typeof c === 'object');
 V2_WHEN.set_chapters = hasObjectItem;
 V2_WHEN.create_space = hasObjectItem;
+// before（第四輪 I4）只懂版本 2 的程式會照換算出來的 after 套用、忽略 before：寫成版本 3（第五輪 I2）
+for (const t of ['insert_time_point', 'move_time_point']) V3_FIELDS[t] = ['before'];
 
 // 物件形式的清單項目只在版本 2 的操作裡有意義；不帶 v 的舊操作一律照舊語意。
-const isV2 = (op) => op?.v === 2;
+// 版本 3 是版本 2 加上新的引用欄位（第五輪 I2），語意上同屬新格式。
+const isV2 = (op) => op?.v >= 2;
 const srcOf = (op) => (isV2(op) ? 'v2' : 'v1');
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);

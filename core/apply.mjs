@@ -197,7 +197,7 @@ function v1ReinsertWhy(db, op, opts, pairs) {
 function logEpisode(db, op, opts = {}) {
   const d = op.data ?? {};
   checkAudience(d.audience);
-  if (op.v === 2) {
+  if (op.v >= 2) {
     const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
     if (!sp) throw new Error(`找不到空間：${op.space}`);
     if (typeof d.episodeId !== 'string' || d.episodeId === '') throw new Error(`紀錄的 id 要是非空字串：${JSON.stringify(d.episodeId)}`);
@@ -245,7 +245,7 @@ const crossHold = (db, op, id, where, what) => hold(db, op, 'cross_space_ref', n
 
 // 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
 function remember(db, op, opts = {}) {
-  if (op.v === 2) return rememberV2(db, op, opts);
+  if (op.v >= 2) return rememberV2(db, op, opts);
   const d = op.data;
   checkAudience(d.audience);
   const obj = legacyObject(d);
@@ -388,7 +388,7 @@ function rememberV2(db, op, opts = {}) {
 //   改完之後事實會變成開始晚於結束 → fact_time_inverted（對象欄是那條事實）。已經有較早的結束就照舊不改。
 function invalidate(db, op, opts = {}) {
   const d = op.data ?? {};
-  if (op.v === 2) return invalidateV2(db, op, opts);
+  if (op.v >= 2) return invalidateV2(db, op, opts);
   for (const id of [d.factId, d.by]) {
     const c = heldFactWrite(db, op.space, id);
     if (c !== null) return hold(db, op, 'fact_ref_held', c, `事實 ${id} 有一筆寫入被擱置（還在待決定，或已經決定不寫入），這筆失效跟著擱置`);
@@ -550,8 +550,9 @@ export const HANDLERS = {
   resolve_conflict: resolveConflict,
 };
 
-// 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。
-export const OP_VERSION = 2;
+// 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。版本 3 是版本 2 加上新的引用欄位（registry.mjs 的 V3_FIELDS），
+// 套用層對 2 與 3 用同一套語意，差別只在讓只懂版本 2 的程式停下。
+export const OP_VERSION = 3;
 
 // 看得到操作但看不懂（格式版本高於程式支援，或類型不認得）：必須停下，不可略過、不可記成已處理。
 // 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。

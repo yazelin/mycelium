@@ -618,7 +618,7 @@ test('移動時間點會讓單位的開始晚於結束：擱置成 time_point_vi
 });
 
 // ---- Store ----
-test('Store：建立、排順序、列出；寫出的操作都帶 v: 2', () => {
+test('Store：建立、排順序、列出；寫出的操作都帶 v: 2（帶 afterUnit 的是 3）', () => {
   const s = openStore(mkdirs());
   s.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1', 't2', 't3'] });
   const 甲 = s.upsertEntity('s1', { type: 'person', name: '甲' }).entityId;
@@ -642,7 +642,9 @@ test('Store：建立、排順序、列出；寫出的操作都帶 v: 2', () => {
   assert.equal(s.listUnits('s1', { parent: null }).find((u) => u.id === w2).basedOn, w);
   const written = s.oplog.readAll().filter((o) => o.type === 'create_unit');
   assert.equal(written.length, 7);
-  assert.ok(written.every((o) => o.v === 2 && /^[0-9a-z]*[1-9a-z]$/.test(o.data.ord)));
+  assert.ok(written.every((o) => o.v === (o.data.afterUnit !== undefined ? 3 : 2) && /^[0-9a-z]*[1-9a-z]$/.test(o.data.ord)));
+  assert.ok(written.some((o) => o.v === 3) && written.some((o) => o.v === 2));
+  assert.equal(opVersion('create_unit', { afterUnit: 'x', afterUnitGen: 'g' }), 3);
   assert.equal(opVersion('create_unit', {}), 2);
   assert.equal(opVersion('update_unit', {}), 2);
   assert.equal(opVersion('move_unit', {}), 2);
@@ -728,7 +730,7 @@ test('Store：moveUnit 換上層、調順序；成環、移動作品、不存在
   assert.deepEqual(s.listUnits('s1').map((u) => u.id), ['w', '甲卷', '乙卷', '丙卷', '章']);
   const moves = s.oplog.readAll().filter((o) => o.type === 'move_unit');
   assert.equal(moves.length, 5);
-  assert.ok(moves.every((o) => o.v === 2 && typeof o.data.fromPlaced === 'string'));
+  assert.ok(moves.every((o) => o.v === (o.data.afterUnit !== undefined ? 3 : 2) && typeof o.data.fromPlaced === 'string'));
   assert.deepEqual(moves.map((o) => [o.data.parent, o.data.fromParent]), [['w', 'w'], ['w', 'w'], ['w', 'w'], ['乙卷', '甲卷'], ['乙卷', 'w']]);
   assert.equal(moves[1].data.fromPlaced, moves[0].id);
   assert.deepEqual(s.listConflicts('s1'), []);

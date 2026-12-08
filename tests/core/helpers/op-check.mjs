@@ -39,13 +39,15 @@ export function checkOp(op, kind, axis = 'chapter') {
   const want = declared === 'refs' ? ([...gens, ...(e.v2Fields ?? [])].some((k) => d[k] !== undefined) ? 2 : 1)
     : declared === 'list' ? ((d.chapters ?? []).some((c) => c !== null && typeof c === 'object') ? 2 : 1)
       : declared === 'chapters' ? (d.chapters != null ? 2 : 1) : declared;
-  if ((op.v ?? 1) !== want) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want}）：${JSON.stringify(op)}`);
+  // 版本 3（第五輪 I2）：盤點表 v3Fields 裡的欄位有值就要寫版本 3
+  const want3 = (e.v3Fields ?? []).some((k) => d[k] !== undefined) ? 3 : want;
+  if ((op.v ?? 1) !== want3) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want3}）：${JSON.stringify(op)}`);
   for (const [f, r] of Object.entries(e.refs)) {
     if (!r.gen || r.gap || r.socialOnly) continue;
     if (!(r.genIn ?? ['story']).includes(kind)) continue;
     if (r.to === 'time_point' && axis !== 'chapter') continue;
     if (!needsGen(f, r, d)) continue;
-    if (op.v !== 2) throw new Error(`${op.type}.${f} 指向 ${r.to}，操作卻不是版本 2：${JSON.stringify(op)}`);
+    if (!(op.v >= 2)) throw new Error(`${op.type}.${f} 指向 ${r.to}，操作卻不是版本 2：${JSON.stringify(op)}`);
     if (d[r.gen] === undefined) throw new Error(`${op.type}.${f} 指向 ${r.to}，操作沒帶 ${r.gen}：${JSON.stringify(op)}`);
   }
 }

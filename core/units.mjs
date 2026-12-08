@@ -60,11 +60,13 @@
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
 import { createHash } from 'node:crypto';
-import { nul, holdOp, heldWrite, V2_TYPES, TIME_REF_OPS } from './registry.mjs';
+import { nul, holdOp, heldWrite, V2_TYPES, V3_FIELDS, TIME_REF_OPS } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem, reinsertWhy } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
 
 for (const t of ['create_unit', 'update_unit', 'move_unit']) V2_TYPES.add(t);
+// afterUnit、afterUnitGen（第四輪 I4）只懂版本 2 的程式會忽略：寫成版本 3（第五輪 I2）
+for (const t of ['create_unit', 'move_unit']) V3_FIELDS[t] = ['afterUnit', 'afterUnitGen'];
 for (const t of ['create_unit', 'update_unit']) TIME_REF_OPS.add(t); // timeFrom、timeTo
 
 const get = (db, sql, ...p) => db.prepare(sql).get(...p);

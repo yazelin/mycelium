@@ -15,7 +15,14 @@ export const V2_FIELDS = {};
 // 鍵是操作類型，值是 (data) => boolean，回傳 true 就算版本 2。舊程式讀到這種值會寫壞資料，所以一樣要讓它停下。
 export const V2_WHEN = {};
 
+// 版本 3（第五輪 I2）：版本 2 的語意加上新的引用欄位。這些欄位只是補充資訊（例如 before 另外換算成 after 寫進同一筆），
+// 只認得版本 2 的程式會照 after 套用、把它們當沒看見，該連鎖擱置的不擱置。寫成版本 3，讓那些程式遇到就停下。
+// 鍵是操作類型，值是欄位名陣列；任一個欄位有值就寫版本 3。
+export const V3_FIELDS = {};
+
 export function opVersion(type, data) {
+  const v3 = V3_FIELDS[type];
+  if (v3 && data && typeof data === 'object' && v3.some((f) => data[f] !== undefined)) return 3;
   if (V2_TYPES.has(type)) return 2;
   if (V2_WHEN[type]?.(data)) return 2;
   const fields = V2_FIELDS[type];

@@ -46,6 +46,7 @@ export const INVENTORY = {
   insert_time_point: {
     writers: ['insertTimePoint'], tools: ['insert_time_point'],
     v: { story: 2, social: 2 },
+    v3Fields: ['before'], // 第五輪 I2：這些欄位有值就寫版本 3
     creates: { id: '同 id 再插入：內容相同視為同一筆；不同就擱置成 time_point_clash' },
     refs: {
       after: { to: 'time_point', gen: null, check: '錨點要在清單裡；錨點 id 有一筆插入被擱置或不採用就連鎖擱置（只認 id，偏保守）',
@@ -69,6 +70,7 @@ export const INVENTORY = {
   move_time_point: {
     writers: ['moveTimePoint'], tools: ['move_time_point'],
     v: { story: 2, social: 2 },
+    v3Fields: ['before'], // 第五輪 I2：這些欄位有值就寫版本 3
     creates: {},
     refs: {
       id: { to: 'time_point', gen: 'fromNode', genIn: ['story', 'social'], check: '比對擺放（fromNode）', held: '不適用', gone: '不在：time_point_violation；被重新擺放：time_point_moved' },
@@ -91,6 +93,7 @@ export const INVENTORY = {
   create_unit: {
     writers: ['createUnit'], tools: ['create_unit'],
     v: { story: 2 },
+    v3Fields: ['afterUnit', 'afterUnitGen'], // 第五輪 I2：這些欄位有值就寫版本 3
     creates: { unitId: '同 id 再建立：內容指紋相同視為同一筆；不同就擱置成 unit_clash' },
     refs: {
       parent: { to: 'unit', gen: 'parentGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '單位沒有刪除；同 id 另一次建立：unit_ref_held' },
@@ -118,6 +121,7 @@ export const INVENTORY = {
   move_unit: {
     writers: ['moveUnit'], tools: ['move_unit'],
     v: { story: 2 },
+    v3Fields: ['afterUnit', 'afterUnitGen'], // 第五輪 I2：這些欄位有值就寫版本 3
     creates: {},
     refs: {
       unitId: { to: 'unit', gen: 'unitGen', check: 'refUnit＋比對擺放（fromParent、fromPlaced）', held: '連鎖擱置成 unit_ref_held', gone: '被另一台移動過：unit_moved' },

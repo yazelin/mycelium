@@ -211,7 +211,8 @@ test('Store：before 換算、已被引用不能移除、未知錨點，都在�
   s.insertTimePoint('s1', { id: 'w', before: 'a' });
   assert.deepEqual(s.listTimePoints('s1'), [{ id: 'w', label: 'w' }, { id: 'a', label: 'a' }, { id: 'x', label: '甲乙之間' }, { id: 'b', label: 'b' }]);
   const written = s.oplog.readAll().filter((o) => o.type === 'insert_time_point');
-  assert.deepEqual(written.map((o) => [o.v, o.data.after]), [[2, 'a'], [2, null]]);
+  // 帶 before 的寫成版本 3，讓只懂版本 2 的程式停下（第五輪 I2）
+  assert.deepEqual(written.map((o) => [o.v, o.data.after, o.data.before]), [[3, 'a', 'b'], [3, null, 'a']]);
   s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 'x', validTo: 'b', audience: 'public', author: 't' });
   s.logEpisode('s1', { at: 'w', source: '示範', audience: 'public', body: '甲出門' });
   const n = s.oplog.readAll().length;

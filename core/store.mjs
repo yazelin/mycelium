@@ -305,10 +305,12 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   const emit = (type, space, data, { strict = false, v2 = false } = {}) => locked(() => {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。v2：呼叫端要求一律寫版本 2（套用層靠版本分辨新舊語意）。
-    if (v2 || opVersion(type, data) === 2) op.v = 2;
+    // 版本 3（第五輪 I2）：帶了版本 2 程式會忽略的新引用欄位。
+    const ver = Math.max(opVersion(type, data), v2 ? 2 : 1);
+    if (ver >= 2) op.v = ver;
     // 寫入端的不變條件：建立身分與擺放欄位（名稱以 Gen 結尾，以及 fromNode、fromPlaced）只有版本 2 的套用層會核對，
     // 帶了卻寫成版本 1 等於沒有保護。
-    const gens = op.v === 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
+    const gens = op.v >= 2 || !data || typeof data !== 'object' ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
     if (gens.length) throw new Error(`內部錯誤：${type} 帶了建立身分欄位（${gens.join('、')}）卻不是版本 2 的操作，沒有寫入`);
     // 測試用的盤點表核對（tests/core/helpers/op-check-hook.mjs 預載時才有）：每筆實際寫出的操作逐類型、欄位對盤點表。
     globalThis.__myceliumOpCheck?.(op, db);
