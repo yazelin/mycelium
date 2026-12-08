@@ -210,7 +210,7 @@ test('Store.supersede：同一時間點丟「請用 correct」；已不成立丟
   const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2' }).factId;
   const lines = () => s.oplog.readAll().length;
   const n = lines();
-  assert.throws(() => s.supersede('s1', f, { ...W, at: 't2', objectText: '山上' }), /同一時間點的改寫是更正，請用 correct/);
+  assert.throws(() => s.supersede('s1', f, { ...W, at: 't2', objectText: '山上' }), { message: /^同一時間點的改寫是更正，請用 correct$/ }); // Store 自己的訊息（套用層另有一道，訊息不同）
   assert.throws(() => s.supersede('s1', f, { ...W, at: 't1', objectText: '山上' }), /要晚於事實的開始/);
   const { factId: g } = s.supersede('s1', f, { ...W, at: 't6', objectText: '山上' });
   assert.ok(txt(s, 't4').includes('城裡') && !txt(s, 't4').includes('山上'));
@@ -219,11 +219,11 @@ test('Store.supersede：同一時間點丟「請用 correct」；已不成立丟
   // 新事實沒給的主體、謂語沿用舊事實
   const row = s.db.prepare('SELECT * FROM facts WHERE id = ?').get(g);
   assert.deepEqual([row.subject_id, row.predicate, row.valid_from, row.status], [甲, '住在', 't6', 'active']);
-  assert.throws(() => s.supersede('s1', f, { ...W, at: 't8', objectText: '船上' }), new RegExp(`已經被 ${g} 取代，請改取代那一條`));
+  assert.throws(() => s.supersede('s1', f, { ...W, at: 't8', objectText: '船上' }), { message: new RegExp(`^這條事實已經被 ${g} 取代，請改取代那一條$`) });
   // 失效之後再取代：在 at 已經不成立
   const h = s.remember('s1', { ...W, subjectId: 甲, predicate: '持有', objectText: '鑰匙', validFrom: 't1' }).factId;
   s.invalidate('s1', h, 't3');
-  assert.throws(() => s.supersede('s1', h, { ...W, at: 't5', objectText: '令牌' }), /在 t5 已經不成立/);
+  assert.throws(() => s.supersede('s1', h, { ...W, at: 't5', objectText: '令牌' }), { message: /^這條事實在 t5 已經不成立$/ }); // 寫入前檢查的訊息；拿掉它會落到 emit 的擱置檢查（另一段訊息）
   s.supersede('s1', h, { ...W, at: 't2', objectText: '令牌' }); // 失效之前的時間點仍可以取代
   assert.equal(lines(), n + 4);
   // 寫出的操作：版本 2，帶舊事實的建立身分與 at 的節點
@@ -273,10 +273,10 @@ test('Store 寫入前拒絕引用不生效的事實（被擱置的新事實）�
   const s2 = openStore(cfg);
   assert.equal(s2.db.prepare("SELECT status FROM facts WHERE id = 'fb'").get().status, 'held');
   const n = s2.oplog.readAll().length;
-  assert.throws(() => s2.remember('s1', { ...W, subjectId: 甲, predicate: '聽說', object: { kind: 'fact', id: 'fb' } }), /fb 目前沒有生效/);
-  assert.throws(() => s2.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '島上', validFrom: 't5', supersedes: ['fb'] }), /fb 目前沒有生效/);
-  assert.throws(() => s2.invalidate('s1', 'fb', 't5'), /fb 目前沒有生效/);
-  assert.throws(() => s2.supersede('s1', 'fb', { ...W, at: 't5' }), /fb 目前沒有生效/);
+  assert.throws(() => s2.remember('s1', { ...W, subjectId: 甲, predicate: '聽說', object: { kind: 'fact', id: 'fb' } }), { message: /^客體的事實 fb 目前沒有生效/ });
+  assert.throws(() => s2.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '島上', validFrom: 't5', supersedes: ['fb'] }), { message: /^要取代的事實 fb 目前沒有生效/ });
+  assert.throws(() => s2.invalidate('s1', 'fb', 't5'), { message: /^要失效的事實 fb 目前沒有生效（held，衝突 op-B-late），不能引用/ });
+  assert.throws(() => s2.supersede('s1', 'fb', { ...W, at: 't5' }), { message: /^要取代的事實 fb 目前沒有生效/ });
   assert.equal(s2.oplog.readAll().length, n);
   s2.close();
 });
@@ -536,4 +536,25 @@ test('決議後重播：keep_first 是永久決議，整份重建、晚到更早
   assert.equal(row(d, 'fb').status, 'held');
   assert.equal(row(d, 'f0').superseded_by, 'fz');
   assert.deepEqual(cacheProblems(d), []);
+});
+
+test('版本 1 只憑 id 的引用：指向決議後才變 held 的事實（take_second 撤下的先到者、keep_first 之後的後到者），連鎖擱置', () => {
+  const v1inv = (factId, k) => mkOp('invalidate', { factId, at: 't8' }, k, { dev: 'C' });
+  // take_second 撤下 fa：衝突表登記的是 fb（HELD_TARGET），fa 只能從資料列的 status 認出來
+  let d = assertThreeWay([...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), pick('op-B-0021', 'take_second', 30), v1inv('fa', 40)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved'], ['op-C-0040', 'fact_ref_held', 'pending']]);
+  assert.equal(d.conflicts.find((c) => c.id === 'op-C-0040').against, 'op-B-0021');
+  assert.equal(row(d, 'fa').valid_to, null);
+  // keep_first 之後衝突已結案（不在待決），fb 仍是 held
+  d = assertThreeWay([...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B'), pick('op-B-0021', 'keep_first', 30), v1inv('fb', 40)]);
+  assert.deepEqual(kinds(d).filter((c) => c[0] === 'op-C-0040'), [['op-C-0040', 'fact_ref_held', 'pending']]);
+});
+
+test('查詢的第二道防線：superseded_by 指向不生效的事實時清成 null（正常路徑不會發生，直接改資料庫驗）', () => {
+  const ops = [...baseOps(), f0, sup('fa', '山上', 't2', 20, 'A'), sup('fb', '船上', 't1', 21, 'B')];
+  const s = storeWithOps(ops);
+  s.db.prepare("UPDATE facts SET superseded_by = 'fb' WHERE id = 'f0'").run();
+  const j = JSON.stringify(s.getEntity('s1', 'e1', { audiences: ['public'] }));
+  assert.ok(j.includes('"f0"') && !j.includes('"fb"'), j);
+  s.close();
 });

@@ -207,3 +207,15 @@ test('盤點表核對鉤子掛在 Store 的 emit 上：寫出沒登記的欄位�
     assert.throws(() => s._emit('no_such_type', 'so', {}), /沒註冊的操作類型/);
   } finally { s.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('盤點核對抓得到 supersede 新事實的錯：少帶身分、多給欄位', () => {
+  const op = (fact) => ({ id: 'op-A-1', dev: 'A', hlc: '1', type: 'supersede', space: 's1', v: 2,
+    data: { oldFactId: 'f', oldFactGen: 'op-A-0', at: 't1', atGen: 'op-A-0:1', route: null, fact } });
+  const ok = { factId: 'n', subjectId: 'e', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public' };
+  checkOp(op(ok), 'story');
+  assert.throws(() => checkOp(op({ ...ok, subjectId: 'u', subjectKind: 'unit' }), 'story'), /subjectGen/);
+  assert.throws(() => checkOp(op({ ...ok, object: { kind: 'fact', id: 'g' } }), 'story'), /objectGen/);
+  assert.throws(() => checkOp(op({ ...ok, validTo: 't3' }), 'story'), /validToGen/);
+  assert.throws(() => checkOp(op({ ...ok, sourceEpisode: 'p' }), 'story'), /sourceEpisodeGen/);
+  assert.throws(() => checkOp(op({ ...ok, validFrom: 't0' }), 'story'), /沒登記的欄位：validFrom/);
+});
