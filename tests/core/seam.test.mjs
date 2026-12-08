@@ -687,3 +687,48 @@ test('章節軸社交空間：A 移除 t1 再同 id 重插；B 的版本 1 紀�
   assert.deepEqual(r.d.conflicts.map((c) => [c.id, c.kind]).sort(), [ep, fr, fto, iv].map((o) => [o.id, 'time_point_reinserted']).sort());
   assert.equal(fact(r.d, 'f0').valid_to, null);
 });
+
+// ---- 第四輪 I4：轉換型引用（before、單位的 after）保留引用資訊，上游被擱置就連鎖擱置 ----
+test('insert／move 的 before 指向被擱置的插入：連鎖擱置（不能只看換算出來的 after）', () => {
+  const xA = ins('x', 't0', 20, 'A');
+  const xB = ins('x', 't5', 22, 'B');
+  const q = mkOp('insert_time_point', { id: 'q', label: 'q', after: 't5', before: 'x' }, 23, { dev: 'B', v: 2 });
+  const mv = mkOp('move_time_point', { id: 't10', after: 't5', before: 'x', fromNode: seedNode(10) }, 24, { dev: 'B', v: 2 });
+  const r = assertEveryArrival(baseOps(), [xA, xB, q, mv]);
+  assert.deepEqual(conflicts(r.d), sortRows([[xB.id, 'time_point_clash', 'pending'], [q.id, 'time_point_ref_held', 'pending'], [mv.id, 'time_point_ref_held', 'pending']]));
+  // 對照：before 指的點沒問題就照常
+  const ok = assertEveryArrival(baseOps(), [xA, mkOp('insert_time_point', { id: 'q', label: 'q', after: 't0', before: 'x' }, 23, { dev: 'B', v: 2 })]).d;
+  assert.deepEqual(ok.conflicts, []);
+});
+
+test('create_unit／move_unit 的 afterUnit 指向被擱置的單位建立：連鎖擱置', () => {
+  const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
+  const ch = (id, ord, k, dev = 'A', title = id, extra = {}) => mkOp('create_unit', { unitId: id, parent: 'w', parentGen: w.id, kind: '章', title, ord, ...extra }, k, { dev, v: 2 });
+  const m = ch('m', 'm', 9);
+  const c = ch('c', 'q', 10);
+  const uA = ch('u', 'z', 20, 'A', '甲章');
+  const uB = ch('u', 'a', 21, 'B', '乙章');
+  const v = ch('v', 'g', 22, 'B', 'v', { afterUnit: 'u', afterUnitGen: uB.id });
+  const mv = mkOp('move_unit', { unitId: 'c', unitGen: c.id, parent: 'w', parentGen: w.id, fromParent: 'w', fromPlaced: c.id, ord: 'b', afterUnit: 'u', afterUnitGen: uB.id }, 23, { dev: 'B', v: 2 });
+  const r = assertEveryArrival([...baseOps(), w, m, c], [uA, uB, v, mv]);
+  assert.deepEqual(conflicts(r.d).map((x) => x[0]), sortRows([[uB.id], [v.id], [mv.id]]).map((x) => x[0]));
+  // 對照：afterUnit 指向同一次建立就照常
+  const ok = assertEveryArrival([...baseOps(), w, m, c], [uA, ch('v', 'zz', 22, 'B', 'v', { afterUnit: 'u', afterUnitGen: uA.id })]).d;
+  assert.deepEqual(ok.conflicts, []);
+});
+
+test('Store：before、after 換算之外也把引用寫進版本 2 操作（before；afterUnit＋afterUnitGen）', () => {
+  const s = storeWith(baseOps());
+  const [i] = emitted(s, () => s.insertTimePoint('s1', { id: 'q', before: 't3' }));
+  assert.deepEqual([i.data.after, i.data.before], ['t2', 't3']);
+  const [m] = emitted(s, () => s.moveTimePoint('s1', 't9', { before: 't3' }));
+  assert.deepEqual([m.data.after, m.data.before], ['q', 't3']);
+  const w = s.createUnit('s1', { id: 'w', kind: 'work', title: '作品' });
+  const a = s.createUnit('s1', { id: 'a', parent: w, kind: '章', title: '一' });
+  const [cu] = emitted(s, () => s.createUnit('s1', { id: 'b', parent: w, kind: '章', title: '二', after: a }));
+  const aGen = s.db.prepare('SELECT created_op FROM units WHERE id = ?').get('a').created_op;
+  assert.deepEqual([cu.data.afterUnit, cu.data.afterUnitGen], ['a', aGen]);
+  const [mu] = emitted(s, () => s.moveUnit('s1', 'a', { after: 'b' }));
+  assert.deepEqual([mu.data.afterUnit, mu.data.afterUnitGen], ['b', cu.id]);
+  s.close();
+});

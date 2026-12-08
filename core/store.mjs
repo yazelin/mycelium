@@ -466,7 +466,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const ids = currentIds(db, sp);
       if (ids.includes(id)) throw new Error(`這個時間點已經存在：${id}`);
       const anchor = resolveAnchor(ids, { after, before });
-      emit('insert_time_point', space, { id, label: label ?? id, after: anchor }, { strict: true });
+      // before 換算成 after 之外，原本的 before 也寫進操作：套用層核對它指的點（第四輪 I4）
+      emit('insert_time_point', space, { id, label: label ?? id, after: anchor, ...(before !== undefined ? { before } : {}) }, { strict: true });
     },
 
     updateTimePoint(space, id, { label } = {}) {
@@ -491,7 +492,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       // 目的地就是現在的位置：不做事、不寫操作（寫了只會讓別台並行的移動多一筆衝突）
       if (next.every((x, i) => x === ids[i])) return;
       const fromNode = get('SELECT node FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).node;
-      emit('move_time_point', space, { id, after: anchor, fromNode }, { strict: true });
+      emit('move_time_point', space, { id, after: anchor, fromNode, ...(before !== undefined ? { before } : {}) }, { strict: true });
     },
 
     removeTimePoint(space, id) {
@@ -529,6 +530,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkPresent(db, space, opt.present);
       checkUnitTime(sp, opt.timeFrom, opt.timeTo);
       data.ord = ordAfter(siblings(db, space, up), after);
+      // after 換算成排序鍵之外，也寫下它指的單位與建立身分：套用層核對，那個單位的建立被擱置就連鎖擱置（第四輪 I4）
+      if (typeof after === 'string') { data.afterUnit = after; data.afterUnitGen = unitIn(space, after).created_op; }
       for (const [k, v] of Object.entries(opt)) if (v != null) data[k] = v;
       emit('create_unit', space, data, { strict: true });
       return unitId;
@@ -587,6 +590,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       const data = { unitId, unitGen: u.created_op, parent: up, fromParent: u.parent, fromPlaced: u.placed_op, ord };
       if (up !== null) data.parentGen = upGen;
+      if (typeof after === 'string') { data.afterUnit = after; data.afterUnitGen = unitIn(space, after).created_op; } // 第四輪 I4
       emit('move_unit', space, data, { strict: true });
     },
 

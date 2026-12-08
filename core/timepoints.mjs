@@ -495,6 +495,17 @@ function relocate(db, op, sp, node, after) {
 // 分不出寫的人看到的是哪一個，依賴它的插入、移動跟著擱置（比照 heldFactWrite、pendingCreate）。回那筆衝突的 id 或 null。
 const anchorHeld = (db, space, id) => heldWrite(db, space, 'time_point', id);
 
+// before（Store 把它換算成 after，原本的 before 也寫進版本 2 操作）：指的點有一筆插入被擱置、不在清單、或移除後重插過，
+// 這筆跟著擱置（第四輪 I4）。回 null 或 [衝突種類, 對象, 說明]。
+function beforeWhy(db, sp, d, op, opts) {
+  if (d.before == null) return null;
+  if (typeof d.before !== 'string' || d.before === '') throw new Error(`before 要是時間點的 id：${JSON.stringify(d.before)}`);
+  const held = anchorHeld(db, sp.id, d.before);
+  if (held) return ['time_point_ref_held', held, `before 指的時間點 ${d.before} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
+  if (!liveNode(db, sp.id, d.before)) return ['time_point_violation', null, `before 指的時間點不存在：${d.before}`];
+  return reinsertWhy(db, sp, d.before, op, opts, 'before 指的時間點');
+}
+
 function insertTimePoint(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = chapterSpace(db, op);
@@ -505,6 +516,8 @@ function insertTimePoint(db, op, opts = {}) {
   if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
   // 錨點有一筆插入被擱置：這筆認不出接在哪個點後面。要在「同內容視為同一筆」與登記別名之前就擋，
   // 不然 B 接在自己（被擱置的）x 後的 y，會被當成 A 接在 A 的 x 後的 y（第三輪 1）。
+  const bw = beforeWhy(db, sp, d, op, opts);
+  if (bw) return holdOp(db, op, ...bw);
   if (after != null) {
     const held = anchorHeld(db, sp.id, after);
     if (held) return holdOp(db, op, 'time_point_ref_held', held, `插入的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
@@ -561,6 +574,8 @@ function moveTimePoint(db, op, opts = {}) {
   if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要移動的時間點不存在：${id}`);
+  const bw = beforeWhy(db, sp, d, op, opts);
+  if (bw) return holdOp(db, op, ...bw);
   // fromNode 是寫入當下這個點所在的節點。每次移動都會換節點，所以它指的不是目前的位置（本身或別名都對不上）
   // 就表示另一台已經動過它（移走又移回原位、原地移動也算，只比錨點 id 分不出來）。作者選了改採後到者時跳過這項檢查。
   if (!opts.retry && !samePlacement(db, node, d.fromNode)) {

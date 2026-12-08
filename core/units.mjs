@@ -308,6 +308,13 @@ function createSig(c) {
     c.basedOn, c.basedGen, c.present ?? null, c.timeFrom, c.timeTo])).digest('hex');
 }
 
+// afterUnit、afterUnitGen（Store 把 after 換算成排序鍵，原本指的單位與建立身分也寫進操作）：那個單位的建立被擱置、
+// 或同 id 另一次建立，這筆跟著擱置（第四輪 I4）。回 why 或 null。
+function afterUnitWhy(db, sp, d) {
+  if (d.afterUnit == null) return null;
+  return refUnit(db, sp, d.afterUnit, d.afterUnitGen, 'after 指的單位').why ?? null;
+}
+
 function createUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
@@ -353,6 +360,7 @@ function createUnit(db, op, opts = {}) {
     if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
     why ??= reinsertWhy(db, sp, t, op, opts, `敘事單位 ${id} 的時間點`); // 第四輪 I3
   }
+  why ??= afterUnitWhy(db, sp, d);
   const cur = unitRow(db, id);
   if (cur && why) return hold(db, op, ...why);
   // 這筆建立的內容指紋：操作寫的原樣（時間點缺了而留空之前的值），上層與 basedOn 換成它們的建立身分。
@@ -474,6 +482,8 @@ function moveUnit(db, op, opts = {}) {
     if (pref.why) return hold(db, op, ...pref.why);
     p = pref.u;
   }
+  const aw = afterUnitWhy(db, sp, d);
+  if (aw) return hold(db, op, ...aw);
   // 寫入當下看到的擺放（上層，以及是哪一筆操作擺的）跟現在不同：另一台已經移動過它。
   // 移走又移回原來的上層也算（上層相同、擺它的操作不同）；沒帶 fromPlaced 的一律算對不上。
   // 還沒被移動過的單位（擺它的就是建立它的那筆），fromPlaced 是建立身分或它的別名都算對上。
