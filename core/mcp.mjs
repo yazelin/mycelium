@@ -91,9 +91,40 @@ const TOOLS = [
   },
   {
     name: 'set_chapters',
-    description: '設定章節軸空間的章節清單（依故事順序，例如 ["序章","ch01","ch02"]）。章節軸的時間只能用清單裡的章節；已被事實或紀錄用到的章節不能移除。新增章節時給完整清單。',
-    inputSchema: obj({ space, chapters: { type: 'array', items: S, description: '完整的章節清單，依順序' } }, ['space', 'chapters']),
-    run: (st, a) => { st.setChapters(a.space, a.chapters); return { ok: true, chapters: a.chapters }; },
+    description: '設定章節軸空間的章節（故事時間點）清單（依故事順序，例如 ["序章","ch01","ch02"]）。章節軸的時間只能用清單裡的章節；已被事實或紀錄用到的章節不能移除。新增章節時給完整清單。每項也可以是 {"id","label"}（label 是給人看的名稱）。空間用過 insert_time_point 等增量操作之後，這裡只能送「現有全部的點、順序不變、再加新的點」；要在中間加一個點，用 insert_time_point 比較方便。',
+    inputSchema: obj({ space, chapters: { type: 'array', items: { type: ['string', 'object'] }, description: '完整的章節清單，依順序；每項是字串，或 {"id":"...","label":"..."}' } }, ['space', 'chapters']),
+    run: (st, a) => { st.setChapters(a.space, a.chapters); return { ok: true, chapters: st.listTimePoints(a.space).map((p) => p.id) }; },
+  },
+  {
+    name: 'list_time_points',
+    description: '依故事順序列出章節軸空間的時間點（id 與給人看的 label）。',
+    inputSchema: obj({ space }, ['space']),
+    run: (st, a) => st.listTimePoints(a.space),
+  },
+  {
+    name: 'insert_time_point',
+    description: '在故事時間清單裡插入一個時間點，不必重送整份清單。after 與 before 擇一：after 是「緊接在哪個點之後」，before 是「在哪個點之前」；要排在最前，用 before 指目前的第一個點（清單是空的就給 after: null）。',
+    inputSchema: obj({ space, id: { ...S, description: '新時間點的 id（事實的 validFrom、validTo 用它）' }, label: { ...S, description: '給人看的名稱，省略時等於 id' },
+      after: { type: ['string', 'null'], description: '錨點 id：插在它之後' }, before: { ...S, description: '插在這個點之前' } }, ['space', 'id']),
+    run: (st, a) => { st.insertTimePoint(a.space, a); return { ok: true, timePoints: st.listTimePoints(a.space) }; },
+  },
+  {
+    name: 'update_time_point',
+    description: '改時間點給人看的名稱（label）。id 不能改。',
+    inputSchema: obj({ space, id: S, label: S }, ['space', 'id', 'label']),
+    run: (st, a) => { st.updateTimePoint(a.space, a.id, a); return { ok: true }; },
+  },
+  {
+    name: 'move_time_point',
+    description: '把時間點移到另一個位置（after 與 before 擇一，同 insert_time_point）。移動後若有事實會變成生效點晚於失效點，會被拒絕。',
+    inputSchema: obj({ space, id: S, after: { type: ['string', 'null'], description: '移到這個點之後' }, before: { ...S, description: '移到這個點之前' } }, ['space', 'id']),
+    run: (st, a) => { st.moveTimePoint(a.space, a.id, a); return { ok: true, timePoints: st.listTimePoints(a.space) }; },
+  },
+  {
+    name: 'remove_time_point',
+    description: '移除一個時間點。已被事實或紀錄引用的時間點不能移除。',
+    inputSchema: obj({ space, id: S }, ['space', 'id']),
+    run: (st, a) => { st.removeTimePoint(a.space, a.id); return { ok: true }; },
   },
   {
     name: 'recall',

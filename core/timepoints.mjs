@@ -1,0 +1,408 @@
+// 故事時間點：清單存成節點樹，四種增量操作與整份清單（set_chapters、create_space 帶 chapters）都在這裡套用。
+//
+// 節點：time_points 的一列是清單裡的一個位置。node = c_op + ':' + c_idx；
+//   (c_hlc, c_dev, c_op, c_idx) 是建立它的操作的排序鍵加上清單內序號。
+// 清單順序：從 after_node 為空的節點開始前序走訪；同一個 after_node 底下的節點依四欄逐欄比較、由大到小
+//   （較晚建立的緊貼錨點）。vacated = 1 的節點照樣走訪（它底下的節點位置不變），但不輸出。
+// 整份清單：刪掉該空間所有節點，第 i 項掛在第 i-1 項的節點底下。
+// 插入：在錨點目前所在的節點底下建新節點。移除：節點標 vacated、id 清空。
+// 移動：舊節點標 vacated，在新錨點底下建新節點（鍵取這筆移動操作），label 帶過去。
+// 每次變動後把有序的 id 陣列寫回 spaces.chapters_json，現有只讀這一欄的程式照常運作。
+//
+// 寫入量：插入、移除、移動各只動一到兩列節點，其他點的列不動；另外重寫 spaces 的一列（chapters_json 這份快取）。
+// 新節點是錨點底下最晚建立的那個時（依排序重播時一定是），新清單直接由舊清單接上一項算出，不必整棵走訪。
+//
+// 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
+import { nul, holdOp, V2_TYPES, V2_WHEN } from './registry.mjs';
+
+for (const t of ['insert_time_point', 'update_time_point', 'move_time_point', 'remove_time_point']) V2_TYPES.add(t);
+// 清單裡出現 { id, label } 物件的 set_chapters、create_space 要寫成版本 2：舊程式會把物件原樣寫進章節清單，之後比不出先後。
+const hasObjectItem = (d) => Array.isArray(d?.chapters) && d.chapters.some((c) => c !== null && typeof c === 'object');
+V2_WHEN.set_chapters = hasObjectItem;
+V2_WHEN.create_space = hasObjectItem;
+
+const get = (db, sql, ...p) => db.prepare(sql).get(...p);
+const all = (db, sql, ...p) => db.prepare(sql).all(...p);
+const run = (db, sql, ...p) => db.prepare(sql).run(...p);
+
+const KEY = ['c_hlc', 'c_dev', 'c_op', 'c_idx'];
+function cmpKey(a, b) {
+  for (const k of KEY) if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1;
+  return 0;
+}
+
+// ---- 清單順序 ----
+// 從節點樹算出有序的 id 陣列。這是定義本身；chapters_json 是它的快取。
+export function orderedIds(db, space) {
+  const rows = all(db, 'SELECT node, id, after_node, c_hlc, c_dev, c_op, c_idx, vacated FROM time_points WHERE space IS ?', nul(space));
+  const kids = new Map();
+  for (const r of rows) {
+    const list = kids.get(r.after_node);
+    if (list) list.push(r); else kids.set(r.after_node, [r]);
+  }
+  for (const list of kids.values()) list.sort(cmpKey); // 由小到大；堆疊後進先出，取出時就是由大到小
+  const out = [];
+  const stack = [...(kids.get(null) ?? [])];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n.vacated) out.push(n.id);
+    const sub = kids.get(n.node);
+    if (sub) for (const c of sub) stack.push(c);
+  }
+  return out;
+}
+
+function writeCache(db, space, value) {
+  run(db, 'UPDATE spaces SET chapters_json = ? WHERE id IS ?', JSON.stringify(value), nul(space));
+}
+
+export function refreshChapters(db, space) {
+  writeCache(db, space, orderedIds(db, space));
+}
+
+// 目前的清單（不重複、都是非空字串）。用過增量操作的空間，chapters_json 就是它；
+// 還沒用過的空間，chapters_json 可能是舊程式逐字寫下的不規則清單，這時從節點樹算。
+export function currentIds(db, sp) {
+  if (!sp) return [];
+  const cached = sp.chapters_json ? JSON.parse(sp.chapters_json) : [];
+  if (sp.tp_incremental) return cached;
+  const seen = new Set();
+  if (Array.isArray(cached) && cached.every((c) => typeof c === 'string' && c !== '' && !seen.has(c) && seen.add(c))) return cached;
+  return orderedIds(db, sp.id);
+}
+
+// ---- 引用與先後檢查的登記表 ----
+// 某個時間點被引用幾次。元素是 (db, space, pointId) => number；之後的任務往裡加（敘事單位、事件、客體是時間點的事實）。
+export const REF_COUNTERS = [
+  (db, space, id) => get(db, 'SELECT COUNT(*) AS n FROM facts WHERE space = ? AND (valid_from = ? OR valid_to = ?)', space, id, id).n,
+  (db, space, id) => get(db, 'SELECT COUNT(*) AS n FROM episodes WHERE space = ? AND at = ?', space, id).n,
+];
+
+export function pointRefs(db, space, pointId) {
+  let n = 0;
+  for (const count of REF_COUNTERS) n += count(db, nul(space), nul(pointId));
+  return n;
+}
+
+// 清單順序改變後還要成立的條件。元素是 (db, space, rank: Map<id, 排名>, pointId?) => string | null，回傳違規說明或 null。
+// pointId 是這次被移動的點：有給時只需要看引用它的紀錄（其他紀錄的先後沒變）；沒給就全部檢查。
+export const ORDER_CHECKS = [
+  // 事實的 valid_from 不得晚於 valid_to
+  (db, space, rank, pointId) => {
+    const rows = pointId == null
+      ? all(db, `SELECT id, valid_from, valid_to FROM facts WHERE space = ? AND valid_from != '' AND valid_to != '' ORDER BY id`, space)
+      : all(db, `SELECT id, valid_from, valid_to FROM facts WHERE space = ? AND valid_from != '' AND valid_to != ''
+          AND (valid_from = ? OR valid_to = ?) ORDER BY id`, space, pointId, pointId);
+    for (const f of rows) {
+      const a = rank.get(f.valid_from);
+      const b = rank.get(f.valid_to);
+      if (a !== undefined && b !== undefined && a > b) {
+        return `事實 ${f.id} 的生效點（${f.valid_from}）會晚於失效點（${f.valid_to}）`;
+      }
+    }
+    return null;
+  },
+];
+
+// 依新的清單順序跑所有檢查，回傳第一個違規說明或 null。
+export function orderViolation(db, space, ids, pointId = null) {
+  const rank = new Map(ids.map((id, i) => [id, i]));
+  for (const check of ORDER_CHECKS) {
+    const bad = check(db, nul(space), rank, pointId);
+    if (bad) return bad;
+  }
+  return null;
+}
+
+// ---- 節點 ----
+function liveNode(db, space, id) {
+  return get(db, 'SELECT * FROM time_points WHERE space = ? AND id = ? AND vacated = 0', nul(space), nul(id));
+}
+
+function addNode(db, op, { space, id, label, labelHlc, afterNode, afterId, idx }) {
+  const node = `${op.id}:${idx}`;
+  run(db, `INSERT INTO time_points(node, space, id, label, label_hlc, after_node, after_id, c_hlc, c_dev, c_op, c_idx, vacated)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,0)`,
+  node, nul(space), id, nul(label), nul(labelHlc), nul(afterNode), nul(afterId),
+  String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx);
+  return node;
+}
+
+function vacate(db, node) {
+  run(db, 'UPDATE time_points SET vacated = 1, id = NULL WHERE node = ?', node.node);
+}
+
+const ASCII = /^[\x00-\x7f]*$/;
+
+// 新節點是不是這個錨點底下鍵最大的（最晚建立的）。是的話它緊貼錨點，新清單可以直接由舊清單算出。
+// 資料庫比字串用位元組順序，程式比字串用 UTF-16 順序；新鍵全是 ASCII 時兩者對任何字串的比較結果相同，
+// 不是 ASCII 就保守地回答「不是」，改走整棵走訪。
+function isNewestSibling(db, space, afterNode, op, idx) {
+  const key = [String(op.hlc ?? ''), String(op.dev ?? ''), String(op.id), idx];
+  if (!key.slice(0, 3).every((s) => ASCII.test(s))) return false;
+  const later = afterNode == null
+    ? get(db, `SELECT 1 AS x FROM time_points WHERE space = ? AND after_node IS NULL
+        AND (c_hlc, c_dev, c_op, c_idx) >= (?,?,?,?) LIMIT 1`, nul(space), ...key)
+    : get(db, `SELECT 1 AS x FROM time_points WHERE space = ? AND after_node = ?
+        AND (c_hlc, c_dev, c_op, c_idx) >= (?,?,?,?) LIMIT 1`, nul(space), afterNode, ...key);
+  return !later;
+}
+
+// 在 anchor（節點列，或 null 表示最前）底下建新節點，回傳新的有序 id 陣列。ids 是建之前的清單（不含這個 id）。
+function placeNode(db, op, space, { id, label, labelHlc, anchor, afterId, idx }, ids) {
+  const at = anchor ? ids.indexOf(anchor.id) + 1 : 0;
+  const fast = isNewestSibling(db, space, anchor?.node ?? null, op, idx) && (!anchor || at > 0);
+  addNode(db, op, { space, id, label, labelHlc, afterNode: anchor?.node ?? null, afterId, idx });
+  if (!fast) return orderedIds(db, space);
+  const out = ids.slice();
+  out.splice(at, 0, id);
+  return out;
+}
+
+// label 較晚者勝；label_hlc 相同時比字串，結果與套用順序無關。被蓋掉的值寫進 overwrites（entity_id 欄放時間點 id）。
+function setLabel(db, op, node, label) {
+  const curV = node.label;
+  const curH = node.label_hlc;
+  let wins;
+  if (curH == null) wins = true;
+  else if (op.hlc !== curH) wins = op.hlc > curH;
+  else wins = String(label ?? '') > String(curV ?? '');
+  const ow = (oldV, newV) => run(db,
+    'INSERT OR IGNORE INTO overwrites(id, entity_id, field, old_value, new_value, hlc) VALUES (?,?,?,?,?,?)',
+    `${op.id}:tp_label:${node.id}`, node.id, 'time_point.label', nul(oldV), nul(newV), nul(op.hlc));
+  if (wins) {
+    if (curH != null && curV !== label) ow(curV, label);
+    run(db, 'UPDATE time_points SET label = ?, label_hlc = ? WHERE node = ?', nul(label), nul(op.hlc), node.node);
+  } else if (curV !== label) {
+    ow(label, curV);
+  }
+}
+
+// ---- 整份清單 ----
+// 清單的每一項：字串 s 視為 { id: s, label: s }；或 { id, label } 物件。
+// 舊程式（只檢查是不是陣列）寫得出重複、空字串、不是字串的項目：這種「不規則」清單只在全是舊形式時接受，
+// 節點只建第一次出現的合法 id，chapters_json 照舊逐字寫下（比較時取第一次出現的位置，結果與舊程式相同）。
+export function normalizeList(items) {
+  if (!Array.isArray(items)) throw new Error('章節清單要是陣列');
+  const points = [];
+  const seen = new Set();
+  let regular = true;
+  let hasObject = false;
+  for (const c of items) {
+    let id;
+    let label;
+    let explicit = false;
+    if (typeof c === 'string') {
+      id = c;
+      label = c;
+    } else if (c !== null && typeof c === 'object' && !Array.isArray(c)) {
+      hasObject = true;
+      if (typeof c.id !== 'string' || c.id === '') throw new Error(`時間點的 id 要是非空字串：${JSON.stringify(c)}`);
+      if (c.label != null && typeof c.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(c)}`);
+      id = c.id;
+      label = c.label ?? c.id;
+      explicit = c.label != null;
+    } else {
+      regular = false;
+      continue;
+    }
+    if (id === '' || seen.has(id)) {
+      regular = false;
+      continue;
+    }
+    seen.add(id);
+    points.push({ id, label, explicit });
+  }
+  if (!regular && hasObject) throw new Error('時間點清單有重複或不是字串的項目');
+  return { points, regular };
+}
+
+// 整份覆寫：刪掉該空間所有節點，照清單重建，寫回 chapters_json。
+export function seedList(db, op, items) {
+  const { points, regular } = normalizeList(items);
+  const space = nul(op.space);
+  run(db, 'DELETE FROM time_points WHERE space IS ?', space);
+  let prev = null;
+  points.forEach((p, i) => {
+    const node = addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc,
+      afterNode: prev?.node ?? null, afterId: prev?.id ?? null, idx: i });
+    prev = { node, id: p.id };
+  });
+  writeCache(db, space, regular ? points.map((p) => p.id) : items);
+}
+
+// set_chapters 與帶 chapters 的 create_space 共用。回傳 'held' 表示被擱置。
+//   沒用過增量操作：照舊整份覆寫；例外是章節軸的空間裡，新清單少了已被引用的點，擱置（設計 5.1）。
+//   用過增量操作：新清單要包含現有全部的點而且相對順序不變，多出來的每個點插在清單裡它前一項之後；否則擱置。
+export function applyList(db, op, items) {
+  const space = nul(op.space);
+  const sp = get(db, 'SELECT * FROM spaces WHERE id IS ?', space);
+  const { points, regular } = normalizeList(items);
+  if (!sp?.tp_incremental) {
+    if (sp?.time_axis === 'chapter') {
+      const keep = new Set(points.map((p) => p.id));
+      const gone = currentIds(db, sp).filter((id) => !keep.has(id) && pointRefs(db, space, id) > 0);
+      if (gone.length) return holdOp(db, op, 'time_list_overwrite', null, `新清單少了已被引用的時間點：${gone.join('、')}`);
+    }
+    if (!sp) run(db, 'INSERT INTO spaces(id) VALUES (?)', space);
+    seedList(db, op, items);
+    return undefined;
+  }
+  if (!regular) throw new Error('時間點清單有重複或不是字串的項目');
+  const cur = currentIds(db, sp);
+  const pos = new Map(points.map((p, i) => [p.id, i]));
+  const missing = cur.filter((id) => !pos.has(id));
+  if (missing.length) {
+    return holdOp(db, op, 'time_list_overwrite', null, `用過增量操作之後，整份清單要包含現有全部的時間點；少了：${missing.join('、')}`);
+  }
+  let last = -1;
+  for (const id of cur) {
+    if (pos.get(id) < last) return holdOp(db, op, 'time_list_overwrite', null, `用過增量操作之後，整份清單不能改變現有時間點的順序：${id}`);
+    last = pos.get(id);
+  }
+  const have = new Set(cur);
+  let added = false;
+  points.forEach((p, i) => {
+    if (have.has(p.id)) {
+      if (p.explicit) setLabel(db, op, liveNode(db, space, p.id), p.label);
+      return;
+    }
+    const prev = i > 0 ? points[i - 1].id : null;
+    const anchor = prev == null ? null : liveNode(db, space, prev);
+    addNode(db, op, { space, id: p.id, label: p.label, labelHlc: op.hlc, afterNode: anchor?.node ?? null, afterId: prev, idx: i });
+    added = true;
+  });
+  if (added) refreshChapters(db, space);
+  return undefined;
+}
+
+// ---- 四種增量操作 ----
+function chapterSpace(db, op) {
+  const sp = get(db, 'SELECT * FROM spaces WHERE id = ?', nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  if (sp.time_axis !== 'chapter') throw new Error(`空間 ${op.space} 不是章節軸，不能用時間點操作`);
+  return sp;
+}
+
+function pointId(d) {
+  if (typeof d?.id !== 'string' || d.id === '') throw new Error(`時間點的 id 要是非空字串：${JSON.stringify(d?.id)}`);
+  return d.id;
+}
+
+// 增量操作套用成功：寫回清單（ids 為 null 表示清單沒變），並記下這個空間用過增量操作。
+// 第一次用增量操作時一律重寫清單，把舊程式留下的不規則清單整理成不重複的。
+function finish(db, sp, ids) {
+  const next = ids ?? (sp.tp_incremental ? null : currentIds(db, sp));
+  if (next) writeCache(db, sp.id, next);
+  if (!sp.tp_incremental) run(db, 'UPDATE spaces SET tp_incremental = 1 WHERE id = ?', sp.id);
+}
+
+// 把 node 這個點移到 after 之後（after 為 null 表示最前）。回傳新的有序 id 陣列，或 'held'。
+function relocate(db, op, sp, node, after) {
+  let anchor = null;
+  if (after != null) {
+    anchor = liveNode(db, sp.id, after);
+    if (!anchor) return holdOp(db, op, 'time_point_violation', null, `移動的錨點不存在：${after}`);
+  }
+  const ids = currentIds(db, sp).filter((x) => x !== node.id);
+  db.exec('SAVEPOINT tp_move');
+  let next;
+  let bad;
+  try {
+    vacate(db, node);
+    next = placeNode(db, op, sp.id, { id: node.id, label: node.label, labelHlc: node.label_hlc, anchor, afterId: after, idx: 0 }, ids);
+    bad = orderViolation(db, sp.id, next, node.id);
+    if (bad) db.exec('ROLLBACK TO tp_move');
+  } catch (e) {
+    db.exec('ROLLBACK TO tp_move');
+    db.exec('RELEASE tp_move');
+    throw e;
+  }
+  db.exec('RELEASE tp_move');
+  if (bad) return holdOp(db, op, 'time_point_violation', null, bad);
+  return next;
+}
+
+function insertTimePoint(db, op, opts = {}) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(db, op);
+  const id = pointId(d);
+  const label = d.label ?? id;
+  if (typeof label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(d.label)}`);
+  const after = d.after ?? null;
+  if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
+  const cur = liveNode(db, sp.id, id);
+  if (cur) {
+    // 同一個 id 被兩台各自插入：label 與錨點都相同視為同一筆
+    if (cur.label === label && cur.after_id === after) return finish(db, sp, null);
+    if (!opts.retry) return holdOp(db, op, 'time_point_clash', cur.c_op, `時間點 ${id} 已經存在，label 或位置不同`);
+    // 作者選了改採後到者：改成更新 label 並移到新錨點
+    let next = null;
+    if (cur.after_id !== after) {
+      next = relocate(db, op, sp, cur, after);
+      if (next === 'held') return next;
+    }
+    setLabel(db, op, liveNode(db, sp.id, id), label);
+    return finish(db, sp, next);
+  }
+  let anchor = null;
+  if (after != null) {
+    anchor = liveNode(db, sp.id, after);
+    if (!anchor) return holdOp(db, op, 'time_point_violation', null, `插入的錨點不存在：${after}`);
+  }
+  const next = placeNode(db, op, sp.id, { id, label, labelHlc: op.hlc, anchor, afterId: after, idx: 0 }, currentIds(db, sp));
+  return finish(db, sp, next);
+}
+
+function updateTimePoint(db, op) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(db, op);
+  const id = pointId(d);
+  if (typeof d.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(d.label)}`);
+  const node = liveNode(db, sp.id, id);
+  if (!node) return holdOp(db, op, 'time_point_violation', null, `要改名的時間點不存在：${id}`);
+  setLabel(db, op, node, d.label);
+  return finish(db, sp, null);
+}
+
+function moveTimePoint(db, op, opts = {}) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(db, op);
+  const id = pointId(d);
+  const after = d.after ?? null;
+  if (after === id) throw new Error(`時間點不能排在自己之後：${id}`);
+  const node = liveNode(db, sp.id, id);
+  if (!node) return holdOp(db, op, 'time_point_violation', null, `要移動的時間點不存在：${id}`);
+  // from 是寫入當下它的錨點；對不上表示另一台已經移過它。作者選了改採後到者時跳過這項檢查。
+  if (!opts.retry && (d.from ?? null) !== node.after_id) {
+    return holdOp(db, op, 'time_point_moved', node.c_op,
+      `時間點 ${id} 已經被移到 ${node.after_id ?? '最前'} 之後，跟這次移動寫入時看到的位置（${d.from ?? '最前'} 之後）不同`);
+  }
+  const next = relocate(db, op, sp, node, after);
+  if (next === 'held') return next;
+  return finish(db, sp, next);
+}
+
+function removeTimePoint(db, op) {
+  const d = op.data ?? {};
+  const sp = chapterSpace(db, op);
+  const id = pointId(d);
+  const node = liveNode(db, sp.id, id);
+  if (!node) return finish(db, sp, null); // 已經不在（兩台都移除了同一個點）：結果相同，不算衝突
+  const refs = pointRefs(db, sp.id, id);
+  if (refs > 0) return holdOp(db, op, 'time_point_violation', null, `時間點 ${id} 已被引用（${refs} 處），不能移除`);
+  vacate(db, node);
+  return finish(db, sp, currentIds(db, sp).filter((x) => x !== id));
+}
+
+function setChapters(db, op) {
+  return applyList(db, op, op.data?.chapters ?? []);
+}
+
+export const timePointHandlers = {
+  insert_time_point: insertTimePoint,
+  update_time_point: updateTimePoint,
+  move_time_point: moveTimePoint,
+  remove_time_point: removeTimePoint,
+  set_chapters: setChapters,
+};

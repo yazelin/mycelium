@@ -491,7 +491,7 @@ test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢�
   s.close();
 });
 
-for (const [label, patch] of [['格式版本過高', { v: OP_VERSION + 1, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
+for (const [label, patch] of [['格式版本過高', { v: OP_VERSION + 1, type: 'create_entity' }], ['類型未知', { type: 'zz_unknown_type' }]]) {
   test(`看不懂的操作（${label}）：開啟失敗、沒記成已處理、拿掉後可開`, () => {
     const cfg = mkdirs();
     const s = openStore(cfg);
@@ -686,7 +686,7 @@ test('舊版略過並記成已處理的看不懂操作：開啟、補套、重�
     const s = openStore(cfg);
     seed(s);
     s.close();
-    const alien = { id: '01OLD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'insert_time_point', space: SP, data: {} };
+    const alien = { id: '01OLD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'zz_unknown_type', space: SP, data: {} };
     fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
     // 模擬舊版：記成已處理（繞過檢查）
     const db = openDb(cfg.dbPath);

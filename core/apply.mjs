@@ -28,6 +28,7 @@ export function assertDbNotNewer(db) {
 }
 import { nameKey } from './names.mjs';
 import { nul, RESOLVERS } from './registry.mjs';
+import { timePointHandlers, applyList } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -64,19 +65,18 @@ function cmpAt(db, spaceId, a, b) {
 }
 
 // ---- 空間 ----
-function createSpace(db, op) {
+// 帶 chapters 時，清單照 set_chapters 的規則走（timepoints.mjs 的 applyList）：第一次建立時就是整份寫入；
+// 重送時若會覆寫掉被引用的點，清單那部分擱置成衝突，名稱等欄位照樣更新。
+// retry（作者對被擱置的那筆選了改採後到者）只重試清單，不重寫名稱，免得蓋掉之後的改名。
+function createSpace(db, op, opts = {}) {
   const d = op.data;
-  const chapters = d.chapters == null ? null : JSON.stringify(d.chapters);
-  db.prepare(`INSERT INTO spaces(id, name, kind, time_axis, chapters_json) VALUES (?,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
-      time_axis = excluded.time_axis, chapters_json = COALESCE(excluded.chapters_json, chapters_json)`)
-    .run(nul(op.space), nul(d.name), nul(d.kind), nul(d.timeAxis), chapters);
-}
-
-function setChapters(db, op) {
-  db.prepare(`INSERT INTO spaces(id, chapters_json) VALUES (?,?)
-    ON CONFLICT(id) DO UPDATE SET chapters_json = excluded.chapters_json`)
-    .run(nul(op.space), JSON.stringify(op.data.chapters ?? []));
+  if (!opts.retry) {
+    db.prepare(`INSERT INTO spaces(id, name, kind, time_axis) VALUES (?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind, time_axis = excluded.time_axis`)
+      .run(nul(op.space), nul(d.name), nul(d.kind), nul(d.timeAxis));
+  }
+  if (d.chapters != null) return applyList(db, op, d.chapters);
+  return undefined;
 }
 
 // ---- 實體 ----
@@ -275,7 +275,7 @@ function resolveConflict(db, op) {
 
 export const HANDLERS = {
   create_space: createSpace,
-  set_chapters: setChapters,
+  ...timePointHandlers, // set_chapters 與四種時間點增量操作
   create_entity: createEntity,
   update_entity: updateEntity,
   add_alias: addAlias,
@@ -329,11 +329,12 @@ export function applyOp(db, op, opts = {}) {
     assertDbNotNewer(db);
     if (db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(nul(op.id))) {
       db.exec('RELEASE apply_op');
-      return;
+      return undefined;
     }
-    handler(db, op, opts);
+    const result = handler(db, op, opts);
     db.prepare('INSERT INTO applied(op_id, hlc) VALUES (?,?)').run(nul(op.id), nul(op.hlc));
     db.exec('RELEASE apply_op');
+    return result; // 'held' 表示這筆被擱置成待決定衝突（Store 寫入時用來擋下自己寫出的衝突）
   } catch (e) {
     db.exec('ROLLBACK TO apply_op');
     db.exec('RELEASE apply_op');

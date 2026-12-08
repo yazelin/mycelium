@@ -8,9 +8,14 @@ export const V2_TYPES = new Set(['resolve_conflict']);
 // 版本 1 的操作類型裡，data 出現下列欄位就算版本 2。鍵是操作類型，值是欄位名陣列。
 export const V2_FIELDS = {};
 
-// 這筆操作要用哪個格式版本寫出：新類型、或版本 1 類型帶了新欄位是 2，其餘是 1（寫出時不帶 v）。
+// 這筆操作要用哪個格式版本寫出：新類型、版本 1 類型帶了新欄位或新形式的值是 2，其餘是 1（寫出時不帶 v）。
+// 版本 1 的操作類型裡，欄位名沒變、但值的形式是新的（例如章節清單裡出現 { id, label } 物件）：
+// 鍵是操作類型，值是 (data) => boolean，回傳 true 就算版本 2。舊程式讀到這種值會寫壞資料，所以一樣要讓它停下。
+export const V2_WHEN = {};
+
 export function opVersion(type, data) {
   if (V2_TYPES.has(type)) return 2;
+  if (V2_WHEN[type]?.(data)) return 2;
   const fields = V2_FIELDS[type];
   if (fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined)) return 2;
   return 1;

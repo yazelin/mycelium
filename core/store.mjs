@@ -8,10 +8,12 @@ import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries } from './query.mjs';
 import { opVersion } from './registry.mjs';
+import { currentIds, pointRefs, orderViolation } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
-export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'applied', 'fts', 'fts_rows'];
+export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites', 'conflicts', 'time_points',
+  'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -151,18 +153,44 @@ function checkTime(db, space, ...values) {
   }
 }
 
-// 章節清單：陣列、每項是非空字串、不重複。
+// 章節（時間點）清單：陣列、不重複；每項是非空字串，或 { id, label } 物件（id 是非空字串，label 可省）。
+// 回傳 { ids, items }：ids 是依序的 id；items 是要寫進操作的清單（沒有 label 的物件寫成字串，全是字串時操作維持版本 1）。
 function checkChapterList(chapters) {
   if (!Array.isArray(chapters)) throw new Error('章節清單要是陣列');
   const seen = new Set();
+  const items = [];
   for (const c of chapters) {
-    if (typeof c !== 'string' || c.trim() === '') throw new Error(`章節名稱要是非空字串：${JSON.stringify(c)}`);
-    if (seen.has(c)) throw new Error(`章節重複：${c}`);
-    seen.add(c);
+    const isObj = c !== null && typeof c === 'object' && !Array.isArray(c);
+    const id = isObj ? c.id : c;
+    if (typeof id !== 'string' || id.trim() === '') throw new Error(`章節名稱要是非空字串：${JSON.stringify(c)}`);
+    if (isObj && c.label != null && typeof c.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(c)}`);
+    if (seen.has(id)) throw new Error(`章節重複：${id}`);
+    seen.add(id);
+    items.push(isObj && c.label != null ? { id, label: c.label } : id);
   }
+  return { ids: [...seen], items };
 }
 
-// 被事實或紀錄用到的章節不能從清單移除。
+function checkPointId(id) {
+  if (typeof id !== 'string' || id.trim() === '') throw new Error(`時間點的 id 要是非空字串：${JSON.stringify(id)}`);
+}
+
+// after、before 擇一，換算成錨點 id（null 表示排在最前）。before 換成清單裡它前一個點。
+function resolveAnchor(ids, { after, before }) {
+  if ((after !== undefined) === (before !== undefined)) {
+    throw new Error('after 與 before 要擇一指定（after 給 null 表示排在最前）');
+  }
+  if (after !== undefined) {
+    if (after === null) return null;
+    if (!ids.includes(after)) throw new Error(`找不到時間點：${after}`);
+    return after;
+  }
+  const i = ids.indexOf(before);
+  if (i < 0) throw new Error(`找不到時間點：${before}`);
+  return i === 0 ? null : ids[i - 1];
+}
+
+// 被事實或紀錄用到的章節不能從清單移除。chapters 是依序的 id 陣列。
 function checkChaptersKept(db, space, chapters) {
   const sp = spaceInfo(db, space);
   if (sp.axis !== 'chapter') return;
@@ -174,11 +202,16 @@ function checkChaptersKept(db, space, chapters) {
   for (const e of db.prepare('SELECT at FROM episodes WHERE space = ?').all(space)) {
     if (e.at != null && e.at !== '') used.add(e.at);
   }
+  // 其他種類的引用（之後的任務登記在 REF_COUNTERS：敘事單位、事件、客體是時間點的事實）
+  for (const c of sp.chapters) {
+    if (typeof c === 'string' && !keep.has(c) && !used.has(c) && pointRefs(db, space, c) > 0) used.add(c);
+  }
   const gone = [...used].filter((c) => !keep.has(c));
   if (gone.length) throw new Error(`這些章節已被事實或紀錄用到，不能移除：${gone.join('、')}`);
 }
 
-const WRITERS = ['createSpace', 'setChapters', 'upsertEntity', 'addAlias', 'logEpisode', 'remember',
+const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
+  'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
 
 export function openStore({ dbPath, opsDir, autoCommit = true }) {
@@ -242,13 +275,18 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     } finally { depth--; }
   });
 
-  const emit = (type, space, data) => locked(() => {
+  // strict：這筆操作若在套用層被擱置成衝突，就當成寫入失敗（回滾、不寫進操作檔、丟錯）。
+  // 自己寫出的操作不該一寫就變成待決定衝突；各方法的寫入前檢查會先給好懂的錯誤，這裡是最後一道。
+  const emit = (type, space, data, { strict = false } = {}) => locked(() => {
     const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。
     if (opVersion(type, data) === 2) op.v = 2;
     db.exec('SAVEPOINT emit_op');
     try {
-      applyOp(db, op);
+      if (applyOp(db, op) === 'held' && strict) {
+        const c = db.prepare('SELECT kind, detail FROM conflicts WHERE id = ?').get(op.id);
+        throw new Error(`這次寫入跟現有資料衝突，沒有寫入（${c?.kind}）：${c?.detail ?? ''}`);
+      }
       oplog.append(op);
       db.exec('RELEASE emit_op');
     } catch (e) {
@@ -275,6 +313,14 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   };
 
   // 寫入範圍 W 只能取代或讓範圍 T 的事實失效，當 W === T（字串完全相同，不經 resolve）或 W 是 public。
+  // 時間點操作只能用在章節軸的空間。
+  const tpSpace = (space) => {
+    const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+    if (!sp) throw new Error(`找不到空間：${space}`);
+    if (sp.time_axis !== 'chapter') throw new Error(`空間 ${space} 不是章節軸，不能用時間點操作`);
+    return sp;
+  };
+
   const checkWidth = (space, writeAud, factId) => {
     const f = get('SELECT audience FROM facts WHERE id = ? AND space = ?', factId ?? null, space ?? null);
     if (!f) throw new Error(`找不到事實：${factId}`);
@@ -298,26 +344,91 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     createSpace({ id, name, kind, timeAxis, chapters }) {
       if (chapters != null) {
         if (timeAxis !== 'chapter') throw new Error('只有章節軸（chapter）的空間能設章節清單');
-        checkChapterList(chapters);
-        checkChaptersKept(db, id, chapters);
+        const { ids, items } = checkChapterList(chapters);
+        checkChaptersKept(db, id, ids);
+        emit('create_space', id, { name, kind, timeAxis, chapters: items }, { strict: true });
+        return id;
       }
-      const data = { name, kind, timeAxis };
-      if (chapters != null) data.chapters = chapters;
-      emit('create_space', id, data);
+      emit('create_space', id, { name, kind, timeAxis });
       return id;
     },
 
+    // chapters：完整清單，每項是字串或 { id, label }。
+    // 還沒用過時間點的增量操作（插入、改名、移動、移除）時整份覆寫；用過之後只能是「現有全部的點、順序不變、再加新的點」。
     setChapters(space, chapters) {
-      const sp = get('SELECT time_axis FROM spaces WHERE id = ?', space ?? null);
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if (!sp) throw new Error(`找不到空間：${space}`);
       if (sp.time_axis !== 'chapter') throw new Error(`空間 ${space} 不是章節軸，不能設章節清單`);
-      checkChapterList(chapters);
-      checkChaptersKept(db, space, chapters);
-      emit('set_chapters', space, { chapters });
+      const { ids, items } = checkChapterList(chapters);
+      if (sp.tp_incremental) {
+        const pos = new Map(ids.map((id, i) => [id, i]));
+        const cur = currentIds(db, sp);
+        const missing = cur.filter((id) => !pos.has(id));
+        if (missing.length) {
+          throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單要包含現有全部的時間點；少了：${missing.join('、')}（要拿掉請用 remove_time_point）`);
+        }
+        let last = -1;
+        for (const id of cur) {
+          if (pos.get(id) < last) throw new Error(`這個空間用過時間點的插入、移動或移除，整份清單不能改變現有時間點的順序：${id}（要調順序請用 move_time_point）`);
+          last = pos.get(id);
+        }
+      } else {
+        checkChaptersKept(db, space, ids);
+      }
+      emit('set_chapters', space, { chapters: items }, { strict: true });
+    },
+
+    // 依清單順序列出時間點。
+    listTimePoints(space) {
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+      if (!sp) throw new Error(`找不到空間：${space}`);
+      const label = new Map(all_('SELECT id, label FROM time_points WHERE space = ? AND vacated = 0', space).map((r) => [r.id, r.label]));
+      return currentIds(db, sp).map((id) => ({ id, label: label.get(id) ?? id }));
+    },
+
+    // 在 after 之後（或 before 之前）插入一個時間點；after 給 null 表示排在最前。label 省略時等於 id。
+    insertTimePoint(space, { id, label, after, before } = {}) {
+      const sp = tpSpace(space);
+      checkPointId(id);
+      if (label != null && typeof label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(label)}`);
+      const ids = currentIds(db, sp);
+      if (ids.includes(id)) throw new Error(`這個時間點已經存在：${id}`);
+      const anchor = resolveAnchor(ids, { after, before });
+      emit('insert_time_point', space, { id, label: label ?? id, after: anchor }, { strict: true });
+    },
+
+    updateTimePoint(space, id, { label } = {}) {
+      const sp = tpSpace(space);
+      if (!currentIds(db, sp).includes(id)) throw new Error(`找不到時間點：${id}`);
+      if (typeof label !== 'string' || label === '') throw new Error(`時間點的 label 要是非空字串：${JSON.stringify(label)}`);
+      emit('update_time_point', space, { id, label }, { strict: true });
+    },
+
+    // 把時間點移到 after 之後（或 before 之前）。移動後引用它的事實不可以變成生效點晚於失效點。
+    moveTimePoint(space, id, { after, before } = {}) {
+      const sp = tpSpace(space);
+      const ids = currentIds(db, sp);
+      if (!ids.includes(id)) throw new Error(`找不到時間點：${id}`);
+      const anchor = resolveAnchor(ids, { after, before });
+      if (anchor === id) throw new Error(`時間點不能排在自己之後：${id}`);
+      const next = ids.filter((x) => x !== id);
+      next.splice(anchor == null ? 0 : next.indexOf(anchor) + 1, 0, id);
+      const bad = orderViolation(db, space, next, id);
+      if (bad) throw new Error(`這樣移動之後時間先後會矛盾，不能移動：${bad}`);
+      const from = get('SELECT after_id FROM time_points WHERE space = ? AND id = ? AND vacated = 0', space, id).after_id;
+      emit('move_time_point', space, { id, after: anchor, from }, { strict: true });
+    },
+
+    removeTimePoint(space, id) {
+      const sp = tpSpace(space);
+      if (!currentIds(db, sp).includes(id)) throw new Error(`找不到時間點：${id}`);
+      if (pointRefs(db, space, id) > 0) throw new Error(`這個時間點已被引用，不能移除：${id}`);
+      emit('remove_time_point', space, { id }, { strict: true });
     },
 
     listSpaces() {
-      return all_('SELECT * FROM spaces ORDER BY id');
+      // 欄位固定列出：之後 spaces 加的內部欄位（例如 tp_incremental）不會跑進這個對外的回傳值
+      return all_('SELECT id, name, kind, time_axis, chapters_json FROM spaces ORDER BY id');
     },
 
     // audiences：這次能看哪些可見範圍（預設只有公開）；候選的別名比對只用看得到的別名。

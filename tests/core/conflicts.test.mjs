@@ -130,6 +130,27 @@ test('Review Focus 1：格式 3 的資料庫把新操作記成已處理，升級
   s.close();
 });
 
+test('Review Focus 1（時間點）：格式 3 的資料庫把 insert_time_point 記成已處理，升級後時間點在清單裡', () => {
+  const cfg = mkdirs();
+  const ins = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'a.jsonl'), [...baseOps(), ins].map((o) => JSON.stringify(o)).join('\n') + '\n');
+  openStore(cfg).close();
+  // 模擬 0.1.0 的程式：沒有時間點的表、清單裡沒有 x，但把那筆操作記成已處理
+  const db = openDb(cfg.dbPath);
+  assert.ok(db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(ins.id));
+  db.exec('DROP TABLE time_points');
+  db.exec('DROP TABLE conflicts');
+  db.prepare('UPDATE spaces SET chapters_json = ? WHERE id = ?').run(JSON.stringify(baseOps()[0].data.chapters), 's1');
+  db.exec('PRAGMA user_version = 3');
+  db.close();
+  const s = openStore(cfg);
+  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 4);
+  assert.deepEqual(s.listTimePoints('s1').map((p) => p.id).slice(0, 3), ['t0', 'x', 't1']);
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM applied').get().n, s.oplog.readAll().length);
+  s.close();
+});
+
 test('Review Focus 1 對照：版本號沒變時 applied 說已處理，補不回來（證明是版本升級讓它補回）', (t) => {
   const { cfg } = oldProgramSkipped(t, 4);
   const db = openDb(cfg.dbPath);

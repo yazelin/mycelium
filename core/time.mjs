@@ -1,7 +1,21 @@
-// 故事時間比較：date 軸用 ISO 字串，chapter 軸用章節清單的索引。
-function idx(chapters, x) {
-  const i = (chapters ?? []).indexOf(x);
-  if (i < 0) throw new Error(`未知的章節：${x}`);
+// 故事時間比較：date 軸用 ISO 字串，chapter 軸用時間點清單的排名。
+// 排名表（id → 第幾個）每個空間物件只建一次，比較時查表，不反覆呼叫 indexOf。
+// 清單裡同一個 id 出現兩次（舊程式寫得出來）時取第一次出現的位置，跟原本的 indexOf 相同。
+const RANKS = new WeakMap();
+
+export function rankOf(space) {
+  let rank = RANKS.get(space);
+  if (!rank) {
+    rank = new Map();
+    (space.chapters ?? []).forEach((c, i) => { if (!rank.has(c)) rank.set(c, i); });
+    RANKS.set(space, rank);
+  }
+  return rank;
+}
+
+function idx(space, x) {
+  const i = rankOf(space).get(x);
+  if (i === undefined) throw new Error(`未知的章節：${x}`);
   return i;
 }
 
@@ -9,8 +23,8 @@ export function cmpTime(space, a, b) {
   let x = a;
   let y = b;
   if (space.time_axis === 'chapter') {
-    x = idx(space.chapters, a);
-    y = idx(space.chapters, b);
+    x = idx(space, a);
+    y = idx(space, b);
   }
   return x < y ? -1 : x > y ? 1 : 0;
 }

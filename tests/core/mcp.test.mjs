@@ -41,8 +41,9 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'get_entity', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces', 'log_episode', 'merge_entities',
-    'neighbors', 'recall', 'remember', 'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'upsert_entity']);
+  assert.deepEqual(names, ['add_alias', 'get_entity', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_merges', 'list_spaces',
+    'list_time_points', 'log_episode', 'merge_entities', 'move_time_point', 'neighbors', 'recall', 'remember', 'remove_time_point',
+    'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'timeline', 'unmerge', 'update_time_point', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -74,7 +75,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 18);
+  assert.equal(out[1].result.tools.length, 23);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -157,6 +158,35 @@ test('set_chapters：補上章節後就能用新章節寫入；移除已用到�
   assert.equal(r[0].result.isError, undefined, r[0].result.content[0].text);
   assert.equal(r[1].result.isError, true);
   assert.match(r[1].result.content[0].text, /三/);
+});
+
+test('時間點工具：插入、改名、移動、移除、列出；違規回 isError 且操作檔沒有新行', async () => {
+  const body = (r) => JSON.parse(r.result.content[0].text);
+  const { out, store } = await session([
+    call(1, 'insert_time_point', { space: 'demo', id: '一點五', label: '第一章半', after: '一' }),
+    call(2, 'insert_time_point', { space: 'demo', id: '序', before: '一' }),
+    call(3, 'update_time_point', { space: 'demo', id: '序', label: '序章' }),
+    call(4, 'move_time_point', { space: 'demo', id: '一點五', after: '二' }),
+    call(5, 'list_time_points', { space: 'demo' }),
+    call(6, 'insert_time_point', { space: 'demo', id: '丙', after: '沒有這個點' }),
+    call(7, 'set_chapters', { space: 'demo', chapters: ['一', '二'] }),
+    call(8, 'remove_time_point', { space: 'demo', id: '一點五' }),
+    call(9, 'set_chapters', { space: 'demo', chapters: ['序', '一', { id: '二', label: '第二章' }, '三'] }),
+    call(10, 'list_time_points', { space: 'demo' }),
+  ]);
+  assert.deepEqual(body(out[0]).timePoints.map((p) => p.id), ['一', '一點五', '二']);
+  assert.deepEqual(body(out[4]), [{ id: '序', label: '序章' }, { id: '一', label: '一' }, { id: '二', label: '二' }, { id: '一點五', label: '第一章半' }]);
+  assert.equal(out[5].result.isError, true);
+  assert.match(out[5].result.content[0].text, /找不到時間點：沒有這個點/);
+  assert.equal(out[6].result.isError, true);
+  assert.match(out[6].result.content[0].text, /少了/);
+  assert.equal(out[7].result.isError, undefined, out[7].result.content[0].text);
+  assert.deepEqual(body(out[8]).chapters, ['序', '一', '二', '三']);
+  assert.deepEqual(body(out[9]).map((p) => p.label), ['序章', '一', '第二章', '三']);
+  const ops = store.oplog.readAll();
+  assert.equal(ops.length, 1 + 6); // 建立空間＋六筆成功的寫入
+  assert.ok(ops.slice(1).every((o) => o.v === 2));
+  assert.deepEqual(store.listConflicts('demo'), []);
 });
 
 test('list_merges 列出待決定的合併，resolve_merge 選定後生效', async () => {

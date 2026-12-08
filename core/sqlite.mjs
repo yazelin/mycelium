@@ -20,7 +20,11 @@ export { DatabaseSync };
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS spaces(
-  id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT);
+  id TEXT PRIMARY KEY, name TEXT, kind TEXT, time_axis TEXT, chapters_json TEXT, tp_incremental INTEGER DEFAULT 0);
+-- 故事時間點：一列是清單裡的一個位置（節點）。清單順序由節點樹前序走訪算出，見 timepoints.mjs。
+CREATE TABLE IF NOT EXISTS time_points(
+  node TEXT PRIMARY KEY, space TEXT, id TEXT, label TEXT, label_hlc TEXT, after_node TEXT, after_id TEXT,
+  c_hlc TEXT, c_dev TEXT, c_op TEXT, c_idx INTEGER, vacated INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS entities(
   id TEXT PRIMARY KEY, space TEXT, type TEXT, name TEXT, summary TEXT, merged_into TEXT,
   name_hlc TEXT, summary_hlc TEXT, created_hlc TEXT);
@@ -59,14 +63,16 @@ CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
+CREATE INDEX IF NOT EXISTS time_points_space_id ON time_points(space, id);
+CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
 `;
 
 // 資料表格式改了就把版本加一；舊版的檔會被清空重建，Store 開啟時再從操作紀錄重播。
-// 格式 4：新增 conflicts（待決定衝突）。
+// 格式 4：新增 conflicts（待決定衝突）、time_points（故事時間點）、spaces.tp_incremental。
 export const SCHEMA_VERSION = 4;
 const INDEXES = [...SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'applied', 'vectors'];
+  'conflicts', 'time_points', 'applied', 'vectors'];
 
 // 庫檔的格式版本比這個程式新（被較新版的 mycelium 升級過）：拒絕開啟，不清空、不降版。
 // 保證的範圍是「不修改邏輯資料與格式版本」：資料表內容與 user_version 一律不動。

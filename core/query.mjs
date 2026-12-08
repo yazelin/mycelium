@@ -3,7 +3,7 @@
 // 這裡匯出的函式被直接呼叫時不做版本檢查。
 // 這一層不呼叫任何模型；以名字比對、事實圖走訪、全文搜尋組出給模型看的中文段落。
 import { nameKey } from './names.mjs';
-import { cmpTime, activeAt } from './time.mjs';
+import { cmpTime, activeAt, rankOf } from './time.mjs';
 
 const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const all = (store, sql, ...p) => store.db.prepare(sql).all(...p);
@@ -29,9 +29,10 @@ function visibility(store, audiences, who) {
 // 舊資料可能帶著章節清單裡沒有的章節：這種紀錄的時間無法判定，查詢時略過並 warn 一次（不讓整個查詢丟錯）。
 function timeKnown(store, sp, row, keys) {
   if (sp.time_axis !== 'chapter') return true;
+  const rank = rankOf(sp);
   for (const k of keys) {
     const v = row[k];
-    if (v == null || v === '' || sp.chapters.includes(v)) continue;
+    if (v == null || v === '' || rank.has(v)) continue;
     store._warnedChapters ??= new Set();
     const tag = `${sp.id}:${v}`;
     if (!store._warnedChapters.has(tag)) {

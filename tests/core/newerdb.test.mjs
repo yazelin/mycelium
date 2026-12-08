@@ -47,6 +47,10 @@ const open = (x) => openStore({ dbPath: x.dbPath, opsDir: x.opsDir, autoCommit: 
 const WRITE_CALLS = (i) => ({
   createSpace: (s) => s.createSpace({ id: 's2', name: '二', kind: 'story', timeAxis: 'chapter' }),
   setChapters: (s) => s.setChapters('demo', ['一', '二']),
+  insertTimePoint: (s) => s.insertTimePoint('demo', { id: '零', after: null }),
+  updateTimePoint: (s) => s.updateTimePoint('demo', '零', { label: '序' }),
+  moveTimePoint: (s) => s.moveTimePoint('demo', '零', { after: null }),
+  removeTimePoint: (s) => s.removeTimePoint('demo', '零'),
   upsertEntity: (s) => s.upsertEntity('demo', { type: 'person', name: '新來的人' }),
   addAlias: (s) => s.addAlias('demo', i.a, '小雨'),
   logEpisode: (s) => s.logEpisode('demo', { at: '一', source: '測試', audience: 'public', body: '一段紀錄', entityIds: [i.a] }),
@@ -63,6 +67,7 @@ const READ_CALLS = (i) => ({
   findByHandle: (s) => s.findByHandle('demo', null, 'x'),
   listMerges: (s) => s.listMerges('demo'),
   listConflicts: (s) => s.listConflicts('demo'),
+  listTimePoints: (s) => s.listTimePoints('demo'),
   recall: (s) => s.recall('demo', {}),
   getEntity: (s) => s.getEntity('demo', i.a, {}),
   search: (s) => s.search('demo', '林小雨', {}),
