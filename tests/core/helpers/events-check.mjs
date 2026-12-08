@@ -46,6 +46,14 @@ export function cacheProblems(d, { skipSpaces = [], skipV1Only = false } = {}) {
   const skip = new Set(skipSpaces);
   const v2 = new Set(d.fact_events.filter((e) => e.src === 'v2').map((e) => e.fact_id));
   const out = [];
+  // 生效的事件不能指向不生效的事實（對象或 by_fact；第三輪 3）
+  const status = new Map(d.facts.map((f) => [f.id, f.status]));
+  for (const e of d.fact_events) {
+    if (e.status !== 'active' || skip.has(e.space)) continue;
+    for (const id of [e.fact_id, e.by_fact]) {
+      if (id != null && status.has(id) && status.get(id) !== 'active') out.push(`生效的事件 ${e.id} 指向不生效的事實 ${id}`);
+    }
+  }
   for (const f of d.facts) {
     if (skip.has(f.space)) continue;
     if (skipV1Only && !v2.has(f.id)) continue;

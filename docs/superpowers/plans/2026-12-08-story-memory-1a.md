@@ -557,6 +557,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
      3. 通過就後到的事件與新事實改 `active`、`held_by` 清空，`refreshCache(舊事實)`，回 `true`。
    - `keep_both`：後到的事件改成取代 Fa（`fact_id = Fa`）。條件：`against` 是 `active` 的 `supersede` 事件、Fa 是 `active`、後到的 `at` 嚴格晚於 Fa 的 `valid_from`、Fa 在那個時間點沒被擋住（同第 3 步的判斷）。符合就事件與新事實改 `active`、兩條舊事實都 `refreshCache`；不符合回 `false`，維持待決。Fa 不被撤下，不必查依賴。
    - `keep_first`：照舊是永久決議；重播時 `applyDeclined` 照常試一次，仍被擋住就留原本的衝突（新事實維持 `held`）。
+   - **第三輪 2、3、6**：決議整筆一起（被擱置操作的每一條事件）：每一條都重查時間先後與目標狀態（沒被擋住的那條也要；舊事實已結束的照 UPDATE 規則記 `ignored`），任一條不過整筆不套、維持待決並在 `detail` 列原因；`take_second` 的依賴檢查不排除這筆自己的事件；啟用前核對每一筆要生效的事件的對象都還生效；`keep_both` 時同一筆的好幾條改接到同一個先到新事實，只留一筆生效、其餘記 `ignored`，不被自己剛接上的那條擋住。`cacheProblems` 也檢查生效的事件不指向不生效的事實。
    這幾條登記進上面第 2 點的決議限制表，`tests/core/resolution-limits.test.mjs` 釘住。
 7. **主線快取與三向一致**：
    - 版本 2 的 `supersede` 與決議處理函式改完事件就呼叫 `refreshCache`；`remember`（版本 1、2）與 `invalidate`（版本 1、2）照 7a 的 UPDATE，不呼叫 `refreshCache`。

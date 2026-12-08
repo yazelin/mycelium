@@ -111,9 +111,9 @@ export function endedAt(db, fact, at, rank = rankFor(db, fact.space)) {
 // 版本 2 的取代能不能套到這條事實上（設計 5.9「同一事實被各自取代」）：回擋住它的事件 id、'own'，或 null（可以取代）。
 //   事實不是 active；已有 active、route 為空的 supersede 事件（不論時間）；自帶的結束不晚於 at；有 active 的 end 事件不晚於 at。
 // except：重查時不算的事件 id（決議時先到的那筆已經撤下）。
-export function supersedeBlocker(db, fact, at, { except = null } = {}) {
+export function supersedeBlocker(db, fact, at, { except = null, exceptOp = null } = {}) {
   if (fact.status !== 'active') return fact.held_by ?? fact.id;
-  const sup = activeSupersedes(db, fact.id).find((e) => e.id !== except);
+  const sup = activeSupersedes(db, fact.id).find((e) => e.id !== except && (exceptOp == null || e.op_id !== exceptOp));
   if (sup) return sup.id;
   return endedAt(db, fact, at);
 }
@@ -131,9 +131,10 @@ export function factDependents(db, factId, except = null) {
 // 後到的取代（事件 second、新事實 nf）現在能不能套到舊事實 old 上：回說明（不能）或 null。重查擋住它的終止、先後、時間點還在清單裡。
 // lenient：後到者是版本 2 的 remember（第二輪 I4）：照 remember 的規則，at 可以跟舊事實的開始相同；at 是空的（主詞是敘事單位、
 // 不給 validFrom）只查還有沒有生效的取代。
-function supersedeRecheck(db, old, second, nf, { lenient = false } = {}) {
+function supersedeRecheck(db, old, second, nf, { lenient = false, exceptOp = null } = {}) {
+  if (old.status !== 'active') return `事實 ${old.id} 目前沒有生效（${old.status}）`;
   if (blank(second.at)) {
-    const sup = activeSupersedes(db, old.id)[0];
+    const sup = activeSupersedes(db, old.id).find((e) => exceptOp == null || e.op_id !== exceptOp);
     return sup ? `事實 ${old.id} 仍被事件 ${sup.id} 取代` : null;
   }
   const rank = rankFor(db, old.space);
@@ -146,26 +147,29 @@ function supersedeRecheck(db, old, second, nf, { lenient = false } = {}) {
     const c = cmpAt(rank, second.at, nf.own_valid_to);
     if (c === null || c > 0) return `新事實 ${nf.id} 的開始（${second.at}）晚於結束（${nf.own_valid_to}）`;
   }
-  const b = supersedeBlocker(db, old, second.at);
+  const b = supersedeBlocker(db, old, second.at, { exceptOp });
   return b === null ? null : `事實 ${old.id} 在 ${second.at} 仍被${b === 'own' ? '它自帶的結束' : `事件 ${b}`}擋住`;
 }
 
-// double_supersede 的決議。被擱置的操作（held_json）是 supersede（一筆事件），或第二輪 I4 起的版本 2 remember
+// double_supersede 的決議。被擱置的操作（held_json）是 supersede（一筆事件），或版本 2 remember、第三輪起也有版本 1 remember
 // （supersedes 每一條一筆事件，全部 held）。回 true 表示已解決；false 維持待決並更新說明，資料庫不變（整筆在 SAVEPOINT 裡）。
-// 每一筆 held 的事件，擋住它的在決議當下重新認：
-//   - 對象有生效的取代（不論有沒有時間）：take_second 先查那筆取代的新事實有沒有被引用（有就不撤），撤下之後重查；
-//     keep_both 讓後到者改接在那筆取代的新事實之後，重查。
+// 每一筆 held 的事件，擋住它的在決議當下重新認（第三輪 2：每一條都重查時間先後與目標狀態，任一條不過整筆不套）：
+//   - 對象有別的操作寫的生效取代（不論有沒有時間）：take_second 先查那筆取代的新事實有沒有被引用（第三輪 3：本次這筆自己的事件也算，
+//     有就不撤），撤下之後重查；keep_both 讓後到者改接在那筆取代的新事實之後，重查（第三輪 6：同一筆的另一條已經接上同一個新事實時，
+//     這條記 ignored，不被自己擋住、也不留兩筆生效的取代）。
 //   - 沒有生效的取代：supersede 的話是被失效或自帶的結束擋住，兩種改採都不適用，只能保留先到者；
-//     remember 的話這一條本來就沒被擋，照 remember 的 UPDATE 規則（舊事實還沒結束才生效，否則 ignored）。
+//     remember 的話這一條本來就沒被擋：舊事實已經結束的照 UPDATE 規則記 ignored，否則重查先後（時間點可能被移動過）才生效。
+//   最後核對每一筆要生效的事件，對象都還生效（撤下的、held 的不行）。
 RESOLVERS.double_supersede = (db, row, choice) => {
   if (choice !== 'take_second' && choice !== 'keep_both') return false;
   const held = JSON.parse(row.held_json);
+  const opId = String(held.id);
   const lenient = held.type === 'remember';
   const note = (msg) => {
     run(db, 'UPDATE conflicts SET detail = ? WHERE id = ?', msg, row.id);
     return false;
   };
-  const seconds = all(db, "SELECT * FROM fact_events WHERE op_id = ? AND status = 'held' ORDER BY id", String(held.id));
+  const seconds = all(db, "SELECT * FROM fact_events WHERE op_id = ? AND status = 'held' ORDER BY id", opId);
   if (!seconds.length) return note('被擱置的取代沒有事件可以改（資料有誤），這次選擇不生效');
   const nfId = seconds[0].by_fact;
   const nf = get(db, 'SELECT * FROM facts WHERE id = ?', nul(nfId));
@@ -179,37 +183,50 @@ RESOLVERS.double_supersede = (db, row, choice) => {
   for (const second of seconds) {
     const old = get(db, 'SELECT * FROM facts WHERE id = ?', second.fact_id);
     if (!old) return fail(`事實 ${second.fact_id} 不存在，這次選擇不生效（維持待決）`);
-    const first = activeSupersedes(db, old.id)[0];
+    if (old.status !== 'active') return fail(`要取代的事實 ${old.id} 目前沒有生效（${old.status}），這次選擇不生效（維持待決）`);
+    const first = activeSupersedes(db, old.id).find((e) => e.op_id !== opId);
     if (!first) {
       if (!lenient) {
         return fail(`擋住它的是失效或事實自帶的結束（${row.against}），不是另一筆取代：改採後到者、兩者都留都不適用，只能保留先到者`);
       }
-      run(db, 'UPDATE fact_events SET status = ? WHERE id = ?', blank(old.valid_to) ? 'active' : 'ignored', second.id);
+      if (!blank(old.valid_to)) {
+        run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", second.id);
+        continue;
+      }
+      const why = supersedeRecheck(db, old, second, nf, { lenient, exceptOp: opId });
+      if (why) return fail(`重查沒被擋住的那條（事實 ${old.id}）：${why}；這次選擇不生效（維持待決）`);
+      run(db, "UPDATE fact_events SET status = 'active' WHERE id = ?", second.id);
       touched.add(old.id);
       continue;
     }
     if (choice === 'take_second') {
-      // 撤下先到者之前重查依賴：先到的新事實已被引用就不撤（依賴不能靜默變成指向不生效的事實），維持待決並留說明
-      const deps = factDependents(db, first.by_fact, first.id).filter((x) => !seconds.some((e) => e.id === x));
+      // 撤下先到者之前重查依賴：先到的新事實已被引用（含這筆自己的其他事件）就不撤，維持待決並留說明
+      const deps = factDependents(db, first.by_fact, first.id);
       if (deps.length) {
         return fail(`改採後到者要撤下先到的新事實 ${first.by_fact}，但它已經被 ${deps.join('、')} 引用；撤下會讓這些引用失去依據，這次選擇不生效（維持待決）。`
           + '可以改選 keep_both（後到者改成取代先到者的新事實），或保留先到者');
       }
       run(db, "UPDATE fact_events SET status = 'ignored' WHERE id = ?", first.id);
       run(db, "UPDATE facts SET status = 'held', held_by = ? WHERE id = ?", row.id, nul(first.by_fact));
-      const why = supersedeRecheck(db, old, second, nf, { lenient });
+      const why = supersedeRecheck(db, get(db, 'SELECT * FROM facts WHERE id = ?', old.id), second, nf, { lenient, exceptOp: opId });
       if (why) return fail(`撤下先到者之後重查：${why}；這次選擇不生效（維持待決）`);
       run(db, "UPDATE fact_events SET status = 'active' WHERE id = ?", second.id);
       touched.add(old.id);
     } else {
       const fa = get(db, 'SELECT * FROM facts WHERE id = ?', nul(first.by_fact));
       if (!fa || fa.status !== 'active') return fail(`先到的新事實 ${first.by_fact} 沒有生效，不能接在它後面`);
-      const why = supersedeRecheck(db, fa, second, nf, { lenient });
+      const why = supersedeRecheck(db, fa, second, nf, { lenient, exceptOp: opId });
       if (why) return fail(`兩者都留要讓後到者改成取代 ${fa.id}：${why}；這次選擇不生效（維持待決）`);
-      run(db, "UPDATE fact_events SET fact_id = ?, status = 'active' WHERE id = ?", fa.id, second.id);
+      const mine = activeSupersedes(db, fa.id).some((e) => e.op_id === opId);
+      run(db, 'UPDATE fact_events SET fact_id = ?, status = ? WHERE id = ?', fa.id, mine ? 'ignored' : 'active', second.id);
       touched.add(old.id);
       touched.add(fa.id);
     }
+  }
+  // 要生效的事件，對象都還生效（同一筆裡前面撤下的事實、held 的事實都不行）
+  for (const e of all(db, "SELECT * FROM fact_events WHERE op_id = ? AND status = 'active' ORDER BY id", opId)) {
+    const f = get(db, 'SELECT status FROM facts WHERE id = ?', e.fact_id);
+    if (f && f.status !== 'active') return fail(`事件 ${e.id} 的對象 ${e.fact_id} 在這次決議裡被撤下（${f.status}），這次選擇不生效（維持待決）`);
   }
   run(db, "UPDATE facts SET status = 'active', held_by = NULL WHERE id = ?", nul(nfId));
   for (const id of touched) refreshCache(db, id);

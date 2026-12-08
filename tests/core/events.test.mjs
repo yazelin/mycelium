@@ -741,3 +741,39 @@ test('第三輪 1：版本 2 沒有時間的取代之後，版本 1 的 remember
   assert.equal(d3.conflicts.length, 0);
   assert.equal(row(d3, 'f0').superseded_by, 'fb');
 });
+
+// ---- 第三輪 2、3、6：決議逐條重查、依賴不排除本次會撤下的事實、多條改接同一條 ----
+const g0at = (from, k = 11) => mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', objectText: '鑰匙', validFrom: from, audience: 'public' }, k);
+test('第三輪 2：整筆決議時，沒被擋住的那條也重查時間先後：時間點被移動過、會倒置就整筆不套、維持待決', () => {
+  for (const choice of ['take_second', 'keep_both']) {
+    const both = rv2('fb', 't3', 21, 'B', ['f0', 'g0'], ['op-A-0010', 'op-A-0011']);
+    const mv = mkOp('move_time_point', { id: 't2', after: 't4', fromNode: seedNode('t2') }, 25, { dev: 'C', v: 2 });
+    const { d } = assertEveryArrival([...baseOps(), f0, g0at('t2')], [sup('fa', '山上', 't1', 20), both, mv, pick('op-B-0021', choice, 30)]);
+    assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']], choice);
+    assert.match(d.conflicts[0].detail, /g0/, choice);
+    assert.deepEqual([row(d, 'g0').valid_to, row(d, 'fb').status], [null, 'held'], choice);
+    assert.deepEqual(cacheProblems(d), [], choice);
+  }
+});
+
+test('第三輪 3：take_second 要撤下的先到者，被這筆自己的另一條事件引用：不撤、維持待決；cacheProblems 抓得到生效事件指向不生效的事實', () => {
+  const both = rv2('fb', 't3', 21, 'B', ['f0', 'fa'], ['op-A-0010', 'op-A-0020']);
+  const { d } = assertEveryArrival([...baseOps(), f0], [sup('fa', '山上', 't2', 20), both, pick('op-B-0021', 'take_second', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'pending']]);
+  assert.match(d.conflicts[0].detail, /引用/);
+  assert.deepEqual([row(d, 'fa').status, row(d, 'fb').status], ['active', 'held']);
+  assert.deepEqual(cacheProblems(d), []);
+  const bad = JSON.parse(JSON.stringify(d));
+  bad.facts.find((f) => f.id === 'fa').status = 'held';
+  assert.ok(cacheProblems(bad).some((p) => /生效的事件 .+ 指向不生效的事實 fa/.test(p)), JSON.stringify(cacheProblems(bad)));
+});
+
+test('第三輪 6：先到者一次取代兩條、後到者也取代那兩條，keep_both 把兩條都接到先到者的新事實上：不被自己剛接上的那條擋住，只留一筆生效', () => {
+  const fa = rv2('fa', 't2', 20, 'A', ['f0', 'g0'], ['op-A-0010', 'op-A-0011']);
+  const fb = rv2('fb', 't4', 21, 'B', ['f0', 'g0'], ['op-A-0010', 'op-A-0011']);
+  const { d } = assertEveryArrival([...baseOps(), f0, g0at('t0')], [fa, fb, pick('op-B-0021', 'keep_both', 30)]);
+  assert.deepEqual(kinds(d), [['op-B-0021', 'double_supersede', 'resolved']]);
+  assert.deepEqual([row(d, 'fa').valid_to, row(d, 'fa').superseded_by, row(d, 'fb').status], ['t4', 'fb', 'active']);
+  assert.deepEqual(ev(d).filter((e) => e[0].startsWith('op-B')).map((e) => [e[1], e[5]]), [['fa', 'active'], ['fa', 'ignored']]);
+  assert.deepEqual(cacheProblems(d), []);
+});
