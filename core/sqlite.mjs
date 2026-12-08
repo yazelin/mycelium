@@ -141,7 +141,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //    沒帶世代資訊的引用擱置成 time_point_reinserted；before、afterUnit 指向被擱置的對象就連鎖擱置。
 // 6：版本 1 的整份清單拿掉的點也記移除（標來源），新格式的引用、新格式的重插受保護，純版本 1 照舊；
 //    本空間已有同 id 事實時，仍認得別的空間被擱置的同 id 建立（cross_space_ref）。
-export const REPLAY_REV = 6;
+// 7：cross_space_ref 由「別的空間有同 id 的寫入被擱置」造成時，衝突紀錄的 against 指向那筆衝突（以前是 null）。
+export const REPLAY_REV = 7;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

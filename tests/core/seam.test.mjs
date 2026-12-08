@@ -476,9 +476,9 @@ test('Store：小說空間的取代即使不帶故事時間，也寫版本 2、�
 });
 
 // 7a 改了重播語意（見 sqlite.mjs 的 REPLAY_REV 註解），舊快取要清掉重播。這個數字只在語意再變時往上加。
-test('重播語意版本：7a 第五輪之後是 6', async () => {
+test('重播語意版本：7a 第七輪之後是 7', async () => {
   const { REPLAY_REV } = await import('../../core/sqlite.mjs');
-  assert.equal(REPLAY_REV, 6);
+  assert.equal(REPLAY_REV, 7);
 });
 
 // ---- 第二輪 3(a)：錨點是一個被擱置的同 id 插入 ----
@@ -779,6 +779,36 @@ test('連鎖擱置類衝突（*_ref_held、cross_space_ref）都有分上游狀�
   }
   assert.ok(kinds.size >= 5);
   assert.deepEqual([...kinds].filter((k) => !HELD_ADVICE[k]), []);
+});
+
+// ---- 第七輪 Minor 1：cross_space_ref 的入口指引要分「真的跨空間」與「別的空間有同 id 寫入被擱置（待決／已結案）」 ----
+test('Store 入口拒絕 cross_space_ref：別的空間同 id 的事實被擱置時，指引帶那筆衝突並依待決、已結案分流（真的跨空間在入口就是找不到事實）', () => {
+  const sp = (id, k) => mkOp('create_space', { name: id, kind: 'social', timeAxis: 'date' }, k, { space: id });
+  const ent = (space, k) => mkOp('create_entity', { entityId: `p-${space}`, type: 'person', name: '丙' }, k, { space });
+  const rem = (space, text, k, dev) => mkOp('remember', { factId: 'f', subjectId: `p-${space}`, predicate: '喜歡', audience: 'public', author: '測', objectText: text, validFrom: '2026-01-01' }, k, { space, dev });
+  const fB = rem('s2', '咖啡', 11, 'B');
+  const base = [sp('s1', 1), sp('s2', 2), ent('s1', 3), ent('s2', 4), rem('s1', '茶', 10, 'A'), fB];
+  const s = storeWith(base);
+  assert.equal(s.listConflicts('s2')[0]?.kind, 'fact_clash');
+  const n = lines(s);
+  let msg = '';
+  assert.throws(() => s.invalidate('s1', 'f', '2026-02-01'), (e) => { msg = e.message; return /cross_space_ref/.test(msg); });
+  assert.match(msg, new RegExp(`衝突 ${fB.id}`));
+  assert.match(msg, /正等作者決定/);
+  assert.doesNotMatch(msg, /在別的空間，不能跨空間引用/);
+  assert.equal(lines(s), n);
+  s.close();
+  // 那筆被決定保留先到者：已結案，給改用新 id 的做法
+  const kept = { id: 'pick-fB', dev: 'A', hlc: '0000000009000-0000-A', type: 'resolve_conflict', space: 's2', v: 2, data: { conflictId: fB.id, choice: 'keep_first' } };
+  const s2 = storeWith([...base, kept]);
+  assert.throws(() => s2.invalidate('s1', 'f', '2026-02-01'),
+    (e) => /已經結案/.test(e.message) && /永久不採用/.test(e.message) && /新的 id/.test(e.message) && !/正等作者決定/.test(e.message));
+  s2.close();
+  // 對照：事實真的只在別的空間時，Store 寫入前就以「找不到事實」拒絕（只找這個空間），不會落到 cross_space_ref 的指引
+  const g = mkOp('remember', { factId: 'g', subjectId: 'p-s2', predicate: '喜歡', audience: 'public', author: '測', objectText: '酒', validFrom: '2026-01-01' }, 12, { space: 's2', dev: 'B' });
+  const s3 = storeWith([...base, g]);
+  assert.throws(() => s3.invalidate('s1', 'g', '2026-02-01'), /找不到事實：g/);
+  s3.close();
 });
 
 // ---- 第四輪 I4：轉換型引用（before、單位的 after）保留引用資訊，上游被擱置就連鎖擱置 ----

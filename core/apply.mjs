@@ -229,19 +229,24 @@ function logEpisode(db, op, opts = {}) {
 // 引用的對象從來不存在的，照舊寫入。取代只改同一個空間的事實。
 // 新欄位由舊欄位推出：主體一律是實體；客體的種類依 objectEntity、objectFact、objectText 的順序取第一個非空的。
 // 版本 1 的取代、失效指向別的空間的事實（第三輪 5，對 v1 的相容例外）：task6-done 不分空間會改到它，7a 起加了空間條件、
-// 不再生效。為了不零衝突又不生效，整筆擱置成 cross_space_ref，作者在待決定清單看得到。回那個事實所在的空間，或 null。
+// 不再生效。為了不零衝突又不生效，整筆擱置成 cross_space_ref，作者在待決定清單看得到。
+// 回 null，或 { space, conflict }：事實真的在別的空間時 conflict 是 null；別的空間有同 id 的建立被擱置時帶那筆衝突的 id
+// （第七輪：擱置紀錄的 against 指向它，Store 入口的指引才分得出待決、已結案）。
 function otherSpaceFact(db, space, id) {
   if (typeof id !== 'string' || id === '') return null;
   const f = db.prepare('SELECT space FROM facts WHERE id = ?').get(id);
-  if (f && f.space !== nul(space)) return f.space ?? '（沒有空間）';
+  if (f && f.space !== nul(space)) return { space: f.space ?? '（沒有空間）', conflict: null };
   // 別的空間裡這個 id 有一筆建立被擱置（還在待決定，或作者選了保留先到者）：也算別的空間的事實，不能當成從來不存在（第四輪 I2）。
   // 本空間已經有同 id 的資料列也要查：引用沒帶身分，認不出指的是本空間那筆還是被擱置那筆，寧可誤報（第五輪 I3）
-  const c = db.prepare(`SELECT space FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ? AND space IS NOT ?
+  const c = db.prepare(`SELECT id, space FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ? AND space IS NOT ?
     AND (status = 'pending' OR resolution = 'keep_first') ORDER BY id LIMIT 1`).get(id, nul(space));
-  return c ? (c.space ?? '（沒有空間）') : null;
+  return c ? { space: c.space ?? '（沒有空間）', conflict: c.id } : null;
 }
-const crossHold = (db, op, id, where, what) => hold(db, op, 'cross_space_ref', null,
-  `${what}的事實 ${id} 在別的空間（${where}），版本 1 的跨空間引用不再生效；這筆整筆擱置`);
+const crossHold = (db, op, id, where, what) => (where.conflict
+  ? hold(db, op, 'cross_space_ref', where.conflict,
+    `別的空間（${where.space}）有一筆事實 ${id} 的寫入被擱置（衝突 ${where.conflict}），這筆版本 1 的操作（${what}的事實）沒帶身分，認不出指的是哪一筆；整筆擱置`)
+  : hold(db, op, 'cross_space_ref', null,
+    `${what}的事實 ${id} 在別的空間（${where.space}），版本 1 的跨空間引用不再生效；這筆整筆擱置`));
 
 // 版本 2 的 remember 走 rememberV2（引用的種類、身分、時間點都在套用層檢查）。
 function remember(db, op, opts = {}) {
