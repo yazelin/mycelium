@@ -877,14 +877,36 @@ function applyBatch(db, op, opts = {}) {
   });
 }
 
-// batch_dependent 的決議：上游（against）還在待決、或被保留先到者（不採用）時，改採後到者維持待決；
-// 上游已經生效就在 SAVEPOINT 裡照一般寫入重套（所有檢查照查），又被擱置或資料有誤就退回、維持待決並寫下理由。
+// 依賴者在同一批裡的全部上游（第二輪 I1）：同批、序號比它小、被擱置過（有衝突紀錄）、建立的紀錄被它引用的子操作。
+// 從衝突紀錄裡同批子操作的內容還原，不只看 against（against 只記第一個）。依賴鏈上的中間者本身也是被擱置的子操作，一樣列進來。
+function batchUpstreams(db, row, held) {
+  const m = typeof held.batch === 'string' ? held.id.slice(held.batch.length + 1) : null;
+  if (m == null || !/^\d+$/.test(m)) return row.against != null ? [row.against] : [];
+  const prefix = `${held.batch}:`;
+  const refs = new Set(referencedIds(held));
+  const out = [];
+  for (const r of db.prepare('SELECT id, held_json FROM conflicts WHERE substr(id, 1, ?) = ? AND id != ?').all(prefix.length, prefix, row.id)) {
+    const j = r.id.slice(prefix.length);
+    if (!/^\d+$/.test(j) || Number(j) >= Number(m)) continue;
+    let sib;
+    try { sib = JSON.parse(r.held_json); } catch { continue; }
+    if (producedIds(sib).some((p) => refs.has(p))) out.push(r.id);
+  }
+  return out;
+}
+
+// batch_dependent 的決議：任何一個批內上游還在待決、或被保留先到者（不採用）時，改採後到者維持待決；
+// 上游都已經生效就在 SAVEPOINT 裡照一般寫入重套（所有檢查照查），又被擱置或資料有誤就退回、維持待決並寫下理由。
 RESOLVERS.batch_dependent = (db, row, choice) => {
   if (choice !== 'take_second') return false;
-  const up = db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(row.against);
-  const note = (msg) => { db.prepare('UPDATE conflicts SET detail = ? WHERE id = ?').run(msg, row.id); return false; };
-  if (up && (up.status !== 'resolved' || up.resolution === 'keep_first')) return note('上游的子操作還沒生效（待決或不採用），這次選擇不生效（維持待決）');
   const held = JSON.parse(row.held_json);
+  const note = (msg) => { db.prepare('UPDATE conflicts SET detail = ? WHERE id = ?').run(msg, row.id); return false; };
+  const ups = batchUpstreams(db, row, held);
+  const blocked = ups.some((id) => {
+    const up = db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(id);
+    return up && (up.status !== 'resolved' || up.resolution === 'keep_first');
+  });
+  if (blocked) return note('上游的子操作還沒全部生效（待決或不採用），這次選擇不生效（維持待決）');
   db.exec('SAVEPOINT bd_resolve');
   db.prepare("UPDATE conflicts SET kind = '_retry' WHERE id = ?").run(row.id);
   let r;
