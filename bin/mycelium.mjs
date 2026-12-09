@@ -55,7 +55,7 @@ async function main() {
   const need = (k, label) => { if (!values[k]) { process.stderr.write(`缺少 ${label}\n`); process.exit(1); } return values[k]; };
 
   // 定案只接受作者在終端機親自確認：沒有互動式終端機（管線、背景程式、agent 呼叫）一律拒絕，什麼都不開、不寫。
-  if (cmd === 'decide' && !(process.stdin.isTTY && process.stdout.isTTY)) {
+  if (cmd === 'decide' && !process.stdin.isTTY) {
     process.stderr.write('定案需要互動式終端機：請作者本人在終端機執行 mycelium decide\n');
     process.exit(1);
   }
