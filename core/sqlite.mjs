@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS overwrites(
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, space TEXT, kind TEXT, held_op TEXT, held_json TEXT, against TEXT, detail TEXT,
   status TEXT CHECK(status IN ('pending','resolved')), resolution TEXT, hlc TEXT, ref_kind TEXT, ref_id TEXT, facts_json TEXT);
+-- 被擱置的清單操作（create_space、set_chapters）在清單裡新增或改了前一個點的時間點：一筆衝突可對應多個點（Task 11 第五輪 I1）。
+-- heldWrite 查時間點時一併查這張表（見 registry.mjs 的 HELD_POINTS）。
+CREATE TABLE IF NOT EXISTS held_points(space TEXT, id TEXT NOT NULL, conflict TEXT NOT NULL, PRIMARY KEY(space, id, conflict));
 -- 敘事單位與作品（一棵樹，最上層是 kind = 'work'）。ord 是同層內的排序鍵；created_op 是建立身分（讓它生效的那筆建立操作的 id）；
 -- placed_op 是目前這個位置是哪一筆操作擺的（建立操作或移動操作的 id）。見 units.mjs。
 -- created_ord 是那筆建立寫的排序鍵（ord 之後會被移動改掉）。
@@ -181,7 +184,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 23：Task 11 第三輪 M1：判斷 keep_first 是否排在子操作之後，改用所屬批次的整筆操作順序（同 hlc、靠 id 排在批次之後的決議以前不算數）。
 // 24：Task 11 第四輪 I2：create_space 的清單被保留先到者（time_list_overwrite）也算永久不採用（以前 declinedOps 排除 create_space），
 //     衝突的理由消失後清單仍不套、名稱照寫；依賴它的子操作維持擱置。
-export const REPLAY_REV = 24;
+// 25：Task 11 第五輪：被擱置或不採用的清單（create_space、set_chapters）把清單裡新增或改了前一個點的時間點登記進 held_points，
+//     跨批、單筆的後續引用跟著擱置（I1）；版本 1 的時間引用（紀錄、事實、失效）指向有擱置或不採用寫入的點時擱置（I2）。
+export const REPLAY_REV = 25;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
@@ -204,7 +209,7 @@ function expectedVectorColumns() {
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'merges', 'overwrites',
-  'conflicts', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
+  'conflicts', 'held_points', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 
