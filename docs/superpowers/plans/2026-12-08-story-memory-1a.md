@@ -1048,6 +1048,20 @@ test('decide 在非互動環境被拒絕', () => {
 18. **I1 筆數上限 999999**：子操作序號固定六位（`BATCH_SEQ_DIGITS`），到第 1000001 筆時字串順序會錯。`MAX_BATCH_OPS = 999999` 讓最後一筆的序號是 999998。三處都擋：`emitBatch` 拒絕；`isValidOp` 不收，開啟、補套時略過並警告；套用層當成資料有誤，整批略過。`checkBatchCount(n, max)` 可以注入小上限做邊界測試。版本 4 的 batch 還沒發布過，不會有已存在的超量批次，所以不為這項升 REPLAY_REV。
 19. **M1 同 hlc 的決議**：`declinedOps` 判斷 keep_first 是否排在子操作之後，比的是所屬批次的整筆操作。子操作 hlc 的 `#序號` 只用來排同批內的欄位。REPLAY_REV 升到 23，`batch.upgrade.test.mjs` 補上一版（22）留下的庫，驗證升級重開＝全新重建＝再次重開。
 
+**第四輪（codex 第三次審查 rev11c，主控裁定）**
+
+20. **I1 相容性檢查先於本版資料限制**：`isValidOp` 只看最低外層格式。本版資料限制（目前只有批次筆數）拆到 `dataLimitWhy`，重建、補套、開啟都在 `assertAllSupported` 之後才濾，濾掉的警告但不記成已處理。看不懂的操作不論多大一律停下，跟直接套用一致。
+21. **I2 create_space 的清單也能永久不採用**：`declinedOps` 不再排除 create_space。帶清單時清單部分會被擱置成 `time_list_overwrite`；被保留先到者之後，衝突理由消失也只有清單不套，名稱、種類照寫，空間照樣存在（`applyDeclined` 重套時帶 `declineList`）。批內與單筆都適用，依賴者維持擱置。REPLAY_REV 升到 24，補跨版本測試。
+22. **用種類特判的地方（掃描結果）**：
+    - `BATCH_FORBIDDEN`：batch、resolve_conflict。
+    - `declinedOps` 排除 resolve_conflict（不會被擱置）。
+    - `applyDeclined` 對 create_space 只不採用清單。
+    - `HELD_TARGET` 只登記 remember、create_unit、log_episode、insert_time_point、merge、add_alias、supersede、correct；不含 create_space、set_chapters 清單裡的時間點，這兩種被擱置時 `heldWrite` 查不到。單筆操作從以前就這樣；批內依賴走 oprefs，不受影響。
+    - `relatedFacts` 依種類列相關事實。
+    - `TIME_REF_OPS`、`V2_TYPES` 是版本與時間引用的登記。
+    - `double_supersede` 決議對 remember 放寬。
+    - `refs.mjs` 新事實形狀只認 remember、supersede、correct。
+
 **Files:**
 - Create: `core/oprefs.mjs`
 - Modify: `core/apply.mjs`（`applyOp`、`HANDLERS`、`writeField` 第 74–92 行不改，靠子操作的 `hlc` 解決）、`core/store.mjs`（`emit` 旁邊加 `emitBatch`；匯出 `PRECHECKS`）
