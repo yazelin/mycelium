@@ -525,6 +525,7 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
    - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。第二輪 I4 起，版本 2 `remember` 的 `supersedes` 遇到已有生效的取代也擱置成 `double_supersede`（`supersedes` 每一條一筆 held 事件，決議時整筆一起：被另一筆取代擋住的照上面處理，沒被擋住的照 `remember` 的 UPDATE 規則）；版本 1 維持 7a 的 `ignored`。
    - **`double_correct`、`canon_downgrade`（Task 8，專屬的 `RESOLVERS`，不走 retry；`keep_both` 都不適用、維持待決）**：兩者都在 SAVEPOINT 裡整筆重查（舊事實還生效、同一個 `work` 值沒有別的生效更正、新事實還在），不過就維持待決並更新說明。`double_correct` 的 `take_second` 先在決議當下重新認出先到的更正（不憑 `against`），它的新事實被引用（`factDependents`，除了先到那筆事件本身都算）就維持待決、依賴寫回相關事實；撤下先到者（事件 `ignored`、新事實 `held`、`held_by` 是這筆衝突、清掉它寫的 `corrected_by`）之後再查等級，後到者低於舊事實就維持待決。`canon_downgrade` 的 `take_second` 是作者明示接受較低等級的更正，不再比等級。
    - **`corrected_target`（Task 8 第二輪，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：被擱置的是取代、失效、`remember.supersedes`（對象不分作品已被更正，或更正它的新事實已被取代）。（第二輪曾把範圍跟現有更正互相包含的 `correct` 也擱置成這種，第三輪拿掉。）`take_second` 在 SAVEPOINT 裡把整筆操作重新套一次，所有檢查照常重查；取代、失效對不分作品已被更正的事實放行（更正的新事實沿用這次的終止），「新事實已被取代」不放行。又被擱置或資料有誤就整個退回、維持待決，說明寫重查沒過的理由。
+   - **`decide_on_corrected`、`decide_reject`（Task 10，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：都在 SAVEPOINT 裡做，重套被擱置的那筆又被擱置或資料有誤就整個退回、維持待決並更新說明。`decide_on_corrected` 的 `take_second` 在決議當下重新認出對象生效的更正（不憑 `against`），逐筆撤下：更正的新事實被引用（`factDependents`）就維持待決、依賴寫回相關事實；否則事件 `ignored`、新事實 `held`（`held_by` 是這筆衝突）、清掉 `corrected_by`，再重套定案。`decide_reject` 的 `take_second` 先套一次重開的效果，再重套被擱置的定案或退回。
    - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
 3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
    - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。
@@ -913,6 +914,21 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
 ---
 
 ### Task 10：定案、退回、重開
+
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準；標「待主線確認」的是計畫沒寫或跟規則有出入、照推薦做的）**
+
+1. **版本（待主線確認）**：下文寫「版本 2」，實作寫版本 4（`V4_WHEN.decide/reject/reopen = () => true`，處理函式要求 `v >= 4`），跟 Task 8、9 的新操作同版發布；只懂到版本 3 的程式看不懂這三種類型，本來就會停下。
+2. **建立身分**：三種操作都多帶 `factGen`（事實的 `created_op`），套用層用 `refFact` 核對，對不上、沒帶、對象被擱置就擱置成 `fact_ref_held`，跟 `mark_doc_synced` 一致；已退回的事實身分對得上照樣認得（重開、互斥判斷要用）。`relatedFacts` 列 `factId`。
+3. **資料表**：`facts` 除了 `decision_json`、`prior_canon`、`relayed` 再加 `decision_op`（寫入定案或退回的操作 id），`decide_reject` 的 `against` 用它指向先到的那筆。新欄位改變結構指紋，舊庫開啟時清空重建；舊程式寫不出這三種操作，`REPLAY_REV` 不升。
+4. **確認來源不合格**：處理函式丟錯，重播照既有規則略過並警告、記進 `applied`，不產生衝突。`checkConfirmation` 另擋不是物件的值（`null`、字串、陣列）。Store 寫入時只留 `channel`、`ref`、`by`、`at`、`quote` 五個欄位。
+5. **只用在小說空間**：社交空間的三種操作，Store 拒絕、套用層當資料有誤略過。
+6. **Store 的寫入前拒絕**：找不到事實、事實被擱置、定案已退回的、退回已定案的（要先 `reopen`）、定案已有生效更正的（套用層的 `decide_on_corrected`，本機先擋）、重開沒定案也沒退回的。`reject` 也接受 `{ via, repoDir }`，`commit` 來源同樣核對提交。
+7. **`listReview(space, { audiences })`（待主線確認）**：下文寫 `listReview(space)`；照 Task 9 第二輪 I2 的預設拒絕規則改成必帶 `audiences`（非空、合法標籤）。`relayed`、`unrated` 走 `docFacts`（引用看不到的事實的整筆不列）；`proposedEndsHigher` 的舊事實、新事實都要看得到才列；`pendingConflicts` 數 `listConflicts` 在這組可見範圍下列得出的待決衝突，`repairs` 數 `listRepairs`。
+8. **命令列**：`mycelium decide` 在開資料庫之前判斷終端機，沒有就什麼都不開不寫。
+9. **MCP**：`confirmation` 的 schema 把 `channel` 限成 `conversation`、`quote` 必填（Store 以 `via: 'mcp'` 再驗一次）。
+10. **待主線確認：退回一條取代或結束了別條事實的事實**。被退回的新事實不生效，但舊事實的 `valid_to`、`superseded_by`（事件仍是 `active`）不會跟著還原，舊事實照樣在那個時間點結束。這次不做還原；建議之後二選一：退回時把它帶來的取代、失效事件改成 `ignored` 並重算快取，或 Store 拒絕退回這種事實、要作者先處理事件。
+11. **待主線確認：退回已被更正的事實**。目前允許（Store 與套用層都不擋）；更正的新事實照舊生效。
+
 
 **Files:**
 - Create: `core/decide.mjs`

@@ -95,6 +95,7 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 | `sync` | 與 git 遠端同步操作紀錄 |
 | `rebuild` | 從操作紀錄重建 SQLite 資料庫 |
 | `check-sources --space <id> --root <目錄>` | 作者本機的全量檢查（不分可見範圍）：小說空間裡帶出處的事實，原文還在不在 `<目錄>` 底下的 `.md` 檔。每筆一行 `<state>\t<factId>\t<path>:<line>`（`missing` 只印原本的檔案），有任何一筆不是 `match` 就以狀態碼 1 結束 |
+| `decide --space <id> --fact <事實 id>` | 作者在終端機定案一條事實：印出事實內容，輸入 `yes` 才寫入。沒有互動式終端機（管線、背景程式、agent 呼叫）一律拒絕 |
 
 `sync` 預設只推到 private repo：遠端不是 private 就拒絕推送，因為操作紀錄裡可能有私下得知的事。這個檢查只認得 GitHub 遠端，要先用 `gh auth login` 登入；其他主機一律拒絕。確定要推到公開 repo 或非 GitHub 主機時，加 `--allow-public`。
 
@@ -166,6 +167,17 @@ npx github:yazelin/mycelium sync
 - `list_repairs`、`check_sources`（程式裡是 `listRepairs`、`findBySource`、`checkSources`）一律要帶 `audiences`：非空的可見範圍標籤陣列，逐字相同才算看得到。規則跟其他查詢一樣：引用看不到的事實的整筆不列，看不到的來源紀錄、更正事件等欄位清成 `null`。作者在本機要不分可見範圍全部檢查，用命令列 `check-sources`（程式裡是 `checkSourcesAsAuthor`）。
 - `makeSourceRef` 會把路徑裡的 `./` 去掉；直接寫的 `sourceRef` 路徑不能有 `.` 片段。
 - 事實改了、設定文件還沒跟著改時，寫入帶 `docSync: 'pending'`，那條事實就出現在 `list_repairs`；文件改好後用 `mark_doc_synced` 清掉，文件改過、引用位置變了就一併給新的 `sourceRef`。
+
+### 定案、退回與審閱（小說空間）
+
+- 作者拍板的等級 `decided` 只能用定案寫出，一般寫入與匯入寫不出來。定案一定要帶確認來源 `{ channel, ref, by, at, quote? }`，`channel` 是四種之一：`review_page`（本機審閱頁）、`cli`（命令列 `decide` 的終端機確認）、`commit`（設定文件裡標「作者定」的提交）、`conversation`（作者在對話裡說了算，由 agent 轉述；`quote` 必填，是作者的原話）。
+- MCP 的 `decide`、`reject` 只收 `conversation`。轉述的定案另外標成「轉述」，列在 `list_review` 的 `relayed` 給作者事後覆核；作者用命令列再定案一次就不再列。
+- `commit` 來源要給設定文件所在的 git repo：提交要存在、事實要有出處位置，那個提交裡出處檔案找得到引用文字，而且引用文字所在的那一段（前後以空行為界）含「作者定」。
+- `reject`：作者說這條不要。之後任何查詢都不回傳它，引用它的事實也整筆不呈現。
+- 定案過的要先重開才能退回，退回的要先重開才能定案。重開（程式裡是 `reopen`）回到定案前的等級，只給作者本機用，MCP 沒有這個工具。
+- 兩台裝置一台定案、一台更正同一條事實時，後到者擱置成待決衝突：更正等級低於定案是 `canon_downgrade`，定案碰上已生效的更正是 `decide_on_corrected`；一台定案、一台退回是 `decide_reject`。
+- `list_review`（要帶 `audiences`）：`relayed` 轉述的定案、`proposedEndsHigher` 由 `proposed` 結束了 `source` 或 `decided` 的事件（新事實是 `proposed`，或失效沒有給 `by`）、`unrated` 等級是 `proposed` 的事實、`pendingConflicts` 待決衝突數、`repairs` 待修復數。只列看得到的。
+- 核心保證的是每一條 `decided` 都有可以回頭查核的確認來源。有終端機權限的 agent 仍可能偽造提交或終端輸入，核心擋不住。
 
 ### 網路：記自己做過、答應過的事
 
