@@ -40,6 +40,8 @@ const NOT_OWN = '從 MCP 匯入只能取代、更正、失效同一份檔案裡�
 
 // 取代的作品跟舊事實不同時的指引（跟 store.mjs 的 WORK_ADVICE 同一句）
 const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實';
+// 可見範圍標籤的格式（同 apply.mjs、network.mjs）
+const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isCode = (v) => typeof v === 'string' && v.startsWith('@');
 const filled = (v) => v != null && v !== '';
@@ -199,6 +201,11 @@ export function importStory(store, space, text, { label, author = false } = {}) 
           } else if (s.type === 'correct' && story && d.fact == null) d.canon ??= 'proposed';
         } else if (s.type === 'create_unit') {
           if (d.parent === undefined) d.parent = null;
+        } else if (s.type === 'invalidate' && d.audience !== undefined) {
+          // 這次根據的資訊範圍（同 Store.invalidate 的 audience 參數）：只用來做根據範圍檢查，不寫進操作
+          if (typeof d.audience !== 'string' || !AUDIENCE_RE.test(d.audience)) throw new LineError(`未知的可見範圍：${d.audience}`);
+          s.basis = d.audience;
+          delete d.audience;
         }
       } catch (e) {
         if (!(e instanceof LineError)) throw e;
@@ -338,7 +345,7 @@ function fillGens(store, sp, subs, batchId) {
     if (aud.startsWith('person:') && old.audience.startsWith('person:')) throw new LineError(`不能用另一人的私下資訊改動這條事實：${old.id}（${old.audience}）`);
     throw new LineError(`不能用較私下的資訊改動較公開的事實：${old.id}（${old.audience}）`);
   };
-  const check = ({ type, data: d }) => {
+  const check = ({ type, data: d, basis }) => {
     if (type === 'remember') {
       checkEp(d);
       if (story && Array.isArray(d.supersedes) && d.supersedes.length) {
@@ -353,7 +360,10 @@ function fillGens(store, sp, subs, batchId) {
         }
       }
     } else if (type === 'supersede') {
+      checkWidth(d.fact?.audience, oldFact(d.oldFactId)); // 第二輪補充：同 Store.supersede 的 checkWidth（作者入口也做）
       checkEp(d.fact);
+    } else if (type === 'invalidate') {
+      checkWidth(basis ?? 'public', oldFact(d.factId)); // 同 Store.invalidate：沒給根據範圍就是 public
     } else if (type === 'correct') {
       const old = oldFact(d.oldFactId);
       checkWidth(d.audience, old);
