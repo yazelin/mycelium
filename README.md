@@ -97,6 +97,7 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 | `check-sources --space <id> --root <目錄>` | 作者本機的全量檢查（不分可見範圍）：小說空間裡帶出處的事實，原文還在不在 `<目錄>` 底下的 `.md` 檔。每筆一行 `<state>\t<factId>\t<path>:<line>`（`missing` 只印原本的檔案），有任何一筆不是 `match` 就以狀態碼 1 結束 |
 | `decide --space <id> --fact <事實 id>` | 作者在終端機定案一條事實：印出事實內容，輸入 `yes` 才寫入。沒有互動式終端機（管線、背景程式、agent 呼叫）一律拒絕 |
 | `review --space <id> --blocked <事實 id>` | 作者本機看一條事實為什麼不能退回或定案（不分可見範圍）：第一行 `fact` 是目前的等級與狀態，其後每筆一行，`supersede`／`end` 是它帶來的取代、結束（擋住退回），`correct` 是對它的更正（擋住定案） |
+| `import --space <id> --file <路徑>` | 作者本機整批匯入一份 JSONL（格式見「匯入」）：一筆批次，任何一行有錯就整批不寫。成功印 `已匯入 N 筆，略過 N 筆，待定案 N 筆`，其後每筆待定案一行 `待定案：<事實 id>`；失敗把逐行錯誤（`第 n 行：…`）寫到標準錯誤，狀態碼 1。可以取代、更正、失效既有的事實（MCP 的 `import_story` 不行） |
 
 `sync` 預設只推到 private repo：遠端不是 private 就拒絕推送，因為操作紀錄裡可能有私下得知的事。這個檢查只認得 GitHub 遠端，要先用 `gh auth login` 登入；其他主機一律拒絕。確定要推到公開 repo 或非 GitHub 主機時，加 `--allow-public`。
 
@@ -183,7 +184,7 @@ npx github:yazelin/mycelium sync
 
 ### 批次寫入
 
-- 一批子操作寫成操作檔裡的一行（操作類型 `batch`，格式版本 4），整批套用。程式裡的入口是 `Store.emitBatch(space, subs, { label, id })`，`import_story` 之後會用它；目前沒有對應的 MCP 工具。
+- 一批子操作寫成操作檔裡的一行（操作類型 `batch`，格式版本 4），整批套用。程式裡的入口是 `Store.emitBatch(space, subs, { label, id })`；給 agent 與作者用的是下一節的匯入（MCP 工具 `import_story`、命令列 `import`），它們會補上建立身分等欄位再交給 `emitBatch`。
 - 寫入前依序試跑每一筆子操作，任何一筆不合法、或寫進去會被擱置成待決衝突，整批不寫，錯誤訊息是「第 N 筆：…」。子操作可以明寫格式版本 `v`：要是 1 到 4 的整數，不能低於內容需要的版本，版本 1 不能帶建立身分欄位。批內只能引用批外已有的紀錄，或同一批前面建立的紀錄；引用後面才建立的會被拒絕。一批超過 50 MB 或超過 999999 筆也會被拒絕，請分卷匯入；同步進來的批次超過筆數上限，整批略過並警告；但格式版本或子操作看不懂時，不論筆數一律先停下等升級。
 - 同步進來的批次：某筆子操作看不懂（格式版本太新、類型不認得），整批停下等升級；資料有誤，整批略過並警告；因為並行被擱置，只擱置那一筆，同一批後面引用到它建立的紀錄的子操作一併擱置（`batch_dependent`），其餘照常。它引用的同批被擱置的子操作全部生效之前，對 `batch_dependent` 選改採後到者會維持待決。時間點的 id 只在一個空間裡唯一，不同空間的同名時間點不算依賴。分卷匯入也一樣：章節清單（`setChapters`、帶清單的 `createSpace`）被擱置或決定不採用後，清單裡新增的、前後相鄰點跟現在不同的、或先後跟現在相反的時間點都算「有寫入沒生效」（寧可多擱置：例如另一台在開頭插了 y、這台的清單把 y 放最後，原有的點也全部算在內，之後引用它們會擱置到作者處理那筆清單衝突；選保留先到者後，那筆清單不再擋得掉，要讓個別的引用生效就對那筆引用的擱置選改採後到者），之後的批次或單筆操作引用這些點（插在它後面、把紀錄或事實記在這個點上）會跟著擱置成 `time_point_ref_held`，不會接到另一台放在別處的同名點；沒帶世代資訊的舊格式紀錄、事實、失效也一樣保守擱置，沒有任何衝突時照舊寫入。
 - 子操作排在批次之後、依序號排列，同一批裡後寫的欄位蓋過先寫的。寫到一半當機：操作檔沒有那一行，就等於沒發生；有完整的一行，重開時整批補套；只有半行，重開時略過，下一次寫入把它截掉。
@@ -199,6 +200,31 @@ npx github:yazelin/mycelium sync
   - 選保留先到者後，對每一筆被擋下的引用選改採後到者，表示「就用目前這個點」，那筆會照目前的清單生效。這個決議會跟著同步，任何一台重建的結果都一樣。
   - 清單衝突還在待決時，新的寫入如果會引用這些點，作者入口會直接拒絕（寫入前試跑會被擱置）。先處理清單衝突再寫。
 - **不會發生的情況**：只有一台裝置在寫，或各台寫的是不同的空間。
+
+### 匯入（`import_story`）
+
+一份 JSONL 整批匯入成一筆批次（上一節），任何一行有錯就整批不寫，錯誤逐行列出 `第 n 行：…`。MCP 工具是 `import_story { space, text, label }`，命令列是 `mycelium import --space <id> --file <路徑>`，程式裡是 `core/import.mjs` 的 `importStory(store, space, text, { label, author })`（只解析不寫入用 `parseStory(text)`）。範例檔在 `tests/core/fixtures/story-demo.jsonl`（甲、乙、丙、丁的虛構小故事）。
+
+- **每行**：`{ "type": <操作類型>, "data": <該操作的 data>, "authorDecided"?: true }`。空行與 `#` 開頭的行略過。類型只收：`insert_time_point`、`update_time_point`、`create_unit`、`update_unit`、`create_entity`、`add_alias`、`log_episode`、`remember`、`supersede`、`correct`、`invalidate`。
+- **區域代號**：`@` 開頭的字串。寫在該行自己建立的紀錄的 id（`entityId`、`unitId`、`factId`、`aliasId`、`episodeId`，`supersede`／`correct` 的 `fact.factId`）是定義，換成新的 id；寫在其他欄位是引用，要在前面的行定義過（同一行不算）。同一個代號只能定義一次。文字欄位（`name`、`summary`、`title`、`label`、`alias`、`body`、`predicate`、`objectText`、`reason`、`quote`、`locator`、`path`、`source`、`object.text`）裡的 `@` 照原樣保存。定義欄位省略時自動給新 id。
+- **匯入器補的欄位**：建立身分（名稱以 `Gen` 結尾的欄位）跟單筆寫入一樣由匯入器補，檔案裡不能給；小說空間的等級沒給是 `proposed`；取代、更正的新事實沒給作品時沿用舊事實的；敘事單位沒給排序鍵時排在同一層最後；主詞可以寫 `subject: { kind, id }`，客體可以寫 `objectText` 等舊欄位或 `object`，匯入器換成各空間寫入時的形狀。
+- **不能直接定案**：`canon: "decided"` 被拒（`匯入不能直接定案，請標 authorDecided`）。作者定的事實標 `authorDecided: true`，照它的等級（`source` 或 `proposed`）寫入，回傳的 `pendingDecide` 列出這些事實，作者再用 `decide` 定案。
+- **重複匯入**：帶 `sourceRef` 的 `remember`，空間裡已有出處的 `path`、`quote_hash` 相同，而且主體、謂語、客體、可見範圍都相同的事實，這一行略過（`skipped` 加一），後面的行引用它的代號就對到既有的那條。只比同一個可見範圍的事實。全部略過時不寫批次，`batchId` 是 `null`。
+- **作品**：小說空間裡沒有任何作品、檔案裡也沒有時，最前面自動補一部（標題取空間名稱）。社交空間不補。
+- **既有的事實**：MCP 的 `import_story` 只能取代、更正、失效同一份檔案裡新建的事實（`remember` 的 `supersedes` 也一樣），既有的事實請用 `supersede`、`correct`、`invalidate` 工具，它們寫入前會檢查可見範圍與變寬；違反的那一行回固定文字，不帶 id。作者在本機用命令列 `import` 沒有這項限制。
+- **限制**：重複匯入只對帶出處的 `remember` 略過；時間點、敘事單位、人物、別名、紀錄、取代、更正、失效每次都照寫（同名時間點、重複取代會被拒絕，人物會多一筆），要重匯的檔案請只放事實，其餘用 Store 或工具先建好。一批超過 50 MB 或 999999 筆會被拒絕，請分卷匯入。
+
+從作者的 Markdown 設定轉成 JSONL 由 agent 負責，核心只收 JSONL。檢查清單（設計第七節）：
+
+- 每條事實必須帶 `source_ref`（含雜湊與指紋）。
+- 信念一律拆成信念紀錄加被引用的事實或 `claim`；錯誤的內容用 `claim`，並用 `contradicts` 指向它否定的事實。
+- 命題拆細：一句話裡有「發生了某事」與「是誰做的」，拆成兩條（5.4「只知道一半」）。
+- 組織知道不等於成員知道，成員個別知道的要各記一條。
+- 記錄誤解的原始紀錄摘要寫成帶主體的句子。
+- 不確定角色知不知道的，不寫 `unaware`，留白（查詢會回「未記錄」）。
+- 世界後來變了用 `supersede` 或 `invalidate`；設定寫錯了用 `correct`。
+
+（`source_ref` 在 JSONL 裡寫成 `sourceRef`，用 `makeSourceRef` 產生。信念、`claim`、`contradicts`、`unaware` 是之後的步驟才有的種類，這一步的匯入還不收。）匯入後跑一次對照：抽樣把事實還原成句子，跟原文並排給作者看。記下需要人工修正的筆數。
 
 ### 網路：記自己做過、答應過的事
 
