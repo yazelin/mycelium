@@ -449,6 +449,22 @@ npm run test:skill # agent skill 的腳本測試（不需要瀏覽器）
 
 沒有 build 步驟，改完存檔重整就看得到。
 
+### 公開內容檢查
+
+測試、夾具、示範資料只用甲、乙、丙、丁那一套虛構故事。`npm run check:content` 掃所有被 git 追蹤的檔案，兩條規則：
+
+- `long-prose`：`core/`、`scripts/`、`tests/`、`bin/` 底下（`tests/core/fixtures/` 除外）同一行出現連續 80 個以上的中日韓文字與全形標點。
+- `private-term`：任何檔案出現私人詞。清單放在 repo 外面，用環境變數 `MYCELIUM_PRIVATE_TERMS` 指向它（一行一個詞，空行與 `#` 開頭的行略過）；沒設就跳過這條。
+
+有違規會逐筆列出並以狀態碼 1 結束，同時印出每一行的 `<路徑>:<雜湊>`。確定是程式需要的中文（錯誤訊息、工具說明）才把那一筆加進 `scripts/content-allowlist.txt`；該行一改，雜湊就不同，要重新確認。CI 在記憶核心測試之前跑這一步。
+
+提交前自動跑，在 `.git/hooks/pre-commit` 寫：
+
+```bash
+#!/bin/sh
+MYCELIUM_PRIVATE_TERMS="$HOME/.config/mycelium/private-terms.txt" npm run -s check:content
+```
+
 設計文件：[`docs/superpowers/specs/2026-07-22-mycelium-design.md`](docs/superpowers/specs/2026-07-22-mycelium-design.md)
 ——最後一段記錄了「網頁是主介面」這個原始前提怎麼被實際使用推翻。
 

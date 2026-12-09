@@ -7,7 +7,8 @@
     "test": "playwright test",
     "test:skill": "node --test skills/mycelium/tests/*.test.mjs",
     "serve": "python3 -m http.server 8919",
-    "test:core": "node --import ./tests/core/helpers/op-check-hook.mjs --test \"tests/core/*.test.mjs\""
+    "test:core": "node --import ./tests/core/helpers/op-check-hook.mjs --test \"tests/core/*.test.mjs\"",
+    "check:content": "node scripts/check-public-content.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.54.1"
