@@ -190,11 +190,16 @@ function sameIdV1(db, op, table, id, kind, noun) {
 //   點不在清單 → episode_time_missing；被移動過、移除後同 id 重新插入、沒帶節點 → episode_time_moved（改採後到者時放行）。
 //   同一個 id 已經有紀錄 → episode_clash（不比內容，只能保留先到者）。
 // 紀錄被擱置時，用 sourceEpisode 引用它的事實連鎖擱置（registry.mjs 的 HELD_TARGET、heldWrite）。
-// 版本 1 的時間欄位（沒帶世代資訊）指向移除後重插過的時間點：擱置（第四輪 I3，見 timepoints.mjs 的 reinsertWhy）
+// 版本 1 的時間欄位（沒帶世代資訊）指向移除後重插過的時間點：擱置（第四輪 I3，見 timepoints.mjs 的 reinsertWhy）；
+// 指向有寫入被擱置或不採用的時間點：也擱置（Task 11 第五輪 I2）
 function v1ReinsertWhy(db, op, opts, pairs) {
   const sp = db.prepare('SELECT * FROM spaces WHERE id IS ?').get(nul(op.space));
   if (sp?.time_axis !== 'chapter') return null;
   for (const [t, what] of pairs) {
+    // 第五輪 I2：這個點有一筆寫入正被擱置或已決定不採用（例如兩台各插了同 id、位置不同的點，或清單被擱置），
+    // 版本 1 不帶世代資訊，認不出寫的人指的是哪一個點，保守擱置。沒有任何擱置寫入時照舊（舊操作的重播結果不變）；改採後到者時放行。
+    const held = opts.retry || t == null || t === '' ? null : heldWrite(db, sp.id, 'time_point', t);
+    if (held) return ['time_point_ref_held', held, `${what} ${t} 有一筆寫入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
     const why = reinsertWhy(db, sp, t, op, opts, what);
     if (why) return why;
   }
