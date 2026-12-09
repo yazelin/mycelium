@@ -165,6 +165,10 @@ export function correctionOverride(db, oldFactId, scopeWork, newWork) {
 function shown(store, f, isVisible) {
   return live(f) && isVisible(f) && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
 }
+// 第三輪 C2：輸出裡指向別條事實的欄位，目標要整筆看得到才帶 id：生效、可見範圍、客體引用鏈逐層看得到（同 renderObject）。
+function wholeSeen(store, g, isVisible) {
+  return live(g) && isVisible(g) && (!g.object_fact || renderObject(store, g, isVisible).ok);
+}
 // 待審閱的標記只追三層客體鏈（計畫 Task 8「7b 之後的更新」第 6 點）
 const REVIEW_DEPTH = 3;
 
@@ -205,15 +209,15 @@ function cleanFact(store, f, isVisible) {
   const out = { ...f };
   if (out.superseded_by) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.superseded_by);
-    if (!g || !shown(store, g, isVisible)) out.superseded_by = null;
+    if (!g || !shown(store, g, isVisible) || !wholeSeen(store, g, isVisible)) out.superseded_by = null;
   }
   if (out.source_episode) {
     const ep = get(store, 'SELECT audience FROM episodes WHERE id = ?', out.source_episode);
     if (!ep || !isVisible(ep)) out.source_episode = null;
   }
   if (out.object_fact) {
-    const g = get(store, 'SELECT audience, status FROM facts WHERE id = ?', out.object_fact);
-    if (!g || !live(g) || !isVisible(g)) {
+    const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.object_fact);
+    if (!g || !wholeSeen(store, g, isVisible)) {
       out.object_fact = null;
       if (out.object_ref === f.object_fact) out.object_ref = null;
     }
@@ -525,12 +529,12 @@ export function listEvents(store, space, factId, { audiences } = {}) {
   spaceRow(store, space);
   const isVisible = visibility(store, audiences, 'listEvents');
   const f = typeof factId === 'string' ? get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', factId, space) : null;
-  if (!f || !live(f) || !isVisible(f)) return [];
+  if (!f || !wholeSeen(store, f, isVisible)) return [];
   return all(store, 'SELECT * FROM fact_events WHERE space = ? AND fact_id = ? ORDER BY hlc, id', space, f.id).map((e) => {
     const out = { eventId: e.id, kind: e.kind, at: e.at, byFact: e.by_fact, work: e.work, status: e.status, opId: e.op_id };
     if (e.by_fact != null) {
-      const g = get(store, 'SELECT audience, status FROM facts WHERE id = ? AND space = ?', e.by_fact, space);
-      if (!g || !live(g) || !isVisible(g)) { out.byFact = null; out.hidden = true; }
+      const g = get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', e.by_fact, space);
+      if (!g || !wholeSeen(store, g, isVisible)) { out.byFact = null; out.hidden = true; }
     }
     return out;
   });
@@ -623,8 +627,8 @@ function docFacts(store, isVisible, rows) {
     const out = cleanFact(store, f, isVisible);
     if (out.corrected_by != null && out.corrected_by !== '') {
       const e = get(store, "SELECT by_fact FROM fact_events WHERE op_id = ? AND kind = 'correct' AND fact_id = ?", out.corrected_by, f.id);
-      const g = e?.by_fact != null ? get(store, 'SELECT audience, status FROM facts WHERE id = ?', e.by_fact) : null;
-      if (!e || (e.by_fact != null && (!g || !live(g) || !isVisible(g)))) out.corrected_by = null;
+      const g = e?.by_fact != null ? get(store, 'SELECT * FROM facts WHERE id = ?', e.by_fact) : null;
+      if (!e || (e.by_fact != null && (!g || !wholeSeen(store, g, isVisible)))) out.corrected_by = null;
     }
     return out;
   });
