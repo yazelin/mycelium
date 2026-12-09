@@ -7,7 +7,7 @@ import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpEr
 import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
-import { attachQueries, outOfScope, corrected, correctionOverride } from './query.mjs';
+import { attachQueries, outOfScope, corrected, correctionOverride, objectChainSeen } from './query.mjs';
 import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
@@ -1052,12 +1052,14 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       // Task 8：不含已被更正的；帶作品時不含範圍外的（作品鏈之外的事實、在作品鏈內被更正的）
       const sc = work != null ? { chain: new Set(workChain(db, work)) } : { chain: null };
       const sameKindActive = all_(
-        `SELECT id, subject_id, predicate, object_entity, object_text, object_fact, object_ref, audience, work, corrected_by FROM facts
+        `SELECT id, space, subject_id, predicate, object_entity, object_text, object_fact, object_ref, object_kind, audience, work, corrected_by FROM facts
          WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ? AND status = 'active'
            AND corrected_by IS NULL AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
         space, predicate ?? null, subjKind, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)
         .filter((f) => !outOfScope(f, sc) && !corrected(db, f, sc))
+        // 最終審查 I2：客體鏈逐層檢查（跟一般查詢相同），引用看不到或已退回、擱置的事實的整條不列
+        .filter((f) => objectChainSeen(store, f, ['public', audience], sc))
         .filter((f) => !(supersedes ?? []).includes(f.id))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
           object: f.object_entity ?? f.object_text ?? f.object_fact ?? f.object_ref ?? null }));
