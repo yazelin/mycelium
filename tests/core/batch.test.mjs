@@ -10,6 +10,7 @@ import { RESOLVERS, opVersion } from '../../core/registry.mjs';
 import { producedIds, referencedIds, OPREFS } from '../../core/oprefs.mjs';
 import { ulid } from '../../core/ids.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
+import { listConflicts } from '../../core/query.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
 
 const batch = (subs, k, dev = 'A') => mkOp('batch', { label: '測試', ops: subs }, k, { dev, v: 4 });
@@ -121,6 +122,27 @@ test('子操作被決定不採用（keep_first）跨重建有效：之後更早�
   // 對照：沒有 keep_first 時同一組操作，x 照 B 的位置生效
   const c = assertThreeWay([...baseOps(), tpA, rm, depBatch()]);
   assert.ok(c.time_points.some((p) => p.id === 'x' && !p.vacated && p.after_id === 't5'));
+});
+
+function storeWithOps(ops) {
+  const root = mkTmp('batch-ops-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return openStore(cfg);
+}
+
+test('listConflicts：非作者範圍看到的 batch_dependent 說明是「同批依賴」，不帶操作 id', () => {
+  const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'proposed' }, 7, { v: 4 });
+  const b = batch([{ type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'invalidate', data: { factId: 'f0', at: 'x' }, v: 2 }], 20, 'B');
+  // 另有一條私下的事實：public 不是全部範圍（全部範圍等於作者本人，看得到完整說明）
+  const f9 = mkOp('remember', { factId: 'f9', subjectId: 'e2', predicate: '住在', object: { kind: 'text', text: '城外' }, audience: 'person:e2', canon: 'proposed' }, 8, { v: 4 });
+  const s = storeWithOps([...baseOps(), f0, f9, tpA, b]);
+  const dep = listConflicts(s, 's1', { audiences: ['public'] }).find((c) => c.kind === 'batch_dependent');
+  assert.deepEqual(dep, { kind: 'batch_dependent', status: 'pending', resolution: null, facts: ['f0'], hiddenFacts: 0,
+    detail: '這筆同批依賴衝突（batch_dependent）還在待決定；看得到的相關事實：f0。完整說明只有作者本人看得到' });
+  s.close();
 });
 
 test('batch_dependent 登記了專屬的 RESOLVERS', () => {

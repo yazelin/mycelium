@@ -595,7 +595,7 @@ export function fullScope(store, audiences) {
 //   其他呼叫者：不回說明自由文字、against、衝突／操作／事件 id、hlc；只回種類、狀態、決議、看得到的相關事實、看不到的數量，
 //   以及由這些結構化欄位產生的固定樣板說明。至少一個相關事實看得到才列；沒有相關事實（例如時間點類）或全部看不到的不列。
 const KIND_LABEL = { double_supersede: '取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動',
-  decide_on_corrected: '定案的對象已被更正', decide_reject: '定案與退回互斥' };
+  decide_on_corrected: '定案的對象已被更正', decide_reject: '定案與退回互斥', batch_dependent: '同批依賴' };
 const REVIEW_KINDS = new Set(['double_correct', 'canon_downgrade']);
 export function listConflicts(store, space, { status, audiences } = {}) {
   if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
