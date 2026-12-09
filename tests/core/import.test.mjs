@@ -389,3 +389,26 @@ test('第二輪 M3：correct 的新事實沿用舊事實的主詞、謂詞、客
   assert.equal(batches(s).length, n);
   s.close();
 });
+
+test('第二輪補充：supersede、invalidate 跟單筆寫入一樣做根據範圍檢查（作者入口也做）', () => {
+  const { s, 甲 } = seeded();
+  const pub = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't0', audience: 'public', author: '甲' }).factId;
+  const n = batches(s).length;
+  const sup = (aud) => ({ type: 'supersede', data: { oldFactId: pub, at: 't1', fact: { factId: '@新', subjectId: 甲, predicate: '住在', objectText: '山上', audience: aud } } });
+  assert.match(msgOf(() => importStory(s, 's1', L(sup('person:丙')), { author: true })), /^第 1 行：不能用較私下的資訊改動較公開的事實/);
+  const inv = (extra = {}) => ({ type: 'invalidate', data: { factId: pub, at: 't2', ...extra } });
+  assert.match(msgOf(() => importStory(s, 's1', L(inv({ audience: 'person:丙' })), { author: true })), /^第 1 行：不能用較私下的資訊改動較公開的事實/);
+  assert.match(msgOf(() => importStory(s, 's1', L(inv({ audience: '亂寫' })), { author: true })), /^第 1 行：未知的可見範圍/);
+  assert.equal(batches(s).length, n);
+  // 私下的舊事實：另一人的私下資訊也不行
+  const priv = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'person:乙', author: '甲' }).factId;
+  assert.match(msgOf(() => importStory(s, 's1', L({ type: 'invalidate', data: { factId: priv, at: 't2', audience: 'person:丙' } }), { author: true })),
+    /^第 1 行：不能用另一人的私下資訊改動這條事實/);
+  // 同一個範圍或公開：可以；invalidate 的 audience 只用來檢查，不寫進操作（跟 Store 一樣）
+  importStory(s, 's1', L({ type: 'invalidate', data: { factId: priv, at: 't2', audience: 'person:乙' } }), { author: true });
+  const last = batches(s).at(-1).data.ops.find((x) => x.type === 'invalidate'); // 前面可能有自動補的作品
+  assert.ok(last);
+  assert.equal(last.data.audience, undefined);
+  assert.equal(importStory(s, 's1', L(sup('public')), { author: true }).written, 1);
+  s.close();
+});
