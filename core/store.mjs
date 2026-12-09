@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION, MAX_BATCH_OPS, checkBatchCount } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION, checkBatchCount } from './apply.mjs';
 import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
@@ -29,9 +29,26 @@ export function isValidOp(op) {
   return op !== null && typeof op === 'object' && !Array.isArray(op)
     && typeof op.id === 'string' && op.id !== ''
     && typeof op.hlc === 'string' && /^\d{13}-\d{4}-.+$/.test(op.hlc)
-    && typeof op.type === 'string'
-    // 第三輪 I1：批次的子操作超過筆數上限（序號會超過六位、排序錯亂）就整筆不收
-    && !(op.type === 'batch' && Array.isArray(op.data?.ops) && op.data.ops.length > MAX_BATCH_OPS);
+    && typeof op.type === 'string';
+}
+
+// 本版的資料限制（第四輪 I1：跟上面的最低外層格式分開）。相容性檢查（assertAllSupported）之後才看：
+// 看不懂的操作一律先停下，看得懂但超過本版限制的才當資料不合法略過。回傳理由，沒問題回 null。
+export function dataLimitWhy(op) {
+  if (op?.type === 'batch' && Array.isArray(op.data?.ops)) {
+    try { checkBatchCount(op.data.ops.length); } catch (e) { return e.message; }
+  }
+  return null;
+}
+
+// 濾掉超過本版資料限制的操作並逐筆警告。不記成已處理：程式放寬限制之後，這些操作會被當成缺的補回來。
+function withinLimits(ops) {
+  return ops.filter((op) => {
+    const why = dataLimitWhy(op);
+    if (why == null) return true;
+    console.warn(`略過超過本版資料限制的操作：${op.id}（${why}）`);
+    return false;
+  });
 }
 
 // 濾掉格式不合的操作並逐筆警告。
@@ -57,14 +74,14 @@ export function assertAllSupported(ops) {
     }
   }
   if (first) throw first.e;
+  return ops;
 }
 
 // 清空所有由操作衍生的資料表後，依 (hlc, dev, id) 排序重播全部操作。
 // vectors 不是操作衍生的（由嵌入流程另外寫入），保留不動。
 // 整個清空＋重播包在一個交易（SAVEPOINT，可巢狀在外層交易裡）；失敗就回滾，舊資料保留。
 export function rebuildAll(db, ops) {
-  const valid = ops.filter(isValidOp);
-  assertAllSupported(valid);
+  const valid = withinLimits(assertAllSupported(ops.filter(isValidOp)));
   valid.sort(compareOps);
   db.exec('SAVEPOINT rebuild_all');
   try {
@@ -109,8 +126,7 @@ export function catchUp({ db, oplog, hlc }) {
   // 獨立呼叫也要自己檢查：庫比程式新就不補套、不重建
   const dbVer = db.prepare('PRAGMA user_version').get().user_version;
   if (dbVer > SCHEMA_VERSION) throw new NewerDbError(dbVer, SCHEMA_VERSION, db.location?.() ?? '(資料庫)');
-  const all = validOps(oplog.readAll());
-  assertAllSupported(all);
+  const all = withinLimits(assertAllSupported(validOps(oplog.readAll())));
   for (const op of all) hlc.observe(op.hlc);
   const appliedIds = new Set(db.prepare('SELECT op_id FROM applied').all().map((r) => r.op_id));
   // 資料庫裡有主本沒有的已套用操作（例如搭配了別的 ops 目錄）：資料庫不可信，整個重建

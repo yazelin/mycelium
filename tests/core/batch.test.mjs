@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
 import { applyOp, UnsupportedOpError, HANDLERS, expandSub, compareOps, declinedOps, MAX_BATCH_OPS, BATCH_SEQ_DIGITS, checkBatchCount } from '../../core/apply.mjs';
-import { openStore, rebuildAll, catchUp, isValidOp, MAX_BATCH_BYTES } from '../../core/store.mjs';
+import { openStore, rebuildAll, catchUp, isValidOp, dataLimitWhy, MAX_BATCH_BYTES } from '../../core/store.mjs';
 import { RESOLVERS, opVersion } from '../../core/registry.mjs';
 import { producedIds, referencedIds, OPREFS } from '../../core/oprefs.mjs';
 import { ulid } from '../../core/ids.mjs';
@@ -509,8 +509,10 @@ test('第三輪 I1：超過筆數上限——emitBatch 拒絕（不寫）、同�
   assert.equal(lines(cfg).length, before);
   s.close();
   const b = batch(many, 10);
-  assert.equal(isValidOp(b), false);
-  assert.equal(isValidOp(batch([ent('n1', '甲')], 10)), true);
+  // 第四輪 I1：外層格式照收（isValidOp），本版資料限制另外判（dataLimitWhy），相容性檢查之後才看
+  assert.equal(isValidOp(b), true);
+  assert.equal(dataLimitWhy(b), '批次超過 999999 筆，請分卷匯入');
+  assert.equal(dataLimitWhy(batch([ent('n1', '甲')], 10)), null);
   const db = openDb(':memory:'); for (const o of baseOps()) applyOp(db, o);
   assert.throws(() => applyOp(db, b), (e) => !(e instanceof UnsupportedOpError) && e.message === '批次超過 999999 筆，請分卷匯入');
   assert.equal(db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get(), undefined);
@@ -543,4 +545,85 @@ test('第三輪 M1：keep_first 跟批次同一個 hlc、靠 id 排在批次之�
   const early = { ...kf, id: 'op-A-0019' };
   assert.ok(compareOps(early, b) < 0);
   assert.deepEqual([...declinedOps([b, early])], []);
+});
+
+// ---- 第四輪（codex 第三次審查 rev11c）----
+const later = () => mkOp('create_entity', { entityId: 'late', type: 'person', name: '乙' }, 30);
+// 超量又看不懂：外層 v99、子操作 v99、子操作類型不認得。三個入口（重建、補套、開啟）都要停（跟直接套用一致），不能略過後繼續
+const overBad = () => {
+  const outer = mkOp('batch', { label: 'x', ops: new Array(1000000).fill(ent('n1', '甲')) }, 20, { v: 99 });
+  const subV = new Array(1000000).fill(ent('n1', '甲')); subV[7] = { type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙' } };
+  const subT = new Array(1000000).fill(ent('n1', '甲')); subT[7] = { type: 'nope', data: {} };
+  return [['外層版本', outer], ['子操作版本', batch(subV, 20)], ['子操作類型', batch(subT, 20)]];
+};
+function openWith(ops) {
+  const root = mkTmp('batch-open-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return () => openStore(cfg);
+}
+
+test('第四輪 I1：超量而且看不懂的批次——重建、補套、開啟一律停下（UnsupportedOpError），後面的操作沒套', () => {
+  for (const [what, b] of overBad()) {
+    assert.throws(() => applyOp(openDb(':memory:'), b), UnsupportedOpError, `${what}：直接套用`);
+    const db = openDb(':memory:');
+    assert.throws(() => rebuildAll(db, [...baseOps(), b, later()]), UnsupportedOpError, `${what}：重建`);
+    assert.equal(db.prepare("SELECT 1 FROM entities WHERE id = 'late'").get(), undefined);
+    rebuildAll(db, baseOps());
+    assert.throws(() => catchUp({ db, oplog: { readAll: () => [...baseOps(), b, later()] }, hlc: { observe() {} } }), UnsupportedOpError, `${what}：補套`);
+    assert.equal(db.prepare("SELECT 1 FROM entities WHERE id = 'late'").get(), undefined);
+    db.close();
+    assert.throws(openWith([...baseOps(), b, later()]), UnsupportedOpError, `${what}：開啟`);
+  }
+});
+
+test('第四輪 I1：超量但看得懂的批次——三個入口都略過並警告（不記成已處理），後面的操作照套', (t) => {
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const b = batch(new Array(1000000).fill(ent('n1', '甲')), 20);
+  const db = openDb(':memory:');
+  rebuildAll(db, [...baseOps(), b, later()]);
+  const seen = (x) => [x.prepare("SELECT 1 AS v FROM entities WHERE id = 'late'").get()?.v, x.prepare("SELECT 1 AS v FROM entities WHERE id = 'n1'").get()?.v,
+    x.prepare('SELECT 1 AS v FROM applied WHERE op_id = ?').get(b.id)?.v];
+  assert.deepEqual(seen(db), [1, undefined, undefined], '重建');
+  rebuildAll(db, baseOps());
+  catchUp({ db, oplog: { readAll: () => [...baseOps(), b, later()] }, hlc: { observe() {} } });
+  assert.deepEqual(seen(db), [1, undefined, undefined], '補套');
+  db.close();
+  const s = openWith([...baseOps(), b, later()])();
+  assert.deepEqual(seen(s.db), [1, undefined, undefined], '開啟');
+  s.close();
+  assert.ok(warns.filter((m) => m.includes(b.id) && m.includes('批次超過 999999 筆')).length >= 3, warns.join('\n'));
+});
+
+// 批內第一筆 create_space 重送整份清單：少了另一台插入的 x、多了 y → 清單部分擱置成 time_list_overwrite；第二筆在 y 寫紀錄 → batch_dependent
+const csBatch = () => batch([
+  { type: 'create_space', v: 2, data: { name: '新名字', kind: 'story', timeAxis: 'chapter', chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] } },
+  { type: 'log_episode', data: { episodeId: 'p', at: 'y', source: 's', audience: 'public', body: '丙到了' } },
+], 20, 'B');
+const chaptersOf = (d) => JSON.parse(d.spaces.find((x) => x.id === 's1').chapters_json);
+
+test('第四輪 I2：批內 create_space 的清單被保留先到者，之後較早的移除晚到：清單仍不採用、依賴者維持擱置；名稱照寫', () => {
+  const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+  assert.deepEqual([...declinedOps([csBatch(), kf])], ['op-B-0020:0']);
+  const d = assertThreeWay([...baseOps(), tpA, rmX(), csBatch(), kf], { late: [rmX().id] });
+  assert.deepEqual(chaptersOf(d), Array.from({ length: 11 }, (_, i) => `t${i}`));
+  assert.deepEqual(d.episodes, []);
+  assert.equal(d.spaces.find((x) => x.id === 's1').name, '新名字');
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [['op-B-0020:0', 'declined', 'resolved'], ['op-B-0020:1', 'batch_dependent', 'pending']]);
+  assertEveryArrival([...baseOps(), tpA], [rmX(), csBatch(), kf]);
+  // 決議本身晚到
+  assertThreeWay([...baseOps(), tpA, csBatch(), kf], { late: [kf.id] });
+});
+
+test('第四輪 I2：單筆 create_space 的清單被保留先到者也一樣（不採用跨重建有效，名稱照寫）', () => {
+  const cs = mkOp('create_space', { name: '新名字', kind: 'story', timeAxis: 'chapter', chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] }, 20, { dev: 'B', v: 2 });
+  const kf = mkOp('resolve_conflict', { conflictId: cs.id, choice: 'keep_first' }, 30, { v: 2 });
+  assert.deepEqual([...declinedOps([cs, kf])], [cs.id]);
+  const d = assertThreeWay([...baseOps(), tpA, rmX(), cs, kf], { late: [rmX().id] });
+  assert.deepEqual(chaptersOf(d), Array.from({ length: 11 }, (_, i) => `t${i}`));
+  assert.equal(d.spaces.find((x) => x.id === 's1').name, '新名字');
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [[cs.id, 'declined', 'resolved']]);
+  assertEveryArrival([...baseOps(), tpA], [rmX(), cs, kf]);
 });
