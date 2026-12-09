@@ -872,7 +872,7 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
 - Produces（`bin/mycelium.mjs`）：`mycelium check-sources --space <id> --root <目錄>`，每筆一行 `<state>\t<factId>\t<path>:<line>`，有任何一筆不是 `match` 就以狀態碼 1 結束。
 - Produces（`core/mcp.mjs`）：`mark_doc_synced`、`list_repairs`、`check_sources`。
 
-- [ ] **Step 1：寫失敗的測試**
+- [x] **Step 1：寫失敗的測試**
 
 ```js
 const DOC = ['# 人物', '', '甲住在城裡，每天清晨到河邊打水。', '', '乙是甲的鄰居，兩家只隔一道矮牆。', ''].join('\n');
@@ -897,11 +897,11 @@ test('docSync pending 出現在 listRepairs；markDocSynced 之後消失；三�
 test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束碼 1 且輸出含該事實 id', () => {});
 ```
 
-- [ ] **Step 2：跑、確認失敗**。預期 `Cannot find module '../../core/sources.mjs'`。
-- [ ] **Step 3：實作**。
-- [ ] **Step 4：跑全套**，通過。
-- [ ] **Step 5：負控制驗證**。把 `locate` 第 3 步拿掉，確認「四種類別」在 `rewritten` 那一行失敗。
-- [ ] **Step 6：Commit** `feat(core): 出處帶雜湊與指紋，check-sources 分四種類別`。
+- [x] **Step 2：跑、確認失敗**。預期 `Cannot find module '../../core/sources.mjs'`。
+- [x] **Step 3：實作**。
+- [x] **Step 4：跑全套**，通過。
+- [x] **Step 5：負控制驗證**。把 `locate` 第 3 步拿掉，確認「四種類別」在 `rewritten` 那一行失敗。
+- [x] **Step 6：Commit** `feat(core): 出處帶雜湊與指紋，check-sources 分四種類別`。
 
 ---
 
