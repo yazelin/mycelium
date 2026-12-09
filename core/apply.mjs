@@ -83,7 +83,8 @@ function createSpace(db, op, opts = {}) {
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind, time_axis = excluded.time_axis`)
       .run(nul(op.space), nul(d.name), nul(d.kind), nul(d.timeAxis));
   }
-  if (d.chapters != null) return applyList(db, op, d.chapters);
+  // declineList：作者對這筆的清單選了保留先到者（不採用），名稱等欄位照寫、清單不套（第四輪 I2）
+  if (d.chapters != null && !opts.declineList) return applyList(db, op, d.chapters);
   return undefined;
 }
 
@@ -1011,7 +1012,7 @@ export function assertSupported(op, where) {
 // 就算當初擋住它的條件消失了（例如引用種類後來登記了、更早的操作晚到讓衝突的對象換了），它也不會生效。
 // 對所有衝突種類一體適用。回傳操作紀錄裡被決定不採用的操作 id：有一筆 keep_first 的解決操作指著它、
 // 兩筆在同一個空間、解決操作排在它之後。只看操作紀錄本身，每台裝置算出來一樣。
-// create_space、resolve_conflict 不會被擱置，不在此列。
+// resolve_conflict 不會被擱置，不在此列。create_space 只有清單部分會被擱置，不採用的也只有清單（applyDeclined）。
 export function declinedOps(ops) {
   const byId = new Map();
   for (const op of ops) {
@@ -1026,7 +1027,8 @@ export function declinedOps(ops) {
   for (const r of ops) {
     if (r?.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;
     const x = byId.get(r.data.conflictId);
-    if (!x || x.type === 'create_space' || x.type === 'resolve_conflict') continue;
+    // resolve_conflict 不會被擱置。create_space 帶清單時清單部分會被擱置（time_list_overwrite），一樣能被永久不採用（第四輪 I2）
+    if (!x || x.type === 'resolve_conflict') continue;
     // 先後看整筆操作的全序：子操作比的是所屬批次（第三輪 M1）。子操作 hlc 帶的 #序號 只用來排同批內的欄位，
     // 拿它比會讓同 hlc、靠 id 排在批次之後的決議被誤判成排在子操作之前。
     if (nul(x.space) !== nul(r.space) || compareOps(typeof x.batch === 'string' ? byId.get(x.batch) ?? x : x, r) >= 0) continue;
@@ -1054,6 +1056,8 @@ function applyDeclined(db, op, handler, opts) {
   }
   db.exec('ROLLBACK TO declined_op');
   db.exec('RELEASE declined_op');
+  // create_space 被擱置的只有清單那部分：不採用的也只是清單，名稱、種類照寫（跟清單被擱置時一樣），空間照樣存在（第四輪 I2）
+  if (op.type === 'create_space') handler(db, op, { ...opts, declineList: true });
   return holdOp(db, op, DECLINED, null, '作者已經決定不採用這筆操作（保留先到者）；當初擋住它的理由現在不成立，但決議照舊有效');
 }
 

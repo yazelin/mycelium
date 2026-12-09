@@ -96,3 +96,24 @@ test('M1：上一版把同 hlc 的 keep_first 當成不算數的庫，升級重�
   assert.deepEqual(d.episodes, []);
   assert.equal(d.time_points.some((p) => p.id === 'x' && !p.vacated), false);
 });
+
+// 第四輪 I2：REPLAY_REV 24。上一版（23）的 declinedOps 排除 create_space：清單被保留先到者之後，較早的移除晚到、
+// 衝突理由消失，清單（多了 y）與依賴者 p 又生效。上一版留下的庫：y、p 都在、沒有衝突（決議找不到待決衝突、略過並記成已處理）。
+test('第四輪 I2：上一版讓被拒絕的 create_space 清單復活的庫，升級重開＝全新重建＝再次重開', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const rm = mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
+  const b = batch([
+    { type: 'create_space', v: 2, data: { name: '新名字', kind: 'story', timeAxis: 'chapter', chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] } },
+    { type: 'log_episode', data: { episodeId: 'p', at: 'y', source: 's', audience: 'public', body: '丙到了' } }], 20, 'B');
+  const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+  const cfg = cfgWith([...baseOps(), tpA, rm, b]);
+  openStore(cfg).close();
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(kf) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(kf.id, kf.hlc);
+  raw.prepare("UPDATE meta SET value = '23' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes, []);
+  assert.deepEqual(JSON.parse(d.spaces.find((x) => x.id === 's1').chapters_json), Array.from({ length: 11 }, (_, i) => `t${i}`));
+});
