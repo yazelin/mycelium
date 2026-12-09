@@ -220,9 +220,9 @@ test('emitBatch 的「第 i 筆」換算回原檔行號（含空行與註解行�
   assert.match(m, /^第 6 行：/);
   assert.doesNotMatch(m, /筆/);
   assert.equal(batches(s).length, 0);
-  // 套用層擋下的錯誤：訊息裡自動產生的 id 換回代號
+  // 套用層擋下的錯誤：訊息裡自動產生的 id 換回代號（作者入口；MCP 在前面就因為不是本檔新建的事實擋下）
   const m2 = msgOf(() => importStory(s, 's1', L({ type: 'create_entity', data: { entityId: '@甲', type: 'person', name: '甲' } },
-    { type: 'supersede', data: { oldFactId: '@甲', at: 't1', fact: { factId: '@f', subjectId: '@甲', predicate: 'p', objectText: 'x', audience: 'public' } } })));
+    { type: 'supersede', data: { oldFactId: '@甲', at: 't1', fact: { factId: '@f', subjectId: '@甲', predicate: 'p', objectText: 'x', audience: 'public' } } }), { author: true }));
   assert.match(m2, /^第 2 行：/);
   assert.match(m2, /@甲/);
   s.close();
@@ -283,4 +283,109 @@ test('CLI import：成功訊息與失敗時的結束碼', () => {
   assert.equal(ng.stdout, '');
   // 缺參數
   assert.equal(run('import', '--space', 's1').status, 1);
+});
+
+// ---- 第二輪（審查 rev12）----
+// 兩部作品：甲的故事（work-甲）、乙的故事（work-乙）
+function twoWorks(kind = 'story') {
+  const t = seeded();
+  t.s.createUnit('s1', { id: 'work-甲', kind: 'work', title: '甲的故事' });
+  t.s.createUnit('s1', { id: 'work-乙', kind: 'work', title: '乙的故事' });
+  return t;
+}
+const tool = () => TOOLS.find((x) => x.name === 'import_story');
+
+test('第二輪 I1：remember.supersedes 沒給作品時沿用舊事實的作品（跟單筆寫入相同），不會出現在別部作品', () => {
+  const { s, 甲 } = twoWorks();
+  importStory(s, 's1', L(rem('@舊', 甲, '住在', '城裡', { validFrom: 't0', work: 'work-甲' }),
+    rem('@新', 甲, '住在', '山上', { validFrom: 't1', supersedes: ['@舊'] })));
+  assert.equal(s.db.prepare("SELECT work FROM facts WHERE object_text = '山上'").get().work, 'work-甲');
+  const other = s.getEntity('s1', 甲, { audiences: ['public'], work: 'work-乙' }).activeFacts.map((f) => f.object_text);
+  assert.ok(!other.includes('山上'), JSON.stringify(other));
+  // 明寫不同的作品：照單筆寫入拒絕，整批不寫
+  const n = batches(s).length;
+  const m = msgOf(() => importStory(s, 's1', L(rem('@舊', 甲, '住在', '海邊', { validFrom: 't0', work: 'work-甲' }),
+    rem('@新', 甲, '住在', '河邊', { validFrom: 't1', supersedes: ['@舊'], work: 'work-乙' }))));
+  assert.match(m, /^第 2 行：取代的新事實的作品（work-乙）要等於舊事實的作品（work-甲）/);
+  assert.match(m, /請先在續作範圍更正/); // 跟單筆寫入同一句（含指引）
+  assert.equal(batches(s).length, n);
+  s.close();
+});
+
+test('第二輪 I2：sourceEpisode 要在這個空間（含同批前面建立的紀錄）；別的空間或不存在就整批拒絕', () => {
+  const root = mkTmp('import-');
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  s.createSpace({ id: 'other', name: '乙丙丁', kind: 'social', timeAxis: 'date' });
+  const 甲 = s.upsertEntity('soc', { type: 'person', name: '甲' }).entityId;
+  const ep = s.logEpisode('other', { at: '2026-12-01', source: '甲', audience: 'person:乙', body: '乙的私下紀錄' });
+  const line = (sourceEpisode) => ({ type: 'remember', data: { factId: '@f', subjectId: 甲, predicate: '住在', objectText: '城裡', audience: 'public', validFrom: '2026-12-01', sourceEpisode } });
+  for (const bad of [ep, 'no-such-episode']) {
+    assert.equal(msgOf(() => importStory(s, 'soc', L(line(bad)))), `第 1 行：找不到來源紀錄，或它不在這個空間：${bad}`);
+  }
+  assert.equal(batches(s).length, 0);
+  // 同批前面建立的紀錄：可以
+  const r = importStory(s, 'soc', L({ type: 'log_episode', data: { episodeId: '@p', at: '2026-12-01', source: '甲', audience: 'public', body: '甲說住在城裡' } }, line('@p')));
+  assert.equal(r.written, 2);
+  // 小說空間：取代、更正的新事實也一樣
+  const t = seeded();
+  const sup = { type: 'supersede', data: { oldFactId: '@a', at: 't2', fact: { factId: '@b', subjectId: t.甲, predicate: '住在', objectText: '山上', audience: 'public', sourceEpisode: ep } } };
+  assert.match(msgOf(() => importStory(t.s, 's1', L(rem('@a', t.甲, '住在', '城裡'), sup))), /^第 2 行：找不到來源紀錄，或它不在這個空間/);
+  s.close(); t.s.close();
+});
+
+test('第二輪 M1：別種紀錄用了既有事實的 id，不算本檔新建的事實；錯誤不帶看不到的作品 id', () => {
+  const { s, 甲 } = twoWorks();
+  const hidden = s.createUnit('s1', { kind: 'work', title: '丙的故事' });
+  const { factId } = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '甲的私下住處', validFrom: 't0', audience: 'person:乙', author: '甲', work: hidden });
+  const ent = { type: 'create_entity', data: { entityId: factId, type: 'person', name: '丁' } };
+  for (const second of [{ type: 'invalidate', data: { factId, at: 't2' } }, { type: 'correct', data: { oldFactId: factId, work: 'work-甲', reason: '甲的更正', audience: 'public' } }]) {
+    const m = msgOf(() => tool().run(s, { space: 's1', text: L(ent, second) }));
+    assert.match(m, /^第 2 行：從 MCP 匯入只能/);
+    assert.ok(!m.includes(hidden) && !m.includes(factId), m);
+  }
+  assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(factId).valid_to, null);
+  // 作者入口：範圍不相容的更正用固定文字，不帶舊事實的作品
+  const m = msgOf(() => importStory(s, 's1', L({ type: 'correct', data: { oldFactId: factId, work: 'work-甲', reason: '甲的更正', audience: 'person:乙' } }), { author: true }));
+  assert.equal(m, '第 1 行：更正的範圍（作品 work-甲）要是舊事實的作品或以它為本的作品：不然新事實會出現在舊事實本來看不到的作品');
+  s.close();
+});
+
+test('第二輪 M2：重複略過、代號對到既有事實之後，再查一次能不能改它', () => {
+  const { s, 甲 } = seeded();
+  const r0 = importStory(s, 's1', L(rem('@甲住', 甲, '住在', '城裡', { validFrom: 't0', sourceRef: ref('甲住在城裡'), canon: 'source' })));
+  const existing = s.db.prepare('SELECT id FROM facts').get().id;
+  const text = L(rem('@甲住', 甲, '住在', '城裡', { validFrom: 't0', sourceRef: ref('甲住在城裡'), canon: 'source' }), { type: 'invalidate', data: { factId: '@甲住', at: 't2' } });
+  const m = msgOf(() => tool().run(s, { space: 's1', text }));
+  assert.match(m, /^第 2 行：從 MCP 匯入只能/);
+  assert.ok(!m.includes(existing), m);
+  assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(existing).valid_to, null);
+  assert.equal(batches(s).length, 1, JSON.stringify(r0));
+  // 作者入口：可以
+  assert.equal(importStory(s, 's1', text, { author: true }).written, 1);
+  assert.equal(s.db.prepare('SELECT valid_to FROM facts WHERE id = ?').get(existing).valid_to, 't2');
+  s.close();
+});
+
+test('第二輪 M3：correct 的新事實沿用舊事實的主詞、謂詞、客體、可見範圍（跟單筆寫入相同），變寬照樣拒絕', () => {
+  const { s, 甲 } = seeded();
+  const pub = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't0', audience: 'public', author: '甲' }).factId;
+  const r = importStory(s, 's1', L({ type: 'correct', data: { oldFactId: pub, reason: '甲的更正', audience: 'public', fact: { factId: '@新', objectText: '山上' } } }), { author: true });
+  assert.equal(r.written, 1);
+  const nf = s.db.prepare("SELECT * FROM facts WHERE object_text = '山上'").get();
+  assert.deepEqual([nf.subject_id, nf.predicate, nf.audience], [甲, '住在', 'public']);
+  // 私下的舊事實：沒給 audience 就沿用私下（不補 public）
+  const priv = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'person:乙', author: '甲' }).factId;
+  importStory(s, 's1', L({ type: 'correct', data: { oldFactId: priv, reason: '甲的更正', audience: 'person:乙', fact: { factId: '@新', objectText: '酒' } } }), { author: true });
+  assert.equal(s.db.prepare("SELECT audience FROM facts WHERE object_text = '酒'").get().audience, 'person:乙');
+  // 沿用了主詞、謂詞，卻寫成公開：拒絕（跟 Store 同一句）
+  const priv2 = s.remember('s1', { subjectId: 甲, predicate: '討厭', objectText: '雨', validFrom: 't0', audience: 'person:乙', author: '甲' }).factId;
+  const n = batches(s).length;
+  const m = msgOf(() => importStory(s, 's1', L({ type: 'correct', data: { oldFactId: priv2, reason: '甲的更正', audience: 'person:乙', fact: { factId: '@新', objectText: '雪', audience: 'public' } } }), { author: true }));
+  assert.match(m, /^第 1 行：新事實的可見範圍（public）比要改的事實 .* 寬/);
+  // 這次根據的資訊範圍比舊事實私下：拒絕
+  const m2 = msgOf(() => importStory(s, 's1', L({ type: 'correct', data: { oldFactId: pub, reason: '甲的更正', audience: 'person:丙', fact: { factId: '@新', subjectId: 甲, predicate: '住在', objectText: '海邊', audience: 'person:丙' } } }), { author: true }));
+  assert.match(m2, /^第 1 行：不能用較私下的資訊改動較公開的事實/);
+  assert.equal(batches(s).length, n);
+  s.close();
 });
