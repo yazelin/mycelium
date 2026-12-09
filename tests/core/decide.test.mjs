@@ -301,3 +301,72 @@ test('commit 來源：段落沒有「作者定」丟錯；有就通過；缺 rep
   assert.throws(() => s.decide('s1', g, commit(c2), { repoDir: repo }), /找不到引用/);
   s.close();
 });
+
+// ---- 負控制補強（Task 10 整批負控制沒紅的項目）----
+test('reject 的確認來源不合格：重播略過（不只缺欄位，格式錯也一樣）', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const r = mkOp('reject', { factId: 'f0', factGen: F0.id, confirmation: { ...conv, quote: '' } }, 20, { v: 4 });
+  const d = assertThreeWay([...baseOps(), F0, r]);
+  assert.deepEqual([fx(d, 'f0').status, fx(d, 'f0').decision_json], ['active', null]);
+});
+
+test('社交空間的 decide 操作：套用層略過並警告', (t) => {
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const ops = [mkOp('create_space', { name: '社交', kind: 'social', timeAxis: 'date' }, 1),
+    mkOp('create_entity', { entityId: 'e1', type: 'person', name: '甲' }, 2),
+    mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public' }, 3, { v: 2 }),
+    mkOp('decide', { factId: 'g0', factGen: 'op-A-0003', confirmation: cli }, 4, { v: 4 })];
+  const d = assertThreeWay(ops);
+  assert.equal(fx(d, 'g0').canon, null);
+  assert.ok(warns.some((m) => m.includes('小說空間')));
+});
+
+test('decide_on_corrected 的 take_second：撤下更正後重套定案又被擋（對象已退回）就整個退回、維持待決', () => {
+  const ops = [...baseOps(), F0, cor(20, 'B'), rej(21, 'B'), dec(22, 'A'), pick('op-A-0022', 'take_second', 30)];
+  const d = assertThreeWay(ops);
+  const c = d.conflicts.find((x) => x.id === 'op-A-0022');
+  assert.deepEqual([c.kind, c.status], ['decide_on_corrected', 'pending']);
+  assert.match(c.detail, /decide_reject/);
+  assert.equal(d.fact_events.find((e) => e.id === 'op-B-0020').status, 'active');
+  assert.equal(fx(d, 'fc').status, 'active');
+  assert.equal(fx(d, 'f0').corrected_by, 'op-B-0020');
+});
+
+test('Store：reopen 沒定案也沒退回的事實丟錯；listReview 的 audiences 錯誤由 listReview 自己報', () => {
+  const { s, f } = storyWithFact();
+  assert.throws(() => s.reopen('s1', f), /不用重開/);
+  assert.throws(() => s.listReview('s1'), /listReview/);
+  assert.throws(() => s.listReview('s1', { audiences: [] }), /listReview/);
+  assert.equal(s.oplog.readAll().filter((o) => o.type === 'reopen').length, 0);
+  s.close();
+});
+
+test('proposedEndsHigher：source 被 source 取代不列', () => {
+  const { s, 甲 } = storyWithFact();
+  const ref = makeSourceRef({ path: 'a.md', locator: 'L1', fileText: '甲是鐵匠。', quote: '甲是鐵匠。' });
+  const src = s.remember('s1', { subjectId: 甲, predicate: '職業', objectText: '鐵匠', validFrom: 't0', canon: 'source', sourceRef: ref, audience: 'public', author: 't' }).factId;
+  s.supersede('s1', src, { at: 't6', objectText: '商人', canon: 'source', sourceRef: ref, audience: 'public', author: 't' });
+  assert.deepEqual(s.listReview('s1', { audiences: ['public'] }).proposedEndsHigher, []);
+  s.close();
+});
+
+test('commit 來源：「作者定」在同一段的別行也算；在別段不算', () => {
+  const { s, 甲, root } = storyWithFact();
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...a) => execFileSync('git', ['-C', repo, '-c', 'user.name=測試', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  const text = ['# 人物', '', '甲住在城裡。', '（作者定）', '', '乙住在山上。', '', '（作者定）', ''].join('\n');
+  fs.writeFileSync(path.join(repo, 'a.md'), text);
+  git('add', '-A'); git('commit', '-q', '-m', '一');
+  const c = git('rev-parse', 'HEAD');
+  const mk = (quote, line, pred) => s.remember('s1', { subjectId: 甲, predicate: pred, objectText: quote, validFrom: 't0', canon: 'source',
+    sourceRef: makeSourceRef({ path: 'a.md', locator: `L${line}`, fileText: text, quote }), audience: 'public', author: 't' }).factId;
+  const same = mk('甲住在城裡。', 3, '甲');
+  const other = mk('乙住在山上。', 6, '乙');
+  const conf = { channel: 'commit', ref: c, by: '作者', at: 'd' };
+  s.decide('s1', same, conf, { repoDir: repo });
+  assert.throws(() => s.decide('s1', other, conf, { repoDir: repo }), /作者定/);
+  s.close();
+});
