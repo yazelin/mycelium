@@ -1402,9 +1402,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         expanded.forEach((sub, i) => {
           try {
             assertSupported(sub);
-            PRECHECKS[sub.type]?.(db, sub.space, sub.data);
             const fwd = referencedIds(sub).find((r) => (producer.get(r) ?? -1) > i);
             if (fwd) throw new Error(`引用了同一批後面第 ${producer.get(fwd) + 1} 筆才建立的紀錄；先建立、後引用，請調換順序`);
+            PRECHECKS[sub.type]?.(db, sub.space, sub.data);
             globalThis.__myceliumOpCheck?.(sub, db);
             if (HANDLERS[sub.type](db, sub, {}) === 'held') {
               throw new Error('這筆跟現有資料衝突，寫入後會被擱置成待決衝突（例如同一個 id 已經有內容不同的寫入）');
