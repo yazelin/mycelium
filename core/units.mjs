@@ -102,8 +102,9 @@ ORDER_CHECKS.push((db, space, rank, pointId) => {
 // 單位的時間範圍有沒有問題：回 null 或 { problem: 'missing' | 'inverted', detail }。
 // 章節軸查時間點清單（timeRefProblem）；日期軸只比字串先後（格式由 Store 寫入前檢查）。
 // 章節軸的空間裡，時間點 id 有一筆插入被擱置（還在待決定，或作者選了保留先到者）：回那筆衝突的 id，否則 null
-function timeHeld(db, sp, t) {
-  if (sp.time_axis !== 'chapter' || blank(t)) return null;
+// 作者選了改採後到者（opts.retry）＝確認用目前的點，不再查（Task 11 第七輪 I1，比照 timepoints.mjs 的 anchorHeld）
+function timeHeld(db, sp, t, opts = {}) {
+  if (opts.retry || sp.time_axis !== 'chapter' || blank(t)) return null;
   return heldWrite(db, sp.id, 'time_point', t);
 }
 
@@ -358,7 +359,7 @@ function createUnit(db, op, opts = {}) {
   // 時間欄位只認 id：同 id 有一筆插入被擱置，認不出指的是哪一個點，比照錨點連鎖擱置（第三輪 6）。
   // 要在下面「同內容視為同一筆」與登記別名之前算（第四輪 I1）。
   for (const t of [n.time_from, n.time_to]) {
-    const h = timeHeld(db, sp, t);
+    const h = timeHeld(db, sp, t, opts);
     if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
     why ??= reinsertWhy(db, sp, t, op, opts, `敘事單位 ${id} 的時間點`); // 第四輪 I3
   }
@@ -430,7 +431,7 @@ function updateUnit(db, op, opts = {}) {
   const isTime = field === 'time_from' || field === 'time_to';
   let tp = null;
   if (isTime) {
-    const h = timeHeld(db, sp, value);
+    const h = timeHeld(db, sp, value, opts);
     if (h) return hold(db, op, 'time_point_ref_held', h, `敘事單位 ${d.unitId} 的時間點 ${value} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
     const re = reinsertWhy(db, sp, value, op, opts, `敘事單位 ${d.unitId} 的時間點`); // 第四輪 I3
     if (re) return hold(db, op, ...re);
