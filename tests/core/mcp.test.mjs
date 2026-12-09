@@ -491,3 +491,27 @@ test('MCP 的 decide、reject 只收對話來源並附原話；list_review 要�
   assert.equal(st.db.prepare('SELECT status FROM facts WHERE id = ?').get(g).status, 'rejected');
   st.close();
 });
+
+// ---- Task 10 第三輪 C1：MCP reject 被擋時回固定文字、不帶任何 id ----
+test('MCP reject：取代了別條事實的事實被擋，訊息固定、不帶任何 id', async () => {
+  const r = mkTmp('mcp-');
+  const st = openStore({ dbPath: path.join(r, 'm.db'), opsDir: path.join(r, 'ops') });
+  st.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
+  const a = st.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const f = st.remember('demo', { subjectId: a, predicate: '住在', objectText: '城裡', validFrom: '一', audience: 'person:secret', author: 't' }).factId;
+  const g = st.supersede('demo', f, { at: '二', objectText: '鄉下', audience: 'person:secret', author: 't' }).factId;
+  const conv = { channel: 'conversation', ref: 'conv-01', by: '作者', at: '2026-12-08', quote: '這條不要' };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const done = runMcp(st, { input, output });
+  input.write(JSON.stringify(call(1, 'reject', { space: 'demo', factId: g, confirmation: conv })) + '\n');
+  input.end();
+  await done;
+  const res = JSON.parse(buf.split('\n').filter(Boolean)[0]);
+  assert.equal(res.result.isError, true);
+  assert.match(res.result.content[0].text, /這條事實取代或結束了 1 筆事實，不能退回；請由作者在命令列查看細節/);
+  assert.ok(!res.result.content[0].text.includes(f));
+  st.close();
+});

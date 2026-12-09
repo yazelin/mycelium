@@ -696,6 +696,18 @@ export function listReview(store, space, { audiences } = {}) {
     repairs: listRepairs(store, space, { audiences }).length };
 }
 
+// 作者本機看退回、定案被擋的細節（第三輪 C1；命令列 review --blocked，不接 MCP）：不過可見範圍濾網。
+//   ends：這條事實帶來的生效取代、結束（擋住退回），corrections：對它生效的更正（擋住定案）。依事件寫入先後。
+export function authorBlockers(store, space, factId) {
+  spaceRow(store, space);
+  if (!get(store, 'SELECT 1 AS x FROM facts WHERE id = ? AND space = ?', factId ?? null, space)) throw new Error(`找不到事實：${factId}`);
+  const ends = all(store, `SELECT id, kind, fact_id, at FROM fact_events WHERE by_fact = ? AND status = 'active' AND kind IN ('end', 'supersede')
+    ORDER BY hlc, id`, factId).map((e) => ({ eventId: e.id, kind: e.kind, oldFactId: e.fact_id, at: e.at }));
+  const corrections = all(store, `SELECT id, by_fact, work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id`, factId)
+    .map((e) => ({ eventId: e.id, newFactId: e.by_fact ?? null, work: e.work ?? null }));
+  return { ends, corrections };
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -712,5 +724,6 @@ export function attachQueries(store) {
   store.sourceFacts = (space, opts) => sourceFacts(memoized(store), space, opts);
   store.authorSourceFacts = (space) => authorSourceFacts(memoized(store), space);
   store.listReview = (space, opts) => listReview(memoized(store), space, opts);
+  store.authorBlockers = (space, factId) => authorBlockers(memoized(store), space, factId);
   return store;
 }

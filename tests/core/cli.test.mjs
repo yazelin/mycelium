@@ -138,3 +138,19 @@ test('decide 在非互動環境被拒絕', () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /定案需要互動式終端機/);
 });
+
+// ---- Task 10 第三輪 C1：作者看退回、定案被擋的細節 ----
+test('review --blocked 列出這條事實帶來的取代、結束與對它的更正（作者入口）', () => {
+  const root = tmp();
+  assert.equal(run(root, 'init', '--space', 'demo', '--name', '示範', '--kind', 'story', '--axis', 'chapter', '--chapters', 't0,t1,t2').status, 0);
+  const s = openStore({ dbPath: path.join(root, 'c.db'), opsDir: path.join(root, 'ops') });
+  const a = s.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const f = s.remember('demo', { subjectId: a, predicate: '住在', objectText: '城裡', validFrom: 't0', audience: 'person:secret', author: 't' }).factId;
+  const g = s.supersede('demo', f, { at: 't2', objectText: '鄉下', audience: 'person:secret', author: 't' }).factId;
+  const ev = s.db.prepare('SELECT id FROM fact_events WHERE by_fact = ?').get(g).id;
+  s.close();
+  const r = run(root, 'review', '--space', 'demo', '--blocked', g);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `supersede\t${ev}\t${f}\tt2\n`);
+  assert.equal(run(root, 'review', '--space', 'demo').status, 1);
+});

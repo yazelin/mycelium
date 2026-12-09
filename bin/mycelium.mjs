@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide。
+// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide、review。
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -24,6 +24,9 @@ const USAGE = `用法：mycelium <指令> [選項]
                                                                           <state>\t<factId>\t<path>:<line>（state 是 match、moved、rewritten、
                                                                           missing），有任何一筆不是 match 就以狀態碼 1 結束
   decide --space <id> --fact <事實 id>                                    定案一條事實：印出事實內容，輸入 yes 才寫入（要互動式終端機）
+  review --space <id> --blocked <事實 id>                                 作者看這條事實為什麼不能退回或定案：每筆一行
+                                                                          <supersede|end>\t<事件>\t<被取代、結束的事實>\t<時間點>（擋住退回）、
+                                                                          correct\t<事件>\t<新事實或 ->\t<作品或 ->（擋住定案）；不分可見範圍
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -36,13 +39,13 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
-      chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' },
+      chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' }, blocked: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -121,6 +124,13 @@ async function main() {
       const at = new Date().toISOString();
       store.decide(id, factId, { channel: 'cli', ref: `tty:${at}`, by: os.userInfo().username, at });
       process.stdout.write(`已定案：${factId}\n`);
+    } else if (cmd === 'review') {
+      // 作者本機的入口（第三輪 C1）：Store 的 reject、decide 被擋時只回固定文字，細節在這裡看。不接 MCP。
+      const id = need('space', '--space');
+      const factId = need('blocked', '--blocked');
+      const { ends, corrections } = store.authorBlockers(id, factId);
+      process.stdout.write(ends.map((e) => `${e.kind}\t${e.eventId}\t${e.oldFactId}\t${e.at ?? '-'}\n`).join('')
+        + corrections.map((c) => `correct\t${c.eventId}\t${c.newFactId ?? '-'}\t${c.work ?? '-'}\n`).join(''));
     } else if (cmd === 'mcp') {
       await runMcp(store);
     }

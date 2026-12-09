@@ -112,7 +112,7 @@ test('reopen：回到定案前的等級；退回的回到 active；decision 與 
 test('Store：定案的對象已被更正就拒絕（套用層的 decide_on_corrected 在本機寫入前擋下）', () => {
   const { s, f } = storyWithFact();
   s.correct('s1', f, { fact: { objectText: '鄉下' }, reason: '改', audience: 'public' });
-  assert.throws(() => s.decide('s1', f, cli), /已被更正|已經被更正/);
+  assert.throws(() => s.decide('s1', f, cli), /已經被更正，不能定案/);
   s.close();
 });
 
@@ -372,21 +372,30 @@ test('commit 來源：「作者定」在同一段的別行也算；在別段不�
 });
 
 // ---- 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回 ----
-test('Store：退回一條取代或結束了別條事實的事實被拒絕，列出看得到的事件與舊事實；看不到的用固定文字', () => {
+// 第三輪 C1：reject 沒有呼叫者的可見範圍，錯誤訊息一律固定文字、不帶任何 id；細節走作者的命令列入口（authorBlockers）
+const BLOCKED = (n) => `這條事實取代或結束了 ${n} 筆事實，不能退回；請由作者在命令列查看細節`;
+test('Store：退回一條取代或結束了別條事實的事實被拒絕，訊息固定、不帶任何 id；作者入口列出細節', () => {
   const { s, 甲, f } = storyWithFact();
   const g = s.supersede('s1', f, { at: 't3', objectText: '鄉下', audience: 'public', author: 't' }).factId;
-  assert.throws(() => s.reject('s1', g, cli), (e) => e.message.includes(f) && /取代、結束/.test(e.message) && !/看不到/.test(e.message));
-  // 私下的舊事實被公開的事實結束：不帶它的 id
-  const p = s.remember('s1', { subjectId: 甲, predicate: '欠', objectText: '債', validFrom: 't0', audience: 'person:p1', author: 't' }).factId;
-  const ender = s.remember('s1', { subjectId: 甲, predicate: '還清', objectText: '債', validFrom: 't2', audience: 'person:p1', author: 't' }).factId;
-  s.invalidate('s1', p, 't2', ender, 'person:p1');
-  const h = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'public', author: 't' }).factId;
+  assert.throws(() => s.reject('s1', g, cli), (e) => e.message === BLOCKED(1));
   const hid = s.remember('s1', { subjectId: 甲, predicate: '秘密', objectText: '無', validFrom: 't0', audience: 'person:p1', author: 't' }).factId;
+  const h = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'person:p1', author: 't' }).factId;
   s.invalidate('s1', hid, 't2', h, 'person:p1');
-  assert.throws(() => s.reject('s1', h, cli), (e) => !e.message.includes(hid) && /另有 1 筆看不到/.test(e.message));
+  assert.throws(() => s.reject('s1', h, cli), (e) => e.message === BLOCKED(1));
   assert.equal(s.oplog.readAll().filter((o) => o.type === 'reject').length, 0);
-  // 事件撤掉之後（例如這條新事實本身不帶任何取代）照常可以退回
+  const ev = s.db.prepare('SELECT id FROM fact_events WHERE by_fact = ?').get(h).id;
+  assert.deepEqual(s.authorBlockers('s1', h), { ends: [{ eventId: ev, kind: 'end', oldFactId: hid, at: 't2' }], corrections: [] });
+  // 沒有取代、結束的照常可以退回
   s.reject('s1', s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '酒', validFrom: 't0', audience: 'public', author: 't' }).factId, cli);
+  s.close();
+});
+
+test('Store：定案的對象已被更正，訊息固定、不帶更正事件與新事實的 id；作者入口列出更正', () => {
+  const { s, f } = storyWithFact();
+  const { factId: n, eventId } = s.correct('s1', f, { fact: { objectText: '鄉下' }, reason: '改', audience: 'public' });
+  assert.throws(() => s.decide('s1', f, cli), (e) => e.message === '這條事實已經被更正，不能定案；請由作者在命令列查看細節');
+  assert.deepEqual(s.authorBlockers('s1', f).corrections, [{ eventId, newFactId: n, work: null }]);
+  assert.throws(() => s.authorBlockers('s1', 'f-沒有'), /找不到事實/);
   s.close();
 });
 

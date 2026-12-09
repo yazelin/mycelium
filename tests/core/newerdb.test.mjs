@@ -84,6 +84,7 @@ const READ_CALLS = (i) => ({
   sourceFacts: (s) => s.sourceFacts('demo', { audiences: ['public'] }),
   authorSourceFacts: (s) => s.authorSourceFacts('demo'),
   listReview: (s) => s.listReview('demo', { audiences: ['public'] }),
+  authorBlockers: (s) => s.authorBlockers('demo', i.fact),
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
   getUnit: (s) => s.getUnit('demo', '作品', {}),

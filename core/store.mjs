@@ -243,7 +243,7 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'decide', 'reject', 'reopen'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -1063,7 +1063,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkConfirmation(confirmation, { via });
       if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回；要定案請先 reopen`);
       const cor = activeCorrections(db, f.id)[0];
-      if (cor) throw new Error(`事實 ${factId} 已經被更正（事件 ${cor.id}），不能定案；要定案的是更正後的新事實，或先處理這筆更正`);
+      // 第三輪 C1：不帶更正事件與新事實的 id（呼叫者不一定看得到）；細節用命令列 review --blocked
+      if (cor) throw new Error('這條事實已經被更正，不能定案；請由作者在命令列查看細節');
       if (confirmation.channel === 'commit') verifyCommit({ repoDir, ref: confirmation.ref, sourceRefJson: f.source_ref_json });
       emit('decide', space, { factId, factGen: f.created_op, confirmation: confirmationOf(confirmation) }, { strict: true });
     },
@@ -1072,16 +1073,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkConfirmation(confirmation, { via });
       if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回`);
       if (f.canon === 'decided') throw new Error(`事實 ${factId} 已經定案；要退回請先 reopen`);
-      // 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回。被結束的舊事實跟這條事實同一個可見範圍或公開才列 id，其餘只說數量。
+      // 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回。第三輪 C1：reject 沒有呼叫者的可見範圍，
+      // 訊息一律固定文字、不帶任何 id（不能從目標事實推定權限）；作者看細節用命令列 review --blocked（authorBlockers）。
       const ends = endsByFact(db, f.id);
-      if (ends.length) {
-        const seen = (id) => { const o = get('SELECT audience FROM facts WHERE id = ?', id); return o && (o.audience === 'public' || o.audience === f.audience); };
-        const shown = ends.filter((e) => seen(e.fact_id));
-        const hidden = ends.length - shown.length;
-        throw new Error(`事實 ${factId} 取代、結束了別條事實，不能退回（退回不會還原被它取代、結束的事實）。請先處理這些取代、結束`
-          + (shown.length ? `：${shown.map((e) => `事件 ${e.id}（${e.kind === 'supersede' ? '取代' : '結束'}事實 ${e.fact_id}）`).join('、')}` : '')
-          + (hidden ? `${shown.length ? '；' : '：'}另有 ${hidden} 筆看不到的取代或結束` : ''));
-      }
+      if (ends.length) throw new Error(`這條事實取代或結束了 ${ends.length} 筆事實，不能退回；請由作者在命令列查看細節`);
       if (confirmation.channel === 'commit') verifyCommit({ repoDir, ref: confirmation.ref, sourceRefJson: f.source_ref_json });
       emit('reject', space, { factId, factGen: f.created_op, confirmation: confirmationOf(confirmation) }, { strict: true });
     },
