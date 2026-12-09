@@ -139,3 +139,16 @@ test('第五輪：上一版讓版本 1 紀錄接到被擱置清單的同名點�
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind]), [['op-B-0020:0', 'time_list_overwrite'], [ep.id, 'time_point_ref_held']]);
   assert.deepEqual(d.held_points.map((h) => h.id), ['y']);
 });
+
+// 第五輪：沒有 held_points 的舊庫（這張表加入之前建的）開啟時要整個重播補回登記，不能留空表。
+test('第五輪：少了 held_points 表的庫，重開＝全新重建（登記補回）', () => {
+  const remoteY = mkOp('insert_time_point', { id: 'y', label: 'A 的 y', after: 't0' }, 10, { v: 2 });
+  const b1 = batch([{ type: 'set_chapters', v: 2, data: { chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] } }], 20, 'B');
+  const cfg = cfgWith([...baseOps(), remoteY, b1]);
+  openStore(cfg).close();
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.exec('DROP TABLE held_points');
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.held_points.map((h) => [h.id, h.conflict]), [['y', 'op-B-0020:0']]);
+});
