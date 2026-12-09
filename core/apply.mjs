@@ -33,7 +33,7 @@ import { unitHandlers, unitTimeProblem, hold, workChain } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, widerWorkWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -352,11 +352,11 @@ function rememberV2(db, op, opts = {}) {
   const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(d.factId);
   if (cur) return hold(db, op, 'fact_clash', cur.created_op, `事實 ${d.factId} 已經存在（另一筆操作寫入的），這筆沒有寫入`);
   if (chk.why) return hold(db, op, ...chk.why);
-  // 第四輪：明寫的作品不能比要取代的事實的寬（格式錯，略過並警告；沒寫作品的舊格式操作照舊）
+  // 第四輪、第五輪 C-1：明寫的作品要等於要取代的事實的作品（格式錯，略過並警告；沒寫作品的舊格式操作照舊）
   if (canonRulesOn(sp) && d.work != null && d.work !== '') {
     for (const oldId of d.supersedes ?? []) {
       const o = db.prepare('SELECT work FROM facts WHERE id = ? AND space IS ?').get(nul(oldId), nul(op.space));
-      const ww = o ? widerWorkWhy(db, o.work, d.work) : null;
+      const ww = o ? workMismatchWhy(o.work, d.work) : null;
       if (ww) throw new Error(ww);
     }
   }
@@ -483,9 +483,9 @@ function supersede(db, op, opts = {}) {
   const fd = { ...nf, validFrom: d.at, validFromGen: d.atGen };
   const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要取代的事實');
   if (old.f && old.f.valid_from === d.at) throw new Error(`取代的時間點跟事實 ${old.f.id} 的開始相同：同一時間點的改寫是更正，請用 correct`);
-  // 第四輪：明寫的作品不能比舊事實的寬（沒寫作品的舊格式操作照舊）
+  // 第四輪、第五輪 C-1：明寫的作品要等於舊事實的作品（沒寫作品的舊格式操作照舊）
   if (old.f && canonRulesOn(sp) && !blank(nf.work)) {
-    const ww = widerWorkWhy(db, old.f.work, nf.work);
+    const ww = workMismatchWhy(old.f.work, nf.work);
     if (ww) throw new Error(ww);
   }
   const chk = factV2Check(db, sp, fd, opts);

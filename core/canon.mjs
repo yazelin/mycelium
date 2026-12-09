@@ -84,12 +84,14 @@ export function heirSupersede(db, factId, seen = new Set()) {
   }
   return null;
 }
-// 第四輪（主控 12-09 裁定）：取代的新事實的作品不能比舊事實的寬。舊事實有作品時，新事實的作品要是它或以它為本的作品
-// （作品鏈含舊事實的作品）；不然新事實會出現在舊事實本來看不到的作品，跟那裡的說法同時成立。回說明（不行）或 null。
-export function widerWorkWhy(db, oldWork, newWork) {
-  if (oldWork == null || oldWork === '') return null;
-  if (newWork != null && newWork !== '' && workChain(db, newWork).includes(oldWork)) return null;
-  return `取代的新事實的作品（${newWork == null || newWork === '' ? '不分作品' : newWork}）要是舊事實的作品（${oldWork}）或以它為本的作品`;
+// 第四輪、第五輪 C-1（主控 12-09 裁定）：取代的新事實的作品要等於舊事實的作品（不分作品就都不分作品）。
+// 較寬：新事實會出現在舊事實本來看不到的作品；較窄：舊事實的 valid_to 是全域的，會把較寬那幾部作品的時間線截斷。
+// 要在續作另走時間線，先在續作範圍更正舊事實，再取代那條新事實。回說明（不行）或 null。
+export function workMismatchWhy(oldWork, newWork) {
+  const o = oldWork == null || oldWork === '' ? null : oldWork;
+  const n = newWork == null || newWork === '' ? null : newWork;
+  if (o === n) return null;
+  return `取代的新事實的作品（${n ?? '不分作品'}）要等於舊事實的作品（${o ?? '不分作品'}）`;
 }
 
 // 取代、失效、remember.supersedes 指向 factId 時要不要擱置成 corrected_target。回 [種類, 對象, 說明] 或 null。

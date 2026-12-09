@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect, widerWorkWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -502,6 +502,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     ...(object === undefined ? [] : object == null ? ['object'] : []),
   ];
 
+  // 第五輪 C-1：取代的作品跟舊事實不同時的指引
+  const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實';
+
   // Task 8 第二輪 C1：不分作品已被更正的事實不能再取代、失效（查不到它，新事實也不會跟著變）；
   // 取代類另外不能在更正它的新事實已被取代之後再取代它（之後的時間點會有兩種說法）。套用層同樣擱置成 corrected_target。
   // 舊事實呼叫者看不到時（較私下）不帶事件與新事實的 id（審查 I2）。
@@ -909,12 +912,12 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
       assertNotCorrected(space, supersedes ?? [], audience, { what: '要取代', ends: 'supersede' });
       // 第四輪 I-b：remember 的欄位都是明寫的，沒有沿用，不做變寬檢查（恢復 7b 行為）
-      // 第四輪（主控裁定）：小說空間裡新事實的作品不能比要取代的事實的寬（沒給作品就是不分作品，也算寬）
+      // 第四輪、第五輪 C-1（主控裁定）：小說空間裡新事實的作品要等於要取代的事實的作品
       if (story) {
         for (const oldId of supersedes ?? []) {
           const o = get('SELECT work FROM facts WHERE id = ? AND space = ?', oldId, space);
-          const ww = o ? widerWorkWhy(db, o.work, work ?? null) : null;
-          if (ww) throw new Error(`${ww}：不然新事實會出現在舊事實本來看不到的作品；請給 work`);
+          const ww = o ? workMismatchWhy(o.work, work ?? null) : null;
+          if (ww) throw new Error(`${ww}：${WORK_ADVICE}`);
         }
       }
       // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
@@ -1081,8 +1084,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (confidence != null) fact.confidence = confidence;
       if (author != null) fact.author = author;
       if (sp.kind === 'story' && work != null) {
-        const ww = widerWorkWhy(db, old.work, work); // 第四輪（主控裁定）：明寫的作品不能比舊事實的寬
-        if (ww) throw new Error(`${ww}：不然新事實會出現在舊事實本來看不到的作品`);
+        const ww = workMismatchWhy(old.work, work); // 第五輪 C-1（主控裁定）：明寫的作品要等於舊事實的作品
+        if (ww) throw new Error(`${ww}：${WORK_ADVICE}`);
       }
       Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef }));
       const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };

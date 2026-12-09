@@ -226,19 +226,19 @@ test('I-a：原作、續作都有範圍內的更正時，取作品鏈上最具�
 
 // ---- 主控 12-09 裁定：取代的新事實的作品不能比舊事實的寬 ----
 
-test('取代的作品：續作的事實不能取代成原作或不分作品的新事實（supersede、remember.supersedes）；同作品或更窄可以', () => {
+test('取代的作品：續作的事實不能取代成原作或不分作品的新事實（supersede、remember.supersedes）；同作品可以；第五輪 C-1：更窄也不行', () => {
   const { s, 甲, W1, W2 } = story();
   const y = () => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W2, audience: 'public', author: 't' }).factId;
   const a = y();
-  assert.throws(() => s.supersede('s1', a, { at: 't5', objectText: '山上', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*不然新事實會出現在舊事實本來看不到的作品/);
+  assert.throws(() => s.supersede('s1', a, { at: 't5', objectText: '山上', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*較寬會讓新事實出現在舊事實看不到的作品/);
   assert.ok(s.supersede('s1', a, { at: 't5', objectText: '山上', audience: 'public', author: 't' }).factId); // 預設同舊事實
   const b = y();
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*請給 work/);
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', audience: 'public', author: 't' }), /取代的新事實的作品（不分作品）.*請給 work/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*要等於舊事實的作品/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', audience: 'public', author: 't' }), /取代的新事實的作品（不分作品）.*要等於舊事實的作品/);
   assert.ok(s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W2, audience: 'public', author: 't' }).factId);
-  // 原作的事實取代成續作的新事實（較窄）可以
+  // 第五輪 C-1：原作的事實取代成續作的新事實（較窄）也拒絕（會截斷原作的時間線）
   const c = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  assert.ok(s.supersede('s1', c, { at: 't5', objectText: '山上', work: W2, audience: 'public', author: 't' }).factId);
+  assert.throws(() => s.supersede('s1', c, { at: 't5', objectText: '山上', work: W2, audience: 'public', author: 't' }), /要等於舊事實的作品/);
   s.close();
 });
 
