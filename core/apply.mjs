@@ -833,8 +833,15 @@ export const HANDLERS = {
 // 子操作 i 的 id 是「批次 id:i」，hlc 是「批次 hlc#六位序號」：排在批次之後、同批內依序號（欄位時間戳靠它分先後，見 Review Focus 5），
 // 比任何更晚的操作都早（更晚的操作 hlc 的毫秒或計數比較大）。applied 只記批次本身。
 export const BATCH_FORBIDDEN = new Set(['batch', 'resolve_conflict']);
+// 子操作序號的位數與筆數上限要一致（第三輪 I1）：序號固定六位，字串順序才等於數值順序（#1000000 會排在 #999999 前面）。
+// 上限 999999 筆，最後一筆的序號是 999998。作者入口、同步進來的操作（isValidOp）、套用層都擋。
+export const BATCH_SEQ_DIGITS = 6;
+export const MAX_BATCH_OPS = 999999;
+export function checkBatchCount(n, max = MAX_BATCH_OPS) {
+  if (n > max) throw new Error(`批次超過 ${max} 筆，請分卷匯入`);
+}
 export function expandSub(op, sub, i) {
-  const out = { id: `${op.id}:${i}`, dev: op.dev, hlc: `${op.hlc}#${String(i).padStart(6, '0')}`, type: sub.type,
+  const out = { id: `${op.id}:${i}`, dev: op.dev, hlc: `${op.hlc}#${String(i).padStart(BATCH_SEQ_DIGITS, '0')}`, type: sub.type,
     space: sub.space ?? op.space, data: sub.data, batch: op.id };
   if (sub.v !== undefined) out.v = sub.v;
   return out;
@@ -845,6 +852,7 @@ const isSub = (s) => s !== null && typeof s === 'object' && !Array.isArray(s);
 export function batchSubs(op) {
   const subs = op.data?.ops;
   if (!Array.isArray(subs) || subs.length === 0) throw new Error('批次的 ops 要是非空陣列');
+  checkBatchCount(subs.length);
   return subs.map((s, i) => {
     if (!isSub(s) || typeof s.type !== 'string') throw new Error(`第 ${i + 1} 筆：子操作要是有 type 的物件`);
     if (BATCH_FORBIDDEN.has(s.type)) throw new Error(`第 ${i + 1} 筆：批次裡不能有 ${s.type}`);

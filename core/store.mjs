@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION, MAX_BATCH_OPS, checkBatchCount } from './apply.mjs';
 import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
@@ -29,7 +29,9 @@ export function isValidOp(op) {
   return op !== null && typeof op === 'object' && !Array.isArray(op)
     && typeof op.id === 'string' && op.id !== ''
     && typeof op.hlc === 'string' && /^\d{13}-\d{4}-.+$/.test(op.hlc)
-    && typeof op.type === 'string';
+    && typeof op.type === 'string'
+    // 第三輪 I1：批次的子操作超過筆數上限（序號會超過六位、排序錯亂）就整筆不收
+    && !(op.type === 'batch' && Array.isArray(op.data?.ops) && op.data.ops.length > MAX_BATCH_OPS);
 }
 
 // 濾掉格式不合的操作並逐筆警告。
@@ -1374,6 +1376,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // id：呼叫端先取好的批次 id（要預先算子操作 id 的匯入器用得到），沒給就新取。
     emitBatch(space, subs, { label = '', id = null } = {}) {
       if (!Array.isArray(subs) || subs.length === 0) throw new Error('批次至少要有一筆子操作');
+      checkBatchCount(subs.length);
       if (id != null && (typeof id !== 'string' || id === '' || /[:#]/.test(id))) throw new Error('批次的 id 要是不含「:」「#」的非空字串');
       if (id != null && get('SELECT 1 AS x FROM applied WHERE op_id = ?', id)) throw new Error('這個批次 id 已經用過');
       const fail = (i, msg) => Object.assign(new Error(`第 ${i + 1} 筆：${msg}`), { index: i });
