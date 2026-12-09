@@ -1036,20 +1036,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (sourceRef != null) checkSourceRef(sp, sourceRef);
       emit('mark_doc_synced', space, { factId, factGen: f.created_op, ...(sourceRef != null ? { sourceRef } : {}) }, { strict: true });
     },
-    // 待修復的事實（doc_state = 'pending'、生效）。audiences 給了就只回看得到的（可見範圍逐字比對）。依 id 排序。
-    listRepairs(space, { audiences } = {}) {
-      const rows = db.prepare("SELECT * FROM facts WHERE space = ? AND doc_state = 'pending' AND status = 'active' ORDER BY id").all(space ?? null);
-      if (audiences == null) return rows;
-      if (!Array.isArray(audiences) || audiences.length === 0) throw new Error('audiences 要是非空陣列');
-      for (const a of audiences) checkAudience(a);
-      return rows.filter((r) => audiences.includes(r.audience));
-    },
-    // 出處的檔案與引用雜湊相同的生效事實（Task 12 匯入判重複用）。依 id 排序。
-    findBySource(space, path, quoteHash) {
-      return db.prepare(`SELECT * FROM facts WHERE space = ? AND status = 'active' AND source_ref_json IS NOT NULL
-        AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`)
-        .all(space ?? null, path ?? null, quoteHash ?? null);
-    },
+    // listRepairs、findBySource 在 query.mjs（跟查詢同一套可見範圍規則，attachQueries 掛上）。
 
     // 版本 2 的取代（Task 7b）：舊事實從 at 起由新事實取代。新事實沒給的主體、謂語沿用舊事實；其餘欄位同 remember
     // （客體擇一：objectEntity、objectText、objectFact、object；validTo、sourceEpisode、confidence、author）。

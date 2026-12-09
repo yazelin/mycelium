@@ -160,7 +160,7 @@ test('docSync pending 出現在 listRepairs；markDocSynced 之後消失；三�
   assert.equal(s.oplog.readAll().find((o) => o.data?.factId === a).data.docSync, 'pending');
   assert.equal(opVersion('remember', { docSync: 'pending' }), 4);
   assert.equal(opVersion('mark_doc_synced', { factId: 'x' }), 4);
-  assert.deepEqual(s.listRepairs('s1').map((f) => f.id).sort(), [a, p].sort());
+  assert.deepEqual(s.listRepairs('s1', { audiences: ['public', 'person:p1'] }).map((f) => f.id).sort(), [a, p].sort());
   assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }).map((f) => f.id), [a]);
   // supersede、correct 的新事實也能帶 docSync
   const c = s.supersede('s1', b, { at: 't5', objectText: '山上', canon: 'proposed', docSync: 'pending', audience: 'public', author: 't' }).factId;
@@ -183,9 +183,9 @@ test('docSync pending 出現在 listRepairs；markDocSynced 之後消失；三�
   assert.throws(() => s.markDocSynced('s1', 'f-沒有這條'), /找不到事實/);
   assert.throws(() => s.markDocSynced('soc', a), /找不到事實|小說空間/);
   // findBySource：出處的檔案與引用雜湊相同的生效事實
-  assert.deepEqual(s.findBySource('s1', ref.path, ref.quote_hash).map((f) => f.id), [b]);
-  assert.deepEqual(s.findBySource('s1', ref2.path, ref2.quote_hash).map((f) => f.id), [c]);
-  assert.deepEqual(s.findBySource('s1', ref.path, ref2.quote_hash), []);
+  assert.deepEqual(s.findBySource('s1', ref.path, ref.quote_hash, { audiences: ['public'] }).map((f) => f.id), [b]);
+  assert.deepEqual(s.findBySource('s1', ref2.path, ref2.quote_hash, { audiences: ['public'] }).map((f) => f.id), [c]);
+  assert.deepEqual(s.findBySource('s1', ref.path, ref2.quote_hash, { audiences: ['public'] }), []);
   s.close();
 
   // 重播：版本 4 的 remember 帶 docSync、mark_doc_synced；三向相同
@@ -286,7 +286,7 @@ test('待修復與出處檢查只看生效的事實（被擱置的不列）；�
   const r = s.remember('s1', { subjectId: s.db.prepare('SELECT subject_id FROM facts WHERE id = ?').get(a).subject_id, predicate: '住在', objectText: '巷裡', canon: 'proposed', docSync: 'pending', audience: 'public', author: 't' }).factId;
   s.db.prepare("UPDATE facts SET doc_state = 'pending' WHERE id = ?").run(b);
   s.db.prepare("UPDATE facts SET status = 'held' WHERE id IN (?, ?)").run(b, r);
-  assert.deepEqual(s.listRepairs('s1'), []);
+  assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }), []);
   assert.deepEqual(checkSources(s, 's1', { root: docs }).map((x) => x.factId), [a]);
   s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
   const 乙 = s.upsertEntity('soc', { type: 'person', name: '乙某' }).entityId;

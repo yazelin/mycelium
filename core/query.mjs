@@ -612,6 +612,37 @@ export function listConflicts(store, space, { status, audiences } = {}) {
   return out;
 }
 
+// ---- 待修復紀錄與出處查詢（Task 9；第二輪 C1：沿用查詢的引用可見範圍）----
+// 事實本身生效、看得到；客體鏈逐層核對（renderObject，引用看不到的事實就整筆不列）。不看作品範圍、
+// 不排除被更正的事實（文件還寫著舊句子，照樣要修）。輸出照 cleanFact 清掉看不到的引用欄位；
+// corrected_by（更正事件 id）指向的新事實看不到、不生效或不存在時也清成 null，只撤回的更正跟著對象事實（同 listEvents）。
+function docFacts(store, isVisible, rows) {
+  return rows.filter((f) => live(f) && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)).map((f) => {
+    const out = cleanFact(store, f, isVisible);
+    if (out.corrected_by != null && out.corrected_by !== '') {
+      const e = get(store, "SELECT by_fact FROM fact_events WHERE op_id = ? AND kind = 'correct' AND fact_id = ?", out.corrected_by, f.id);
+      const g = e?.by_fact != null ? get(store, 'SELECT audience, status FROM facts WHERE id = ?', e.by_fact) : null;
+      if (!e || (e.by_fact != null && (!g || !live(g) || !isVisible(g)))) out.corrected_by = null;
+    }
+    return out;
+  });
+}
+
+// 待修復的事實（doc_state = 'pending'），依 id 排序。audiences 必填。
+export function listRepairs(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'listRepairs');
+  return docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND doc_state = 'pending' ORDER BY id", space));
+}
+
+// 出處的檔案與引用雜湊相同的事實（Task 12 匯入判重複用），依 id 排序。audiences 必填。
+export function findBySource(store, space, file, quoteHash, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'findBySource');
+  return docFacts(store, isVisible, all(store, `SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL
+    AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`, space, file ?? null, quoteHash ?? null));
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -623,5 +654,7 @@ export function attachQueries(store) {
   store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
   store.listConflicts = (space, opts) => listConflicts(memoized(store), space, opts);
   store.affectedFacts = (space, opts) => affectedFacts(memoized(store), space, opts);
+  store.listRepairs = (space, opts) => listRepairs(memoized(store), space, opts);
+  store.findBySource = (space, file, quoteHash, opts) => findBySource(memoized(store), space, file, quoteHash, opts);
   return store;
 }
