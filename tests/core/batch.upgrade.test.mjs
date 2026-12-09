@@ -137,7 +137,8 @@ test('第五輪：上一版讓版本 1 紀錄接到被擱置清單的同名點�
   const d = check(cfg);
   assert.deepEqual(d.episodes, []);
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind]), [['op-B-0020:0', 'time_list_overwrite'], [ep.id, 'time_point_ref_held']]);
-  assert.deepEqual(d.held_points.map((h) => h.id), ['y']);
+  // 第六輪起 t0 到 t10 也登記（相鄰點或先後跟 y 變了）
+  assert.deepEqual(d.held_points.map((h) => h.id).sort(), [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'].sort());
 });
 
 // 第五輪：沒有 held_points 的舊庫（這張表加入之前建的）開啟時要整個重播補回登記，不能留空表。
@@ -150,5 +151,29 @@ test('第五輪：少了 held_points 表的庫，重開＝全新重建（登記�
   raw.exec('DROP TABLE held_points');
   raw.close();
   const d = check(cfg);
-  assert.deepEqual(d.held_points.map((h) => [h.id, h.conflict]), [['y', 'op-B-0020:0']]);
+  assert.deepEqual(d.held_points.map((h) => h.id).sort(), [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'].sort());
+  assert.ok(d.held_points.every((h) => h.conflict === 'op-B-0020:0'));
+});
+
+// 第六輪 I1：REPLAY_REV 26。上一版（25）兩邊相鄰點都變才登記，整段搬移的兩點區塊一點都不登記，
+// 下一筆版本 1 紀錄接到另一台的 b1。上一版留下的庫：held_points 沒有 b0、b1，紀錄 p 生效。
+test('第六輪：上一版漏登整段搬移、紀錄接到另一台同名點的庫，升級重開＝全新重建＝再次重開', () => {
+  const ids = ['b0', 'b1'];
+  const remote = ids.map((id, i) => mkOp('insert_time_point', { id, label: `A 的 ${id}`, after: i ? ids[i - 1] : 't0' }, 10 + i, { v: 2 }));
+  const up = batch([{ type: 'set_chapters', v: 2, data: { chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), ...ids] } }], 20, 'B');
+  const ep = mkOp('log_episode', { episodeId: 'p', at: 'b1', source: 's', audience: 'public', body: '丙到了' }, 21, { dev: 'B' });
+  const cfg = cfgWith([...baseOps(), ...remote, up]);
+  openStore(cfg).close();
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(ep) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare("DELETE FROM held_points WHERE id IN ('b0', 'b1')").run();
+  raw.prepare(`INSERT INTO episodes(id, space, at, source, audience, body, entity_ids_json, hlc, created_op)
+    VALUES ('p', 's1', 'b1', 's', 'public', '丙到了', '[]', ?, ?)`).run(ep.hlc, ep.id);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(ep.id, ep.hlc);
+  raw.prepare("UPDATE meta SET value = '25' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes, []);
+  assert.ok(['b0', 'b1'].every((id) => d.held_points.some((h) => h.id === id)));
+  assert.deepEqual(d.conflicts.find((c) => c.id === ep.id).kind, 'time_point_ref_held');
 });
