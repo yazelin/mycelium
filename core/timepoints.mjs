@@ -389,10 +389,14 @@ export function newlyInverted(db, space, oldIds, newIds) {
 // set_chapters 與帶 chapters 的 create_space 共用。回傳 'held' 表示被擱置。
 //   沒用過增量操作：照舊整份覆寫；例外是章節軸的空間裡，新清單少了已被引用的點，擱置（設計 5.1）。
 //   用過增量操作：新清單要包含現有全部的點而且相對順序不變，多出來的每個點插在清單裡它前一項之後；否則擱置。
-// 清單被擱置（或決定不採用）時要登記的時間點（Task 11 第五輪 I1）：清單裡現在不存在的點，與前後兩個相鄰點都跟現在不同的點。
-// 寫的人用清單把這些點放在他看到的位置；被擱置後，這些 id 可能指向另一台放在別處的同名點，後續引用分不出指的是哪一個，跟著擱置。
-// 只有一邊相鄰點變了（例如另一台在它前面插了點）的既有點不登記，免得既有點的引用都被擱置；被搬到別處的點兩邊相鄰點都會變。
-// （不用最長一致子序列：平手時會留下被搬動的點、改登記旁邊沒動的點。）沒有清單或格式不對回空陣列。
+// 清單被擱置（或決定不採用）時要登記的時間點（Task 11 第五輪 I1、第六輪 I1）：寫的人用清單把這些點放在他看到的位置；
+// 被擱置後，這些 id 可能指向另一台放在別處的同名點，後續引用分不出指的是哪一個，跟著擱置。寧可誤報不可漏報，登記三種點的聯集：
+//   1. 清單裡現在不存在的點。
+//   2. 前一個點或後一個點跟現在不同的點（任一邊；第六輪改，兩邊都變才算會漏掉整段搬移的兩端）。
+//   3. 跟清單裡任何一個點的先後跟現在相反的點（用前綴最大、後綴最小的現在位置判斷，O(n)）：整段搬移時，
+//      區塊中間的點兩邊相鄰點都沒變，靠這條登記。
+// 代價（主線 2026-12-09 裁定接受的誤報）：另一台在 t0 後插了 y、清單把 y 放在最後，t0 到 t10 全部跟 y 先後相反或相鄰點變了，
+// 都會登記，之後對它們的引用擱置到作者決定（保留先到者則一直擱置，要引用就對那筆擱置選改採後到者）。沒有清單或格式不對回空陣列。
 function listHeldPoints(db, op) {
   const items = op.data?.chapters;
   if (!Array.isArray(items)) return [];
@@ -401,15 +405,20 @@ function listHeldPoints(db, op) {
   const sp = get(db, 'SELECT * FROM spaces WHERE id IS ?', nul(op.space));
   const cur = sp?.time_axis === 'chapter' ? currentIds(db, sp) : [];
   const ids = [...new Set(points.map((p) => p.id).filter((id) => typeof id === 'string' && id !== ''))];
-  const near = (list) => new Map(list.map((id, i) => [id, [list[i - 1] ?? null, list[i + 1] ?? null]]));
-  const now = near(cur);
-  const want = near(ids);
-  return ids.filter((id) => {
-    if (!now.has(id)) return true;
-    const [p0, n0] = now.get(id);
-    const [p1, n1] = want.get(id);
-    return p0 !== p1 && n0 !== n1;
+  const at = new Map(cur.map((id, i) => [id, i]));
+  const out = new Set(ids.filter((id) => !at.has(id)));
+  ids.forEach((id, i) => {
+    if (!at.has(id)) return;
+    const j = at.get(id);
+    if ((cur[j - 1] ?? null) !== (ids[i - 1] ?? null) || (cur[j + 1] ?? null) !== (ids[i + 1] ?? null)) out.add(id);
   });
+  // 先後相反：前面有現在位置比它大的點，或後面有現在位置比它小的點（只比兩邊都有的點）
+  const pos = ids.map((id) => (at.has(id) ? at.get(id) : null));
+  let max = -1;
+  pos.forEach((v, i) => { if (v == null) return; if (v < max) out.add(ids[i]); max = Math.max(max, v); });
+  let min = Infinity;
+  for (let i = pos.length - 1; i >= 0; i--) { const v = pos[i]; if (v == null) continue; if (v > min) out.add(ids[i]); min = Math.min(min, v); }
+  return ids.filter((id) => out.has(id));
 }
 HELD_POINTS.create_space = listHeldPoints;
 HELD_POINTS.set_chapters = listHeldPoints;
