@@ -91,7 +91,8 @@ function gen(r) {
       const id = `n${i}`;
       const at = T[2 + r.int(8)];
       // 第四輪：新事實作品多半同舊事實（Store 的預設）；第五輪：兩成試寫別的作品（較寬、較窄、旁支），套用層要略過
-      const sw = r.int(5) === 0 ? r.pick([null, 'w', 'w2', 'w3', 'w4']) : (workOf.get(target) ?? null);
+      // 不寫作品是舊格式（套用層照舊），只在舊事實不分作品時才用
+      const sw = r.int(5) === 0 ? r.pick(['w', 'w2', 'w3', 'w4', ...(workOf.get(target) == null ? [null] : [])]) : (workOf.get(target) ?? null);
       op = mkOp('supersede', { oldFactId: target, oldFactGen: made.get(target), at, atGen: seedNode(at), route: null,
         fact: { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS),
           ...(sw ? { work: sw, workGen: works[sw] } : {}) } }, k, { dev, v: 4 });
@@ -102,6 +103,19 @@ function gen(r) {
       const at = T[2 + r.int(8)];
       op = mkOp('invalidate', { factId: target, factGen: made.get(target), at, atGen: seedNode(at) }, k, { dev, v: 2 });
       held.push(op.id); // 第二輪：對已被更正的事實的失效會擱置成 corrected_target
+    } else if (roll < 69) {
+      // 複審四 R4-M2：remember.supersedes（一半一次取代兩條）；新事實作品多半同舊事實，兩成試寫別的作品（套用層要略過）
+      const id = `m${i}`;
+      const olds = [...new Set([target, ...(r.int(2) ? [r.pick([...made.keys()])] : [])])];
+      // 不寫作品是舊格式（套用層照舊、不檢查），只在舊事實都不分作品時才用；作品不一致時寫第一條的，套用層要略過
+      const same = workOf.get(olds[0]) ?? null;
+      const mw = r.int(5) === 0 ? r.pick(['w', 'w2', 'w3', 'w4', ...(olds.every((o) => workOf.get(o) == null) ? [null] : [])]) : same;
+      const at = T[2 + r.int(8)];
+      op = mkOp('remember', { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS),
+        validFrom: at, validFromGen: seedNode(at), supersedes: olds, supersedesGen: olds.map((o) => made.get(o)), ...(mw ? { work: mw, workGen: works[mw] } : {}) }, k, { dev, v: 4 });
+      made.set(id, op.id);
+      workOf.set(id, mw);
+      held.push(op.id);
     } else if (roll < 75) {
       const id = `r${i}`;
       op = mkOp('remember', { factId: id, subjectId: 'e4', predicate: '聽說', object: { kind: 'fact', id: target }, objectGen: made.get(target), audience: 'public',
@@ -153,7 +167,9 @@ function oneAtATime(db, where) {
   const parent = new Map(facts.map((f) => [f.id, f.id]));
   const find = (x) => { while (parent.get(x) !== x) x = parent.get(x); return x; };
   for (const e of db.prepare(`SELECT fact_id, by_fact FROM fact_events WHERE status = 'active' AND by_fact IS NOT NULL
-      AND kind IN ('correct', 'supersede') AND (route IS NULL OR route = '')`).all()) {
+      AND kind IN ('correct', 'supersede') AND (route IS NULL OR route = '')
+      AND NOT (kind = 'supersede' AND (SELECT COUNT(*) FROM fact_events s WHERE s.by_fact = fact_events.by_fact AND s.kind = 'supersede' AND s.status = 'active') > 1)`).all()) {
+    // R4-M2：remember.supersedes 一次取代多條，是把不同的事實收成一條，不算同一條的版本，不連族（各自在取代時間點結束）
     if (parent.has(e.fact_id) && parent.has(e.by_fact)) parent.set(find(e.fact_id), find(e.by_fact));
   }
   for (const [q, chain] of Object.entries(CHAINS)) {
@@ -198,12 +214,14 @@ function familyOf(db, extra) {
   }
   return find;
 }
-const opWork = (op) => (op.type === 'correct' ? op.data?.work : op.type === 'supersede' ? op.data?.fact?.work : null) ?? null;
+const opWork = (op) => (op.type === 'correct' ? op.data?.work : op.type === 'supersede' ? op.data?.fact?.work
+  : op.type === 'remember' && op.data?.supersedes?.length ? op.data?.work : null) ?? null;
 function noVanish(before, db, op, where) {
   const w = opWork(op);
   if (w == null) return 0;
   const after = shownAt(db);
   const find = familyOf(db, before.links);
+  const active = new Set(db.prepare("SELECT id FROM facts WHERE status = 'active'").all().map((f) => f.id));
   let checked = 0;
   for (const [q, chain] of Object.entries(CHAINS)) {
     if (chain.includes(w)) continue;
@@ -211,6 +229,8 @@ function noVanish(before, db, op, where) {
       const now = new Set([...after[`${q}|${t}`]].map(find));
       // before 另外帶 links，鍵是 q|t
       for (const id of before[`${q}|${t}`]) {
+        // 到達順序造成的擱置（例如同一條被兩筆取代，先到的反而 hlc 較晚、改成待決；引用它的事實連帶擱置）另有檢查，這裡只看仍生效的
+        if (!active.has(id)) continue;
         checked++;
         assert.ok(now.has(find(id)), `${where}${op.id}（作品 ${w}）讓查 ${q} 在 ${T[t]} 原本成立的 ${id} 那一族變成零條`);
       }
@@ -252,7 +272,7 @@ function invariants(d, where) {
 
 test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}），任意到達順序相同、快取一致、held 不外漏、等級不降`, () => {
   const r = rng(SEED);
-  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0, nested: 0, chained: 0, ownTimeline: 0, lower: 0 };
+  const seen = { dc: 0, cd: 0, dcResolved: 0, cdResolved: 0, corrected: 0, scoped: 0, held: 0, ignored: 0, ct: 0, ctResolved: 0, inherited: 0, nested: 0, chained: 0, ownTimeline: 0, lower: 0, remSup: 0, remSupMulti: 0 };
   const quiet = console.warn;
   console.warn = () => {};
   try {
@@ -267,6 +287,9 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
       oneAtATime(mem, where);
       seen.chained += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active'
         && want.fact_events.some((x) => x.kind === 'correct' && x.status === 'active' && x.by_fact === e.fact_id)).length;
+      { const rs = want.fact_events.filter((e) => e.kind === 'supersede' && e.status === 'active' && /:s\d+$/.test(e.id));
+        seen.remSup += rs.length;
+        seen.remSupMulti += new Set(rs.filter((e) => rs.some((x) => x !== e && x.by_fact === e.by_fact)).map((e) => e.by_fact)).size; }
       seen.ownTimeline += want.fact_events.filter((e) => e.kind === 'correct' && e.status === 'active' && e.work != null && e.by_fact != null
         && want.fact_events.some((x) => x.kind === 'supersede' && x.status === 'active' && x.fact_id === e.by_fact)).length;
       mem.close();
@@ -306,7 +329,7 @@ test(`性質測試（Task 8）：${CASES} 組亂數更正序列（種子 ${SEED}
   } finally { console.warn = quiet; }
   if (process.env.PROP_SHOW) console.error(J(seen));
   enough(seen.dc >= 20 && seen.cd >= 20 && seen.dcResolved >= 3 && seen.cdResolved >= 3 && seen.corrected >= 50 && seen.scoped >= 20
-    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10 && seen.nested >= 10 && seen.chained >= 10 && seen.ownTimeline >= 5 && seen.lower >= 1000, `涵蓋量不足：${J(seen)}`);
+    && seen.held >= 30 && seen.ignored >= 3 && seen.ct >= 10 && seen.ctResolved >= 2 && seen.inherited >= 10 && seen.nested >= 10 && seen.chained >= 10 && seen.ownTimeline >= 5 && seen.lower >= 1000 && seen.remSup >= 30 && seen.remSupMulti >= 5, `涵蓋量不足：${J(seen)}`);
 });
 
 // 拿來竄改的更正：生效、有新事實、不分作品、不是作者明示接受的較低等級
