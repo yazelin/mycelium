@@ -401,15 +401,22 @@ test('I1：依賴者有兩個批內上游，只有一個生效時改採後到者
 });
 
 test('I1：上游只算序號比它小的；後面才插入的同名點（也被擱置）不擋它，它引用的是批外已有的那個點', () => {
-  const later = batch([
+  // 版本 2 的事實帶世代（寫的人看到的節點）：y 指的是批外 tpY 那個點，第三筆的同名插入不算上游
+  const later = (fact) => batch([
     { type: 'insert_time_point', data: { id: 'x', label: 'xx', after: 't1' }, v: 2 },
-    { type: 'remember', data: { factId: 'multi', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 'x', validTo: 'y', audience: 'public' } },
+    fact,
     { type: 'insert_time_point', data: { id: 'y', label: 'yy', after: 't8' }, v: 2 },
   ], 20, 'B');
-  const d = assertThreeWay([...baseOps(), tpA, tpY, later, take(0, 30), take(1, 31)]);
+  const base = { factId: 'multi', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 'x', validTo: 'y', audience: 'public' };
+  const v2 = later({ type: 'remember', v: 2, data: { ...base, subjectKind: 'entity', objectKind: 'text', validFromGen: 'op-B-0020:0:0', validToGen: `${tpY.id}:0` } });
+  const d = assertThreeWay([...baseOps(), tpA, tpY, v2, take(0, 30), take(1, 31)]);
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]),
     [['op-B-0020:0', 'time_point_clash', 'resolved'], ['op-B-0020:1', 'batch_dependent', 'resolved'], ['op-B-0020:2', 'time_point_clash', 'pending']]);
   assert.ok(d.facts.find((f) => f.id === 'multi'));
+  // 版本 1（不帶世代）：y 有一筆同名插入被擱置，認不出指的是哪一個，保守擱置（第五輪 I2），改採後到者也不照套
+  const v1 = assertThreeWay([...baseOps(), tpA, tpY, later({ type: 'remember', data: base }), take(0, 30), take(1, 31)]);
+  assert.equal(v1.conflicts.find((c) => c.id === 'op-B-0020:1').status, 'pending');
+  assert.equal(v1.facts.find((f) => f.id === 'multi'), undefined);
 });
 
 test('I1：依賴鏈（第三筆依賴第二筆、第二筆依賴第一筆）：第一筆沒生效，第三筆就不能照套', () => {
