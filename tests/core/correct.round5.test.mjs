@@ -131,3 +131,29 @@ test('I-1：好幾條較具體的更正時，指引指向新事實作品裡最�
   assert.throws(() => s.correct('s1', xg, { work: W2, fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' }), new RegExp(`蓋過它的那條 ${xw2}`));
   s.close();
 });
+
+test('R4-M1：蓋過它的那條已再被更正時，指引往下追到那部作品現行的新事實；途中有看不到的就不帶 id', () => {
+  const { s, 甲, W1, W2 } = story();
+  const R = (text) => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: text, validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  const C = (id, work, text, aud = 'public') => s.correct('s1', id, { ...(work ? { work } : {}), fact: { objectText: text, canon: 'source', audience: aud }, reason: '改', audience: 'public' }).factId;
+  const y = R('城裡');
+  const y2 = C(y, W2, '村裡');
+  const y2g = C(y2, null, '堂裡');
+  const yg = C(y, null, '巷裡');
+  let msg = '';
+  try { C(yg, W2, '谷裡'); } catch (e) { msg = e.message; }
+  assert.match(msg, new RegExp(`蓋過它的那條 ${y2g}`));
+  assert.ok(!msg.includes(y2));
+  assert.ok(C(y2g, null, '照指引'));
+  // 往下追到的現行新事實是私下的（可見範圍不含這次根據的 public）：不帶 id
+  const z = R('海邊');
+  const z2 = C(z, W2, '山上');
+  const z2p = C(z2, null, '王城', 'person:p1');
+  const zg = C(z, null, '村裡');
+  msg = '';
+  try { C(zg, W2, '谷裡'); } catch (e) { msg = e.message; }
+  assert.match(msg, /會被.*蓋過/);
+  assert.ok(!msg.includes(z2) && !msg.includes(z2p));
+  assert.match(msg, /list_events/);
+  s.close();
+});

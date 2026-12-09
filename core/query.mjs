@@ -123,7 +123,25 @@ function overrideOf(db, sc, cur, edge) {
 // 回 { by } 或 null；新事實不分作品（到處都看得到）時不判斷，回 null。
 export function correctionOverride(db, oldFactId, scopeWork, newWork) {
   if (newWork == null || newWork === '') return null;
-  return overrideOf(db, { chain: new Set(workChain(db, newWork)) }, `(新事實)`, { fact_id: oldFactId, work: scopeWork ?? null });
+  const chain = workChain(db, newWork);
+  const ov = overrideOf(db, { chain: new Set(chain) }, `(新事實)`, { fact_id: oldFactId, work: scopeWork ?? null });
+  if (!ov || ov.by == null) return ov;
+  // 複審四 R4-M1：蓋過它的那條自己又被更正時，往下追到那部作品現行的新事實（範圍在鏈上最具體的優先，再來是不分作品的）。
+  // path 是一路經過的新事實（給 Store 逐一核對可見範圍）；途中是撤回就沒有現行的新事實，by 改成 null。
+  const path = [ov.by];
+  const seen = new Set(path);
+  let cur = ov.by;
+  for (;;) {
+    const cors = db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id").all(cur);
+    const scoped = cors.filter((c) => c.work != null && chain.includes(c.work)).sort((a, b) => chain.indexOf(a.work) - chain.indexOf(b.work))[0];
+    const next = scoped ?? cors.find((c) => c.work == null);
+    if (!next) break;
+    if (next.by_fact == null || seen.has(next.by_fact)) return { by: null, path };
+    cur = next.by_fact;
+    seen.add(cur);
+    path.push(cur);
+  }
+  return { by: cur, path };
 }
 // 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
 function shown(store, f, isVisible) {

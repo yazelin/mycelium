@@ -1193,8 +1193,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         // 套用層並行到達時照現有規則（每個時間點一種說法），不在這裡擋。
         const ov = story ? correctionOverride(db, old.id, work ?? null, nf.work ?? null) : null;
         if (ov) {
-          const byRow = ov.by ? get('SELECT audience FROM facts WHERE id = ?', ov.by) : null;
-          const seenBy = byRow && (byRow.audience === 'public' || byRow.audience === audience);
+          // 複審四 R4-M1：往下追的每一條新事實都要在這次的可見範圍裡才帶 id
+          const seenBy = ov.by != null && (ov.path ?? [ov.by]).every((id) => {
+            const row = get('SELECT audience FROM facts WHERE id = ?', id);
+            return row && (row.audience === 'public' || row.audience === audience);
+          });
           throw new Error(`這筆更正的新事實在作品 ${nf.work} 會被較具體的更正蓋過，任何帶作品的查詢都看不到；`
             + (seenBy ? `請改更正蓋過它的那條 ${ov.by}` : '請改更正在那部作品生效的那條（用 list_events 查這條事實的更正）'));
         }
