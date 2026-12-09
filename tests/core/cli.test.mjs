@@ -112,7 +112,7 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
   const 甲 = store.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
   const ref = (q, l) => makeSourceRef({ path: '設定/人物.md', locator: l, fileText: DOC, quote: q });
   const a = store.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: ref('甲住在城裡，每天清晨到河邊打水。', 'L3'), audience: 'public' }).factId;
-  const b = store.remember('s1', { subjectId: 甲, predicate: '鄰居', objectText: '乙', canon: 'source', sourceRef: ref('乙是甲的鄰居，兩家只隔一道矮牆。', 'L5'), audience: 'public' }).factId;
+  const b = store.remember('s1', { subjectId: 甲, predicate: '鄰居', objectText: '乙', canon: 'source', sourceRef: ref('乙是甲的鄰居，兩家只隔一道矮牆。', 'L5'), audience: 'person:p1' }).factId; // 作者本機的全量檢查：私下的也列
   store.close();
   const ok = run(root, 'check-sources', '--space', 's1', '--root', docs);
   assert.equal(ok.status, 0, ok.stderr);

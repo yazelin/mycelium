@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { sourceFacts, authorSourceFacts } from './query.mjs';
 
 const CONTEXT = 16;
 const HASH_RE = /^sha256:[0-9a-f]{64}$/;
@@ -158,11 +159,25 @@ function mdFiles(root) {
   return out.sort();
 }
 
-// 這個空間每條生效、帶出處位置的事實，回 [{ factId, state, path?, line? }]（依事實 id 排序）。
-// missing 的 path 是原本記的檔案（沒有行號），方便找。audiences 給了就只回看得到的事實（可見範圍逐字比對）。
+// 這個空間每條生效、帶出處位置、看得到的事實，回 [{ factId, state, path?, line? }]（依事實 id 排序）。
+// missing 的 path 是原本記的檔案（沒有行號），方便找。audiences 必填，可見範圍規則同 listRepairs（第二輪 C1、I1）。
 export function checkSources(store, space, { root, audiences } = {}) {
+  const files = docFiles(root);
+  return runChecks(files, sourceFacts(store, space, { audiences }), root);
+}
+
+// 作者本機的全量檢查（命令列 check-sources 用）：不分可見範圍，列出每條生效、帶出處的事實。不接 MCP。
+export function checkSourcesAsAuthor(store, space, { root } = {}) {
+  const files = docFiles(root);
+  return runChecks(files, authorSourceFacts(store, space), root);
+}
+
+function docFiles(root) {
   if (typeof root !== 'string' || root === '' || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`找不到文件資料夾（root）：${root}`);
-  const files = mdFiles(root);
+  return mdFiles(root);
+}
+
+function runChecks(files, facts, root) {
   const set = new Set(files);
   const cache = new Map();
   const readFile = (p) => {
@@ -170,11 +185,8 @@ export function checkSources(store, space, { root, audiences } = {}) {
     if (!cache.has(p)) cache.set(p, fs.readFileSync(path.join(root, ...p.split('/')), 'utf8'));
     return cache.get(p);
   };
-  const rows = store.db.prepare(`SELECT id, audience, source_ref_json FROM facts WHERE space = ? AND status = 'active' AND source_ref_json IS NOT NULL ORDER BY id`).all(space);
-  const seen = audiences == null ? rows : rows.filter((r) => audiences.includes(r.audience));
-  return seen.map((r) => {
-    const ref = JSON.parse(r.source_ref_json);
+  return facts.map(({ id, sourceRef: ref }) => {
     const at = locate(ref, readFile, () => files);
-    return { factId: r.id, ...at, ...(at.state === 'missing' ? { path: ref.path } : {}) };
+    return { factId: id, ...at, ...(at.state === 'missing' ? { path: ref.path } : {}) };
   });
 }

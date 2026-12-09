@@ -643,6 +643,20 @@ export function findBySource(store, space, file, quoteHash, { audiences } = {}) 
     AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`, space, file ?? null, quoteHash ?? null));
 }
 
+// 帶出處的事實（check_sources 用），依 id 排序，回 [{ id, sourceRef }]。audiences 必填，規則同 listRepairs。
+export function sourceFacts(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'checkSources');
+  return docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL ORDER BY id', space))
+    .map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
+}
+// 作者本機的全量檢查（命令列 check-sources）：不過可見範圍濾網，只看生效。只給作者自己的入口用，不接 MCP。
+export function authorSourceFacts(store, space) {
+  spaceRow(store, space);
+  return all(store, 'SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL ORDER BY id', space)
+    .filter(live).map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);

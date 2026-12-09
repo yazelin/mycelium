@@ -8,7 +8,7 @@ import { openStore, isValidOp } from '../core/store.mjs';
 import { sync, rebuild } from '../core/sync.mjs';
 import { compareOps } from '../core/apply.mjs';
 import { runMcp } from '../core/mcp.mjs';
-import { checkSources } from '../core/sources.mjs';
+import { checkSourcesAsAuthor } from '../core/sources.mjs';
 
 const USAGE = `用法：mycelium <指令> [選項]
 指令：
@@ -94,7 +94,8 @@ async function main() {
       const root = need('root', '--root');
       const sp = store.listSpaces().find((s) => s.id === id);
       if (!sp) { process.stderr.write(`找不到空間：${id}\n`); process.exit(1); }
-      const rows = checkSources(store, id, { root });
+      // 作者本機的全量檢查：走獨立的作者入口（不分可見範圍），MCP 的 check_sources 一律要帶 audiences。
+      const rows = checkSourcesAsAuthor(store, id, { root });
       process.stdout.write(rows.map((r) => `${r.state}\t${r.factId}\t${r.path ?? ''}${r.line != null ? `:${r.line}` : ''}\n`).join(''));
       if (rows.some((r) => r.state !== 'match')) process.exitCode = 1;
     } else if (cmd === 'mcp') {

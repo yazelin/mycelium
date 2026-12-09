@@ -227,7 +227,7 @@ test('mark_doc_synced：兩台各自更新出處，依 hlc 後寫者為準；每
 
 // ---- checkSources（讀 root 底下的 .md 檔）----
 import fs from 'node:fs';
-import { checkSources } from '../../core/sources.mjs';
+import { checkSources, checkSourcesAsAuthor } from '../../core/sources.mjs';
 
 const write = (root, rel, text) => { const p = path.join(root, ...rel.split('/')); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
 function sourcedStory() {
@@ -245,7 +245,7 @@ test('checkSources：每條帶出處的生效事實一列，依事實 id 排序�
   const { s, docs, a, b, R } = sourcedStory();
   const c = R('谷裡', ref, { audience: 'person:p1' });
   const p = s.remember('s1', { subjectId: s.db.prepare('SELECT subject_id FROM facts WHERE id = ?').get(a).subject_id, predicate: '住在', objectText: '巷裡', canon: 'proposed', audience: 'public', author: 't' }).factId;
-  const all = checkSources(s, 's1', { root: docs });
+  const all = checkSourcesAsAuthor(s, 's1', { root: docs });
   assert.deepEqual(all.map((r) => r.factId), [a, b, c].sort());
   assert.ok(!all.some((r) => r.factId === p));
   assert.ok(all.every((r) => r.state === 'match'));
@@ -274,10 +274,10 @@ test('checkSources：略過 .git 與 node_modules 底下的檔、不是 .md 的�
   fs.rmSync(path.join(docs, '設定'), { recursive: true });
   for (const dir of ['.git', 'node_modules', 'sub/node_modules']) write(docs, `${dir}/人物.md`, DOC);
   write(docs, '設定/人物.txt', DOC);
-  assert.equal(checkSources(s, 's1', { root: docs }).find((r) => r.factId === a).state, 'missing');
+  assert.equal(checkSourcesAsAuthor(s, 's1', { root: docs }).find((r) => r.factId === a).state, 'missing');
   write(docs, '其他/人物.md', DOC);
-  assert.deepEqual(checkSources(s, 's1', { root: docs }).find((r) => r.factId === a), { factId: a, state: 'moved', path: '其他/人物.md', line: 3 });
-  assert.throws(() => checkSources(s, 's1', { root: path.join(docs, '沒有這個資料夾') }), /root/);
+  assert.deepEqual(checkSourcesAsAuthor(s, 's1', { root: docs }).find((r) => r.factId === a), { factId: a, state: 'moved', path: '其他/人物.md', line: 3 });
+  assert.throws(() => checkSourcesAsAuthor(s, 's1', { root: path.join(docs, '沒有這個資料夾') }), /root/);
   s.close();
 });
 
@@ -287,7 +287,7 @@ test('待修復與出處檢查只看生效的事實（被擱置的不列）；�
   s.db.prepare("UPDATE facts SET doc_state = 'pending' WHERE id = ?").run(b);
   s.db.prepare("UPDATE facts SET status = 'held' WHERE id IN (?, ?)").run(b, r);
   assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }), []);
-  assert.deepEqual(checkSources(s, 's1', { root: docs }).map((x) => x.factId), [a]);
+  assert.deepEqual(checkSourcesAsAuthor(s, 's1', { root: docs }).map((x) => x.factId), [a]);
   s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
   const 乙 = s.upsertEntity('soc', { type: 'person', name: '乙某' }).entityId;
   const g = s.remember('soc', { subjectId: 乙, predicate: '住在', objectText: '城裡', audience: 'public' }).factId;

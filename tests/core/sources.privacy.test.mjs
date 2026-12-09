@@ -94,3 +94,17 @@ test('C1：MCP list_repairs 公開範圍不帶看不到的事實、更正事件�
   for (const hidden of [x.secret, idOf(x.heir), x.epId, x.refFact, x.refRef]) assert.ok(!text.includes(hidden), `MCP 不帶 ${hidden}`);
   x.s.close();
 });
+
+// ---- I1：三個讀取介面預設拒絕；作者本機全量檢查走獨立入口 ----
+import { checkSources, checkSourcesAsAuthor } from '../../core/sources.mjs';
+
+test('I1：checkSources 不給 audiences 丟錯；作者入口 checkSourcesAsAuthor 才回全部', () => {
+  const x = leakyStory();
+  assert.throws(() => checkSources(x.s, 's1', { root: x.docs }), /可見範圍|audiences/);
+  const pub = checkSources(x.s, 's1', { root: x.docs, audiences: ['public'] }).map((r) => r.factId);
+  assert.ok(!pub.includes(x.secret) && !pub.includes(x.refFact) && !pub.includes(x.refRef));
+  assert.ok(pub.includes(x.pub) && pub.includes(x.epFact));
+  const author = checkSourcesAsAuthor(x.s, 's1', { root: x.docs }).map((r) => r.factId);
+  assert.ok(author.includes(x.secret) && author.includes(x.refFact));
+  x.s.close();
+});
