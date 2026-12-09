@@ -1043,6 +1043,11 @@ test('decide 在非互動環境被拒絕', () => {
 16. **I3 時間點鍵分空間**：逐一看過 26 種操作。資料表裡只有時間點的 id 只在空間內唯一（`time_points` 以 `node` 為主鍵、以 `(space, id)` 查），其餘種類的主鍵都是全庫唯一的 `id`。所以只有時間點的鍵寫成 `time_point:["空間","id"]`。`emitBatch` 先查前向引用，再跑 PRECHECKS。
 17. **REPLAY_REV 升到 22**：C1、I1、I3 都會讓上一版補套或重播的結果不同。`batch.upgrade.test.mjs` 把現行程式寫出的庫改成上一版會留下的樣子（replay_rev 記 21），驗證升級重開＝全新重建＝再次重開。
 
+**第三輪（codex 第二次審查 rev11b，主控裁定）**
+
+18. **I1 筆數上限 999999**：子操作序號固定六位（`BATCH_SEQ_DIGITS`），到第 1000001 筆時字串順序會錯。`MAX_BATCH_OPS = 999999` 讓最後一筆的序號是 999998。三處都擋：`emitBatch` 拒絕；`isValidOp` 不收，開啟、補套時略過並警告；套用層當成資料有誤，整批略過。`checkBatchCount(n, max)` 可以注入小上限做邊界測試。版本 4 的 batch 還沒發布過，不會有已存在的超量批次，所以不為這項升 REPLAY_REV。
+19. **M1 同 hlc 的決議**：`declinedOps` 判斷 keep_first 是否排在子操作之後，比的是所屬批次的整筆操作。子操作 hlc 的 `#序號` 只用來排同批內的欄位。REPLAY_REV 升到 23，`batch.upgrade.test.mjs` 補上一版（22）留下的庫，驗證升級重開＝全新重建＝再次重開。
+
 **Files:**
 - Create: `core/oprefs.mjs`
 - Modify: `core/apply.mjs`（`applyOp`、`HANDLERS`、`writeField` 第 74–92 行不改，靠子操作的 `hlc` 解決）、`core/store.mjs`（`emit` 旁邊加 `emitBatch`；匯出 `PRECHECKS`）
