@@ -53,3 +53,34 @@ test('Task 9 的 listRepairs、findBySource 與 listEvents 同樣不漏出隱藏
   assert.equal(s.listEvents('s1', succ, { audiences: ['public', 'person:secret'] }).length, 1);
   s.close();
 });
+
+// ---- 第四輪：listConflicts 給非作者的相關事實也照整筆可見性過濾（客體引用鏈；預設拒絕）----
+import fs from 'node:fs';
+import { mkOp, baseOps } from './helpers/threeway.mjs';
+function storeWithOps(ops) {
+  const root = mkTmp('decide-priv-ops-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return openStore(cfg);
+}
+const seed = (n) => `op-A-0001:${n}`;
+test('listConflicts：相關事實的客體引用看不到的事實時不列它的 id；被擱置的寫入也一樣', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const sec = mkOp('remember', { factId: 'secF', subjectId: 'e2', predicate: '秘密', object: { kind: 'text', text: '藏寶處' }, audience: 'person:secret' }, 9, { v: 2 });
+  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't0', validFromGen: seed(0), audience: 'public' }, 10, { v: 2 });
+  const sup = (factId, at, k, dev, extra) => mkOp('supersede', { oldFactId: 'g0', oldFactGen: g0.id, at, atGen: seed(Number(at.slice(1))), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', audience: 'public', ...extra } }, k, { dev, v: 2 });
+  const sa = sup('gHidden', 't2', 20, 'A', { object: { kind: 'fact', id: 'secF' }, objectGen: sec.id });
+  const sb = sup('gShown', 't4', 21, 'B', { object: { kind: 'text', text: '鄉下' } });
+  // 被擱置、沒有資料列的寫入：引用的時間點不在清單，客體是私密事實
+  const lost = mkOp('remember', { factId: 'rLost', subjectId: 'e1', predicate: '聽說', object: { kind: 'fact', id: 'secF' }, objectGen: sec.id,
+    validFrom: 't99', validFromGen: seed(99), audience: 'public' }, 22, { dev: 'C', v: 2 });
+  const s = storeWithOps([...baseOps(), sec, g0, sa, sb, lost]);
+  const full = s.listConflicts('s1', { audiences: ['public', 'person:secret'] });
+  assert.ok(full.some((c) => c.facts.includes('gHidden')) && full.some((c) => c.facts.includes('rLost')), '情境要先做出兩筆衝突');
+  const pub = s.listConflicts('s1', { audiences: ['public'] });
+  assert.deepEqual(['gHidden', 'rLost', 'secF'].filter((id) => JSON.stringify(pub).includes(id)), []);
+  assert.ok(pub.some((c) => c.facts.includes('gShown')), '被擱置、客體看得到的新事實照常列出');
+  s.close();
+});

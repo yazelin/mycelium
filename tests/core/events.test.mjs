@@ -850,7 +850,7 @@ test('第三輪 5：listConflicts 要帶 audiences；相關事實全看不到的
 // ---- 第四輪 1：衝突的相關對象預設拒絕（判定不了就算看不到）、遞迴追到被擱置操作要建立的事實、決議時加入的依賴寫回 ----
 const PV = 'person:e1';
 const vis = (s, aud) => s.listConflicts('s1', { audiences: aud });
-test('第四輪 1：沒寫進 facts 的私下事實（建立被擱置），公開事實引用它跟著擱置：公開範圍只看得到公開那條、私下那條算看不到', () => {
+test('第四輪 1：沒寫進 facts 的私下事實（建立被擱置），公開事實引用它跟著擱置：公開範圍兩條都看不到（Task 10 第四輪：客體引用看不到的整筆看不到）', () => {
   const rm = mkOp('remove_time_point', { id: 't2', fromNode: seedNode('t2') }, 15, { dev: 'B', v: 2 });
   const secret = mkOp('remember', { factId: 'secret-unwritten', subjectId: 'e1', predicate: '藏著', object: { kind: 'text', text: '信' }, audience: PV,
     validFrom: 't2', validFromGen: seedNode('t2') }, 16, { v: 2 });
@@ -859,8 +859,8 @@ test('第四輪 1：沒寫進 facts 的私下事實（建立被擱置），公�
   const author = vis(s, ['public', PV]);
   assert.deepEqual(author.map((c) => c.conflictId), ['op-A-0016', 'op-A-0017']);
   const pub = vis(s, ['public']);
-  assert.equal(pub.length, 1);
-  assert.deepEqual([pub[0].facts, pub[0].hiddenFacts], [['public-ref'], 1]);
+  // Task 10 第四輪：公開那條的客體引用私下事實，整筆看不到（預設拒絕），兩筆衝突公開範圍都不列
+  assert.deepEqual(pub, []);
   assert.ok(!JSON.stringify(pub).includes('secret-unwritten'), JSON.stringify(pub));
   s.close();
 });

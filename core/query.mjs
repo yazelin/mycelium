@@ -542,16 +542,22 @@ export function listEvents(store, space, factId, { audiences } = {}) {
 
 // 一個相關事實看不看得到（第四輪 1：預設拒絕）：有資料列看它的 audience；沒有資料列、但有被擱置的操作要建立它
 // （任何空間、任何狀態的衝突），每一筆那種操作寫的 audience 都要看得到；判定不了（從來不存在的 id、操作沒寫 audience）算看不到。
+// Task 10 第四輪：客體引用鏈也要看得到（同 wholeSeen 的引用鏈規則）。有資料列時用 renderObject 逐層核對；
+// 被擱置的寫入，客體引用的事實要整筆看得到（wholeSeen）。衝突的對象本來就常是被擱置的事實，這條事實自己的 status 不看。
 function factSeen(store, isVisible, id) {
-  const f = get(store, 'SELECT audience FROM facts WHERE id = ?', id);
-  if (f) return isVisible(f);
+  const f = get(store, 'SELECT * FROM facts WHERE id = ?', id);
+  if (f) return isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok);
   const creators = all(store, "SELECT held_json FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ?", id);
   if (!creators.length) return false;
   return creators.every((c) => {
     let o = {};
     try { o = JSON.parse(c.held_json ?? '{}'); } catch { return false; }
     const d = o.type === 'supersede' || o.type === 'correct' ? o.data?.fact : o.data; // supersede、correct 的新事實
-    return typeof d?.audience === 'string' && isVisible({ audience: d.audience });
+    if (typeof d?.audience !== 'string' || !isVisible({ audience: d.audience })) return false;
+    const obj = d.object?.kind === 'fact' ? d.object.id : d.objectFact;
+    if (obj == null) return true;
+    const g = typeof obj === 'string' ? get(store, 'SELECT * FROM facts WHERE id = ?', obj) : null;
+    return !!g && wholeSeen(store, g, isVisible);
   });
 }
 // 呼叫者是不是作者本人（全部可見範圍）：資料庫裡出現過的每一個 audience 都在 audiences 裡（第四輪 2、第五輪 1）。
