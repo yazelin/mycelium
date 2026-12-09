@@ -223,3 +223,40 @@ test('I-a：原作、續作都有範圍內的更正時，取作品鏈上最具�
   assert.deepEqual(['t3', 't5', 't7'].map((t) => ask(s, W2, t)), [['鎮上'], ['鎮上'], ['山上']]);
   s.close();
 });
+
+// ---- 主控 12-09 裁定：取代的新事實的作品不能比舊事實的寬 ----
+
+test('取代的作品：續作的事實不能取代成原作或不分作品的新事實（supersede、remember.supersedes）；同作品或更窄可以', () => {
+  const { s, 甲, W1, W2 } = story();
+  const y = () => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W2, audience: 'public', author: 't' }).factId;
+  const a = y();
+  assert.throws(() => s.supersede('s1', a, { at: 't5', objectText: '山上', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*不然新事實會出現在舊事實本來看不到的作品/);
+  assert.ok(s.supersede('s1', a, { at: 't5', objectText: '山上', audience: 'public', author: 't' }).factId); // 預設同舊事實
+  const b = y();
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*請給 work/);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', audience: 'public', author: 't' }), /取代的新事實的作品（不分作品）.*請給 work/);
+  assert.ok(s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W2, audience: 'public', author: 't' }).factId);
+  // 原作的事實取代成續作的新事實（較窄）可以
+  const c = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  assert.ok(s.supersede('s1', c, { at: 't5', objectText: '山上', work: W2, audience: 'public', author: 't' }).factId);
+  s.close();
+});
+
+test('取代的作品：套用層對明寫較寬作品的 supersede、remember.supersedes 當格式錯略過（三向相同）；沒寫作品的舊格式照舊', (t) => {
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const y0 = mkOp('remember', { factId: 'y0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, work: 'w2', workGen: w2.id,
+    validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source' }, 11, { v: 4 });
+  const supW1 = sup(20, 'A', { oldFactId: 'y0', oldFactGen: y0.id, at: 't5', factId: 'm1', text: '山上', work: 'w1' });
+  const remW1 = mkOp('remember', { factId: 'm2', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '河邊' }, work: 'w1', workGen: w1.id,
+    validFrom: 't6', validFromGen: seedNode('t6'), supersedes: ['y0'], supersedesGen: [y0.id], audience: 'public', canon: 'source' }, 21, { v: 4 });
+  const d = assertThreeWay([...wBase(), y0, supW1, remW1]);
+  assert.deepEqual([d.facts.find((f) => f.id === 'm1'), d.facts.find((f) => f.id === 'm2'), d.fact_events.filter((e) => e.fact_id === 'y0'), d.conflicts],
+    [undefined, undefined, [], []]);
+  assert.ok(warns.some((w) => /取代的新事實的作品/.test(w)));
+  // 沒寫作品（舊格式的寫法）照舊套用
+  const plain = mkOp('supersede', { oldFactId: 'y0', oldFactGen: y0.id, at: 't5', atGen: seedNode('t5'), route: null,
+    fact: { factId: 'm3', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '山上' }, audience: 'public', canon: 'source' } }, 22, { v: 4 });
+  const d2 = assertThreeWay([...wBase(), y0, plain]);
+  assert.equal(d2.facts.find((f) => f.id === 'm3').status, 'active');
+});

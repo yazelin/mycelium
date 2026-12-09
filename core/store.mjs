@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect } from './canon.mjs';
+import { checkCanon, checkSourceRef, rankOf, globalCorrect, widerWorkWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -909,6 +909,14 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       for (const oldId of supersedes ?? []) checkWidth(space, audience, oldId);
       assertNotCorrected(space, supersedes ?? [], audience, { what: '要取代', ends: 'supersede' });
       // 第四輪 I-b：remember 的欄位都是明寫的，沒有沿用，不做變寬檢查（恢復 7b 行為）
+      // 第四輪（主控裁定）：小說空間裡新事實的作品不能比要取代的事實的寬（沒給作品就是不分作品，也算寬）
+      if (story) {
+        for (const oldId of supersedes ?? []) {
+          const o = get('SELECT work FROM facts WHERE id = ? AND space = ?', oldId, space);
+          const ww = o ? widerWorkWhy(db, o.work, work ?? null) : null;
+          if (ww) throw new Error(`${ww}：不然新事實會出現在舊事實本來看不到的作品；請給 work`);
+        }
+      }
       // 取代不能讓舊事實變成開始晚於結束（單機就能觸發，寫入前擋下；兩種格式都查）
       const oldFacts = (supersedes ?? []).map((oldId) => get('SELECT * FROM facts WHERE id = ? AND space = ?', oldId, space));
       const spRow = oldFacts.length ? get('SELECT * FROM spaces WHERE id = ?', space ?? null) : null;
@@ -1072,6 +1080,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (srcEp) { fact.sourceEpisode = sourceEpisode; fact.sourceEpisodeGen = srcEp.created_op; }
       if (confidence != null) fact.confidence = confidence;
       if (author != null) fact.author = author;
+      if (sp.kind === 'story' && work != null) {
+        const ww = widerWorkWhy(db, old.work, work); // 第四輪（主控裁定）：明寫的作品不能比舊事實的寬
+        if (ww) throw new Error(`${ww}：不然新事實會出現在舊事實本來看不到的作品`);
+      }
       Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef }));
       const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };
       const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;

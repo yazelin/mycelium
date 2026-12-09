@@ -167,7 +167,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 15：Task 8 第三輪：範圍互相包含的兩筆更正不再擱置成 corrected_target，可以同時生效（查詢時最具體的範圍勝出）。
 // 16：Task 8 第四輪 I-a：作品範圍的更正，新事實自己有取代時不沿用舊事實的終止；heirSupersede 只看不分作品的更正。
 //     同一輪：更正的範圍要是舊事實的作品或以它為本的作品（不然套用層略過）。
-export const REPLAY_REV = 16;
+// 17：Task 8 第四輪（主控裁定）：supersede、remember.supersedes 明寫的作品比舊事實的寬時套用層略過。
+export const REPLAY_REV = 17;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
