@@ -929,6 +929,10 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
 10. **退回一條取代或結束了別條事實的事實（第二輪裁定：不准退回）**：這條事實是某個生效的取代、結束事件的 `by_fact` 時，Store 的 `reject` 拒絕，說明要先處理哪些取代、結束——被結束的舊事實是公開或跟這條事實同一個可見範圍才列事件與舊事實的 id，其餘只說「另有 n 筆看不到的取代或結束」；套用層同條件的 `reject` 丟錯，重播略過並警告。新操作、沒有舊資料，`REPLAY_REV` 不升，三向測試確認重開等於重建。更正（`correct` 事件）的新事實不在此限。
 11. **退回已被更正的事實（第二輪裁定：維持）**：允許，更正的新事實照常生效。
 12. **第二輪裁定**：版本 4、`listReview` 必帶 `audiences`、`decision_op` 欄都同意。
+13. **第三輪（審查 rev10）**：
+   - C1：Store 與 MCP 的 `reject` 被擋時只回固定文字「這條事實取代或結束了 n 筆事實，不能退回；請由作者在命令列查看細節」，`decide` 遇到更正回「這條事實已經被更正，不能定案；請由作者在命令列查看細節」，都不帶任何 id（取代第 10 點「列出看得到的 id」）。細節走作者入口 `authorBlockers(space, factId)`（Store 受保護的只讀入口）與命令列 `mycelium review --space <id> --blocked <事實 id>`，不接 MCP。
+   - C2：`cleanFact` 的 `superseded_by`、`object_fact`，`docFacts` 的 `corrected_by`，`listEvents` 的 `byFact` 與對象事實，改成目標整筆看得到（`wholeSeen`：生效、可見範圍、客體引用鏈逐層看得到）才帶 id。`listReview`、`listRepairs`、`findBySource`、`listEvents` 都適用。
+   - I1：`REPLAY_REV` 升到 21（第二輪的 reject 規則改了重播語意，第一輪允許的退回要略過）。`tests/core/decide.upgrade.test.mjs` 直接造 replay_rev 20 的庫，確認升級重開＝全新重建。第 10 點「`REPLAY_REV` 不升」照此改。
 
 
 **Files:**
