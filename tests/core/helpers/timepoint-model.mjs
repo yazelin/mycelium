@@ -109,7 +109,7 @@ function invertedBy(st, space, ids, pid) {
 
 function hold(st, op, kind, against = null) {
   if (!st.conflicts.has(op.id)) {
-    // 第五輪 I1（Task 11）：被擱置的整份清單登記清單裡現在不存在、或不在「跟現在順序一致的最長子序列」裡的點
+    // 第五輪 I1（Task 11）：被擱置的整份清單登記清單裡現在不存在、或前後相鄰點都跟現在不同的點
     const points = ['create_space', 'set_chapters'].includes(op.type) ? listHeldPoints(st, op) : [];
     st.conflicts.set(op.id, { kind, status: 'pending', against, op, space: op.space ?? null, points });
   }
@@ -123,20 +123,12 @@ function listHeldPoints(st, op) {
   const sp = st.spaces.get(op.space ?? null);
   const cur = sp?.axis === 'chapter' ? order(sp) : [];
   const ids = [...new Set(points.map((p) => p.id).filter((id) => typeof id === 'string' && id !== ''))];
-  // 最長遞增子序列：跟實作同一種 tails 演算法（平手時選同一條），只是逐個往後找位置、不用二分搜尋（模型不求快）。
-  const at = new Map(cur.map((id, i) => [id, i]));
-  const tails = [];
-  const prev = new Array(ids.length).fill(-1);
-  ids.forEach((id, i) => {
-    if (!at.has(id)) return;
-    let lo = 0;
-    while (lo < tails.length && at.get(ids[tails[lo]]) < at.get(id)) lo++;
-    prev[i] = lo > 0 ? tails[lo - 1] : -1;
-    tails[lo] = i;
+  // 不存在，或前一個點、後一個點都跟現在不同
+  return ids.filter((id, i) => {
+    const j = cur.indexOf(id);
+    if (j < 0) return true;
+    return (cur[j - 1] ?? null) !== (ids[i - 1] ?? null) && (cur[j + 1] ?? null) !== (ids[i + 1] ?? null);
   });
-  const keep = new Set();
-  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) keep.add(ids[i]);
-  return ids.filter((id) => !keep.has(id));
 }
 
 function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }, via = 'list') {
