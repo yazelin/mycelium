@@ -280,3 +280,22 @@ test('checkSources：略過 .git 與 node_modules 底下的檔、不是 .md 的�
   assert.throws(() => checkSources(s, 's1', { root: path.join(docs, '沒有這個資料夾') }), /root/);
   s.close();
 });
+
+test('待修復與出處檢查只看生效的事實（被擱置的不列）；社交空間的事實不能 markDocSynced；擱置的 mark_doc_synced 衝突帶相關事實', () => {
+  const { s, docs, a, b } = sourcedStory();
+  const r = s.remember('s1', { subjectId: s.db.prepare('SELECT subject_id FROM facts WHERE id = ?').get(a).subject_id, predicate: '住在', objectText: '巷裡', canon: 'proposed', docSync: 'pending', audience: 'public', author: 't' }).factId;
+  s.db.prepare("UPDATE facts SET doc_state = 'pending' WHERE id = ?").run(b);
+  s.db.prepare("UPDATE facts SET status = 'held' WHERE id IN (?, ?)").run(b, r);
+  assert.deepEqual(s.listRepairs('s1'), []);
+  assert.deepEqual(checkSources(s, 's1', { root: docs }).map((x) => x.factId), [a]);
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  const 乙 = s.upsertEntity('soc', { type: 'person', name: '乙某' }).entityId;
+  const g = s.remember('soc', { subjectId: 乙, predicate: '住在', objectText: '城裡', audience: 'public' }).factId;
+  assert.throws(() => s.markDocSynced('soc', g), /小說空間/);
+  s.close();
+  const fact = (id, extra) => ({ factId: id, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', validFrom: 't2', validFromGen: seedNode('t2'), ...extra });
+  const r1 = mkOp('remember', fact('f1', { canon: 'proposed' }), 10, { v: 4 });
+  const m = mkOp('mark_doc_synced', { factId: 'f1', factGen: 'op-Z-9999' }, 20, { v: 4 });
+  const d = assertThreeWay([...baseOps(), r1, m]);
+  assert.deepEqual(JSON.parse(d.conflicts.find((x) => x.id === m.id).facts_json), ['f1']);
+});
