@@ -94,6 +94,7 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 | `export --space <id>` | 把該空間的操作以 JSONL 印出 |
 | `sync` | 與 git 遠端同步操作紀錄 |
 | `rebuild` | 從操作紀錄重建 SQLite 資料庫 |
+| `check-sources --space <id> --root <目錄>` | 檢查小說空間裡帶出處的事實，原文還在不在 `<目錄>` 底下的 `.md` 檔：每筆一行 `<state>\t<factId>\t<path>:<line>`，有任何一筆不是 `match` 就以狀態碼 1 結束 |
 
 `sync` 預設只推到 private repo：遠端不是 private 就拒絕推送，因為操作紀錄裡可能有私下得知的事。這個檢查只認得 GitHub 遠端，要先用 `gh auth login` 登入；其他主機一律拒絕。確定要推到公開 repo 或非 GitHub 主機時，加 `--allow-public`。
 
@@ -157,6 +158,12 @@ npx github:yazelin/mycelium sync
 - 不分作品被更正的事實不能再取代或失效，要接著改就對更正後的新事實操作；新事實的結束沿用舊事實的終止（例如舊事實之後被取代，新事實也在那個時間點結束）；作品範圍的更正，新事實自己被取代之後就不再沿用（那部作品有自己的時間線，查那部作品時原事實往下的取代不呈現）。兩台裝置一台更正、一台取代同一條事實時，後到者擱置成待決衝突 `corrected_target`。
 - 被更正的事實不再出現在查詢結果裡。引用它的事實（受詞鏈三層內）照樣回傳，但帶 `needs_review: true`，`recall` 的文字也會註明待審閱；`correct` 會回傳這些事實（`affected`），`affected_facts` 隨時可以再列一次（要帶 `audiences`）。
 - 作品範圍 `work`：事實可以只屬於某部作品（例如續作）。查詢帶 `work` 時只看那部作品與它的前作鏈範圍內的事實；在續作範圍內的更正只影響查續作的結果，原作照舊。更正的新事實的作品要等於更正的範圍（不分作品的更正，新事實的作品沿用舊事實的）。取代（`supersede`、`remember` 的 `supersedes`）的新事實作品要等於舊事實的作品，沒給時沿用舊事實的；要在續作另走時間線，先在續作範圍更正舊事實，再取代那條更正後的新事實。更正的新事實若在它自己的作品裡會被更具體的更正蓋過，寫入會被拒絕，請改更正蓋過它的那條。同一條事實可以同時有不同範圍的更正（例如原作勘誤一筆、續作另外改一筆），帶 `work` 查詢時取作品鏈上範圍最具體的那筆（續作的蓋過原作的，原作的蓋過不分作品的），每部作品只查到一種說法；不帶 `work` 的查詢照舊列出各作品的說法。同一範圍只能有一筆生效的更正。
+
+### 出處位置與待修復紀錄（小說空間）
+
+- 等級 `source`、`derived` 的事實一定要帶出處位置 `sourceRef`：`{ path, locator, quote_len, quote_hash, context_hash, commit? }`。`path` 是文件資料夾底下用 `/` 分隔的相對路徑；`locator` 寫 `L` 加行號（例 `L42`）才能驗位置，其他寫法當自由文字。引用文字先正規化（NFKC、去掉所有空白）：`quote_len` 是正規化後的字數，`quote_hash` 是 `sha256:` 加正規化後引用文字的 SHA-256，`context_hash` 是 `sha256:` 加引用前 16 字與後 16 字各自 SHA-256 的前 32 個十六進位字元。用 `core/sources.mjs` 的 `makeSourceRef({ path, locator, fileText, quote })` 產生。
+- `check_sources`（命令列 `check-sources`）把每條帶出處的事實分成四種：`match` 原處還在、`moved` 搬到別行或別的檔（附新位置）、`rewritten` 原處被改寫（前後文還在、中間換了）、`missing` 找不到。
+- 事實改了、設定文件還沒跟著改時，寫入帶 `docSync: 'pending'`，那條事實就出現在 `list_repairs`；文件改好後用 `mark_doc_synced` 清掉，文件改過、引用位置變了就一併給新的 `sourceRef`。
 
 ### 網路：記自己做過、答應過的事
 

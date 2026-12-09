@@ -835,6 +835,15 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
 
 ### Task 9：出處位置、`check_sources`、待修復紀錄
 
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準）**
+
+1. **版本**：`sourceRef` 在 Task 8 已是版本 4 的欄位；`docSync` 一併登記成版本 4（`V4_FIELDS.remember`、`supersede` 與 `correct` 的新事實），`mark_doc_synced` 也寫版本 4（1a-2 一次發布，跟 Task 8 同版）。下文寫的「版本 2」照此改。
+2. **`docSync`**：`remember` 之外，`supersede`、`correct` 的新事實也能帶（「同樣適用」照兩項都適用解讀）；只用在小說空間，社交空間給了丟錯。
+3. **`mark_doc_synced`**：`data = { factId, factGen, sourceRef? }`，多帶建立身分，套用層用 `refFact` 核對（對不上、被擱置就擱置），跟其他引用事實的操作一致。兩台並行依排序後寫者為準。
+4. **`checkSourceRef`**：多擋不認得的欄位，`path` 要是 `/` 分隔的相對路徑、不能往上一層（`check_sources` 只讀 `root` 底下列出的檔）。
+5. **`checkSources`**：多一個 `audiences`（給了只回看得到的事實；MCP 的 `list_repairs`、`check_sources` 必帶）；`missing` 的 `path` 是原本記的檔案；`root` 不存在丟錯。`listRepairs(space, { audiences })` 同樣可過濾。
+6. **既有測試**：`source`、`derived` 等級的事實補上共用的合法出處 `tests/core/helpers/ref.mjs`。`REPLAY_REV` 升到 19。
+
 **Files:**
 - Create: `core/sources.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`HANDLERS`）、`core/store.mjs`、`bin/mycelium.mjs`（指令清單第 33 行、`parseArgs` 第 36–40 行、分支第 53–92 行、用法字串）、`core/mcp.mjs`
