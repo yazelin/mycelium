@@ -26,7 +26,8 @@ for (const type of ['create_space', 'set_chapters']) {
     assertEveryArrival(baseOps(), [remoteY(), b1, b2]);
     const db = openDb(':memory:'); rebuildAll(db, [...baseOps(), remoteY(), b1]);
     assert.equal(heldWrite(db, 's1', 'time_point', 'y'), 'op-B-0020:0');
-    assert.equal(heldWrite(db, 's1', 'time_point', 't3'), null, '清單裡相對位置沒變的點不算');
+    // 第六輪取捨：t3 跟 y 的先後相反，也登記（寧可誤報）
+    assert.equal(heldWrite(db, 's1', 'time_point', 't3'), 'op-B-0020:0');
     db.close();
   });
 
@@ -113,17 +114,21 @@ test('I2：版本 1 的紀錄被擱置後，作者改採後到者：照寫', () 
   assert.deepEqual(d.episodes.map((e) => [e.id, e.at]), [['p', 'y']]);
 });
 
-test('I1：另一台的 y 跟清單只差一格（在 t9、t10 之間），登記的是 y，只差一邊相鄰點的 t9 與沒動的點不登記', () => {
+test('I1：另一台的 y 跟清單只差一格（在 t9、t10 之間）：登記 y 與相鄰點或先後變了的 t9、t10，沒動的點不登記', () => {
   const nearY = mkOp('insert_time_point', { id: 'y', label: 'A 的 y', after: 't9' }, 10, { v: 2 });
   const db = openDb(':memory:'); rebuildAll(db, [...baseOps(), nearY, batch([listSub('set_chapters')], 20)]);
   const held = (id) => heldWrite(db, 's1', 'time_point', id);
   assert.equal(held('y'), 'op-B-0020:0');
-  assert.equal(held('t9'), null);
+  assert.equal(held('t9'), 'op-B-0020:0');
+  assert.equal(held('t10'), 'op-B-0020:0');
   assert.equal(held('t3'), null);
+  assert.equal(held('t8'), null);
   db.close();
 });
 
 // 批內依賴的決議閘門：清單上游裡沒被登記的點（t3），依賴者重套時自己的檢查不會擋，要靠「上游都生效」這道閘門。
+// 清單擱置的原因是少了另一台插的 x（tpX），沒有換序，t3 不登記（第六輪起換序會讓先後相反的點都登記）。
+const tpX = () => mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
 const t3Batch = (extra = []) => batch([
   ...extra,
   { type: 'set_chapters', v: 2, data: { chapters: [...T, 'y'] } },
@@ -132,24 +137,24 @@ const t3Batch = (extra = []) => batch([
 const takeB = (i, k) => mkOp('resolve_conflict', { conflictId: `op-B-0020:${i}`, choice: 'take_second' }, k, { v: 2 });
 
 test('批內依賴：清單上游還在待決或被保留先到者時，依賴者（引用沒登記的 t3）改採後到者維持待決；上游生效後才照套', () => {
-  const pend = assertThreeWay([...baseOps(), remoteY(), t3Batch(), takeB(1, 30)]);
+  const pend = assertThreeWay([...baseOps(), tpX(), t3Batch(), takeB(1, 30)]);
   assert.deepEqual(pend.conflicts.map((c) => [c.id, c.kind, c.status]), [['op-B-0020:0', 'time_list_overwrite', 'pending'], ['op-B-0020:1', 'batch_dependent', 'pending']]);
   assert.equal(pend.facts.find((f) => f.id === 'g'), undefined);
   const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 29, { v: 2 });
-  const kept = assertThreeWay([...baseOps(), remoteY(), t3Batch(), kf, takeB(1, 30)]);
+  const kept = assertThreeWay([...baseOps(), tpX(), t3Batch(), kf, takeB(1, 30)]);
   assert.equal(kept.conflicts.find((c) => c.id === 'op-B-0020:1').status, 'pending');
   assert.equal(kept.facts.find((f) => f.id === 'g'), undefined);
-  // 對照：A 先移除自己的 y，清單改採後到者生效，再對依賴者改採後到者就照套
-  const rmY = mkOp('remove_time_point', { id: 'y', fromNode: `${remoteY().id}:0` }, 25, { v: 2 });
-  const ok = assertThreeWay([...baseOps(), remoteY(), t3Batch(), rmY, takeB(0, 29), takeB(1, 30)]);
+  // 對照：A 先移除自己的 x，清單改採後到者生效，再對依賴者改採後到者就照套
+  const rmX = mkOp('remove_time_point', { id: 'x', fromNode: `${tpX().id}:0` }, 25, { v: 2 });
+  const ok = assertThreeWay([...baseOps(), tpX(), t3Batch(), rmX, takeB(0, 29), takeB(1, 30)]);
   assert.equal(ok.conflicts.find((c) => c.id === 'op-B-0020:1').status, 'resolved');
   assert.ok(ok.facts.find((f) => f.id === 'g'));
 });
 
 test('批內依賴：兩個上游（插入 x、清單），只有 against 那個生效時，依賴者改採後到者仍維持待決', () => {
   const tpA = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
-  const b = t3Batch([{ type: 'insert_time_point', v: 2, data: { id: 'x', label: 'xx', after: 't1' } }]);
-  const d = assertThreeWay([...baseOps(), tpA, remoteY(), b, takeB(0, 30), takeB(2, 31)]);
+  const b = t3Batch([{ type: 'insert_time_point', v: 2, data: { id: 'x', label: 'xx', after: 't5' } }]); // 錨點用沒登記的 t5
+  const d = assertThreeWay([...baseOps(), tpA, b, takeB(0, 30), takeB(2, 31)]);
   assert.deepEqual(d.conflicts.map((c) => [c.id, c.status]), [['op-B-0020:0', 'resolved'], ['op-B-0020:1', 'pending'], ['op-B-0020:2', 'pending']]);
   assert.equal(d.conflicts.find((c) => c.id === 'op-B-0020:2').against, 'op-B-0020:0');
   assert.equal(d.facts.find((f) => f.id === 'g'), undefined);
