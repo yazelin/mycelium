@@ -400,6 +400,18 @@ test('I1：依賴者有兩個批內上游，只有一個生效時改採後到者
   assert.ok(c.facts.find((f) => f.id === 'multi'));
 });
 
+test('I1：上游只算序號比它小的；後面才插入的同名點（也被擱置）不擋它，它引用的是批外已有的那個點', () => {
+  const later = batch([
+    { type: 'insert_time_point', data: { id: 'x', label: 'xx', after: 't1' }, v: 2 },
+    { type: 'remember', data: { factId: 'multi', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 'x', validTo: 'y', audience: 'public' } },
+    { type: 'insert_time_point', data: { id: 'y', label: 'yy', after: 't8' }, v: 2 },
+  ], 20, 'B');
+  const d = assertThreeWay([...baseOps(), tpA, tpY, later, take(0, 30), take(1, 31)]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]),
+    [['op-B-0020:0', 'time_point_clash', 'resolved'], ['op-B-0020:1', 'batch_dependent', 'resolved'], ['op-B-0020:2', 'time_point_clash', 'pending']]);
+  assert.ok(d.facts.find((f) => f.id === 'multi'));
+});
+
 test('I1：依賴鏈（第三筆依賴第二筆、第二筆依賴第一筆）：第一筆沒生效，第三筆就不能照套', () => {
   const chain = batch([
     { type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
