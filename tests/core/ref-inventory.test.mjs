@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HANDLERS } from '../../core/apply.mjs';
+import { HANDLERS, expandSub } from '../../core/apply.mjs';
 import { openStore, WRITERS, READONLY, INTERNAL } from '../../core/store.mjs';
 import { TOOLS } from '../../core/mcp.mjs';
 import { INVENTORY, TOOL_OPS, CONVERSIONS, statusOf, toMarkdown } from './helpers/ref-inventory.mjs';
@@ -99,6 +99,12 @@ function exercise() {
   call('decide', 'st', f9, CONF);
   call('reopen', 'st', f9);
   call('reject', 'st', f8, { ...CONF, extra: '不寫進操作' });
+  // Task 11：批次（子操作逐筆過 op-check：欄位、版本照各自那一列）
+  call('emitBatch', 'st', [
+    { type: 'create_entity', data: { entityId: 'bt-1', type: 'person', name: '庚某' } },
+    { type: 'add_alias', data: { aliasId: 'bt-a', entityId: 'bt-1', alias: '阿庚' } },
+    { type: 'remember', data: { factId: 'bt-f', subjectId: 'bt-1', predicate: '住在', objectText: '城外', audience: 'public', canon: 'proposed' } },
+  ], { label: '匯入示範' });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);
@@ -108,6 +114,7 @@ function exercise() {
   const 丁 = call('upsertEntity', 'so', { type: 'person', name: '丁某' }).entityId;
   const 戊 = call('upsertEntity', 'so', { type: 'person', name: '戊某' }).entityId;
   call('upsertEntity', 'so', { entityId: 丁, summary: '示範' });
+  call('emitBatch', 'so', [{ type: 'add_alias', data: { aliasId: 'bt-so', entityId: 丁, alias: '阿丁', audience: 'public' } }]);
   call('addAlias', 'so', 丁, '阿丁');
   const ep2 = call('logEpisode', 'so', { at: '2026-01-01', source: '對話', audience: 'public', body: '丁某說了一段話' });
   const sbase = { audience: 'public', author: '測', validFrom: '2026-01-01' };
@@ -151,6 +158,8 @@ test('Store 實際寫出的操作：每個欄位都登記在「這一種操作�
     const kind = op.type === 'create_space' ? op.data.kind : kindOf[op.space];
     checkOp(op, kind);
     seenTypes[kind].add(op.type);
+    // 批次的子操作也照各自那一列核對（emitBatch 試跑時 op-check 鉤子已逐筆核對過；這裡對寫進操作檔的成品再核一次）
+    if (op.type === 'batch') op.data.ops.forEach((sub, i) => checkOp(expandSub(op, sub, i), kindOf[sub.space ?? op.space]));
   }
   for (const [type, e] of Object.entries(INVENTORY)) {
     for (const kind of Object.keys(e.v)) {

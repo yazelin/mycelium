@@ -1,12 +1,16 @@
 // Task 11：批次操作（設計 5.11）。內容全是虛構的甲、乙、丙、丁。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
 import { applyOp, UnsupportedOpError, HANDLERS } from '../../core/apply.mjs';
-import { rebuildAll } from '../../core/store.mjs';
+import { openStore, rebuildAll, MAX_BATCH_BYTES } from '../../core/store.mjs';
 import { RESOLVERS, opVersion } from '../../core/registry.mjs';
 import { producedIds, referencedIds, OPREFS } from '../../core/oprefs.mjs';
+import { ulid } from '../../core/ids.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 const batch = (subs, k, dev = 'A') => mkOp('batch', { label: '測試', ops: subs }, k, { dev, v: 4 });
 const ent = (entityId, name) => ({ type: 'create_entity', data: { entityId, type: 'person', name } });
@@ -145,4 +149,130 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
     assert.deepEqual(referencedIds({ type, ...sub }), refs, `${type} 引用`);
   }
   assert.throws(() => producedIds({ type: 'nope', data: {} }), /未知的操作類型/);
+});
+
+// ---- Store.emitBatch ----
+function store() {
+  const root = mkTmp('batch-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  const s = openStore(cfg);
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  return { s, cfg };
+}
+const lines = (cfg) => fs.readdirSync(cfg.opsDir).filter((f) => f.endsWith('.jsonl'))
+  .flatMap((f) => fs.readFileSync(path.join(cfg.opsDir, f), 'utf8').split('\n').filter(Boolean));
+
+test('emitBatch：全部合法就寫一行批次操作，套用後每筆都在', () => {
+  const { s, cfg } = store();
+  const before = lines(cfg).length;
+  const op = s.emitBatch('soc', [ent('n1', '甲某'), { type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '阿甲' } }], { label: '匯入' });
+  assert.equal(op.type, 'batch');
+  assert.equal(op.v, 4);
+  assert.equal(lines(cfg).length, before + 1);
+  assert.ok(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get());
+  assert.ok(s.db.prepare("SELECT 1 FROM aliases WHERE id = 'a1'").get());
+  s.close();
+});
+
+test('emitBatch：第二筆不合法，丟「第 2 筆」（錯誤帶 index），操作檔沒有新行，資料庫沒有第一筆的效果', () => {
+  const { s, cfg } = store();
+  const before = lines(cfg).length;
+  for (const bad of [{ type: 'update_entity', data: { entityId: 'n1', field: 'bogus', value: 'x' } },
+    { type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '甲' } }, // 別名至少兩個字（PRECHECKS）
+    { type: 'log_episode', data: { episodeId: 'p1', at: '2026-01-01', source: 's', audience: '亂寫', body: 'b' } }, // 可見範圍（PRECHECKS）
+    { type: 'nope', data: {} }]) {
+    assert.throws(() => s.emitBatch('soc', [ent('n1', '甲某'), bad]), (e) => /^第 2 筆：/.test(e.message) && e.index === 1, JSON.stringify(bad));
+  }
+  assert.equal(lines(cfg).length, before);
+  assert.equal(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get(), undefined);
+  s.close();
+});
+
+test('emitBatch：前面引用後面被拒，後面引用前面可以', () => {
+  const { s } = store();
+  const alias = { type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '阿甲' } };
+  assert.throws(() => s.emitBatch('soc', [alias, ent('n1', '甲某')]), (e) => /^第 1 筆：/.test(e.message) && /後面/.test(e.message) && e.index === 0);
+  assert.equal(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get(), undefined);
+  s.emitBatch('soc', [ent('n1', '甲某'), alias]);
+  assert.ok(s.db.prepare("SELECT 1 FROM aliases WHERE id = 'a1'").get());
+  s.close();
+});
+
+test('emitBatch：試跑被擱置也算不合法；超過大小上限丟「請分卷匯入」；可以指定批次 id（子操作的建立身分用得到）', () => {
+  const { s, cfg } = store();
+  s.createSpace({ id: 'st', name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['c1', 'c2', 'c3'] });
+  s.emitBatch('st', [{ type: 'insert_time_point', data: { id: 'x', label: 'x', after: 'c1' }, v: 2 }]);
+  // 同一個時間點 id、位置不同：套用層會擱置成 time_point_clash，試跑就擋下；訊息是固定文字，不帶衝突對象的操作 id
+  assert.throws(() => s.emitBatch('st', [ent('n2', '乙某'), { type: 'insert_time_point', data: { id: 'x', label: 'x', after: 'c2' }, v: 2 }]),
+    (e) => e.message === '第 2 筆：這筆跟現有資料衝突，寫入後會被擱置成待決衝突（例如同一個 id 已經有內容不同的寫入）' && e.index === 1);
+  assert.equal(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n2'").get(), undefined);
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM conflicts').get().n, 0);
+  assert.equal(MAX_BATCH_BYTES, 50 * 1024 * 1024);
+  const big = 'x'.repeat(1024 * 1024);
+  const subs = Array.from({ length: 51 }, (_, i) => ({ type: 'create_entity', data: { entityId: `b${i}`, type: 'person', name: `丙${i}`, summary: big } }));
+  const before = lines(cfg).length;
+  assert.throws(() => s.emitBatch('soc', subs), /批次超過 50 MB，請分卷匯入/);
+  assert.equal(lines(cfg).length, before);
+  const id = ulid();
+  const op = s.emitBatch('soc', [ent('n3', '丙某')], { id });
+  assert.equal(op.id, id);
+  assert.ok(s.db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(id));
+  assert.ok(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n3'").get());
+  assert.throws(() => s.emitBatch('soc', [ent('n4', '丁某')], { id }), /這個批次 id 已經用過/);
+  assert.throws(() => s.emitBatch('soc', [ent('n4', '丁某')], { id: 'a:b' }), /不含/);
+  s.close();
+});
+
+// ---- 當機恢復 ----
+test('當機點一：寫入操作檔之前失敗（oplog.append 丟錯）→ 重開後什麼都沒有', () => {
+  const { s, cfg } = store();
+  const orig = s.oplog.append.bind(s.oplog);
+  s.oplog.append = () => { throw new Error('模擬當機'); };
+  assert.throws(() => s.emitBatch('soc', [ent('n1', '甲某'), ent('n2', '乙某')]), /模擬當機/);
+  s.oplog.append = orig;
+  assert.equal(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get(), undefined);
+  s.close();
+  const s2 = openStore(cfg);
+  assert.equal(s2.db.prepare("SELECT COUNT(*) AS n FROM entities WHERE id IN ('n1', 'n2')").get().n, 0);
+  s2.close();
+});
+
+function appendRaw(cfg, text) {
+  const f = fs.readdirSync(cfg.opsDir).filter((x) => x.endsWith('.jsonl'))[0];
+  fs.appendFileSync(path.join(cfg.opsDir, f), text);
+}
+function batchLine(s) {
+  const last = s.oplog.readAll().at(-1);
+  const [ms, n, dev] = last.hlc.split('-');
+  return { id: ulid(), dev: last.dev, hlc: `${ms}-${String(Number(n) + 1).padStart(n.length, '0')}-${dev}`, type: 'batch', space: 'soc', v: 4,
+    data: { label: '當機', ops: [ent('n1', '甲某'), ent('n2', '乙某')] } };
+}
+
+test('當機點二：操作檔已有完整的批次行、資料庫還沒有 → 重開後整批都在', () => {
+  const { s, cfg } = store();
+  const op = batchLine(s);
+  s.close();
+  appendRaw(cfg, JSON.stringify(op) + '\n');
+  const s2 = openStore(cfg);
+  assert.equal(s2.db.prepare("SELECT COUNT(*) AS n FROM entities WHERE id IN ('n1', 'n2')").get().n, 2);
+  assert.ok(s2.db.prepare('SELECT 1 FROM applied WHERE op_id = ?').get(op.id));
+  s2.close();
+});
+
+test('當機點三：操作檔結尾是半行批次 → 重開後什麼都沒有，下一次寫入把半行截掉', (t) => {
+  quiet(t);
+  const { s, cfg } = store();
+  const op = batchLine(s);
+  s.close();
+  const text = JSON.stringify(op);
+  appendRaw(cfg, text.slice(0, Math.floor(text.length / 2)));
+  const s2 = openStore(cfg);
+  assert.equal(s2.db.prepare("SELECT COUNT(*) AS n FROM entities WHERE id IN ('n1', 'n2')").get().n, 0);
+  s2.emitBatch('soc', [ent('n5', '戊某')]);
+  assert.ok(lines(cfg).every((l) => { try { JSON.parse(l); return true; } catch { return false; } }), '半行被截掉');
+  s2.close();
+  const s3 = openStore(cfg);
+  assert.ok(s3.db.prepare("SELECT 1 FROM entities WHERE id = 'n5'").get());
+  assert.equal(s3.db.prepare("SELECT COUNT(*) AS n FROM entities WHERE id IN ('n1', 'n2')").get().n, 0);
+  s3.close();
 });

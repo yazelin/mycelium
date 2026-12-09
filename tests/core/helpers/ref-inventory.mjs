@@ -251,6 +251,15 @@ export const INVENTORY = {
     },
     plain: ['sourceRef'],
   },
+  // Task 11：批次操作（設計 5.11）。一律版本 4；子操作各自是本表的一列，emitBatch 試跑時逐筆過 op-check（子操作的欄位、版本照各自那一列核對）。
+  // 批內的依賴用 core/oprefs.mjs 的 producedIds／referencedIds：引用到同批被擱置的子操作建立的紀錄，一併擱置成 batch_dependent。
+  batch: {
+    writers: ['emitBatch'], tools: [],
+    v: { story: 4, social: 4 },
+    creates: {},
+    refs: {},
+    plain: ['label', 'ops'],
+  },
   // Task 10：定案、退回、重開（decide.mjs）。只用在小說空間；一律版本 4。確認來源不合格：略過並警告。
   decide: {
     writers: ['decide'], tools: ['decide'],

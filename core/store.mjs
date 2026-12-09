@@ -3,7 +3,8 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN } from './apply.mjs';
+import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
 import { attachQueries, outOfScope, corrected, correctionOverride } from './query.mjs';
@@ -156,6 +157,42 @@ function checkAudience(a) {
   if (typeof a !== 'string' || !AUDIENCE_RE.test(a)) throw new Error(`未知的可見範圍：${a}`);
 }
 
+function checkAliasText(alias) {
+  if ([...nameKey(alias)].length < 2) throw new Error('別名至少兩個字');
+}
+
+// 根據的資訊範圍不能比要改動的事實更私下（public 一律放行）。訊息帶的是呼叫端自己給的 id。
+function checkWidthOf(db, space, writeAud, factId) {
+  const f = db.prepare('SELECT audience FROM facts WHERE id = ? AND space = ?').get(factId ?? null, space ?? null);
+  if (!f) throw new Error(`找不到事實：${factId}`);
+  if (writeAud === 'public' || writeAud === f.audience) return;
+  if (writeAud.startsWith('person:') && f.audience.startsWith('person:')) {
+    throw new Error(`不能用另一人的私下資訊改動這條事實：${factId}（${f.audience}）`);
+  }
+  throw new Error(`不能用較私下的資訊改動較公開的事實：${factId}（${f.audience}）`);
+}
+
+// Task 11：套用層不做、Store 方法寫入前才做的檢查，批次（emitBatch）試跑每筆子操作時照樣做。
+// 各方法用的是同一組函式（checkAudience、checkTime、checkAliasText、checkWidth），不另寫一份。
+export const PRECHECKS = {
+  add_alias(db, space, d) {
+    checkAliasText(d.alias);
+    if (d.audience != null) checkAudience(d.audience);
+  },
+  log_episode(db, space, d) {
+    checkAudience(d.audience);
+    checkTime(db, space, d.at);
+  },
+  remember(db, space, d) {
+    checkAudience(d.audience);
+    checkTime(db, space, d.validFrom, d.validTo);
+    for (const oldId of d.supersedes ?? []) checkWidthOf(db, space, d.audience, oldId);
+  },
+};
+
+// 一筆批次操作在操作檔裡是一行；超過這個大小就拒絕，請作者分卷（設計 5.11、第七節）。
+export const MAX_BATCH_BYTES = 50 * 1024 * 1024;
+
 function spaceInfo(db, space) {
   const row = db.prepare('SELECT time_axis, chapters_json FROM spaces WHERE id = ?').get(space ?? null);
   return { axis: row?.time_axis ?? 'date', chapters: row?.chapters_json ? JSON.parse(row.chapters_json) : [] };
@@ -242,7 +279,7 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
-  'decide', 'reject', 'reopen'];
+  'decide', 'reject', 'reopen', 'emitBatch'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
 export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
@@ -355,8 +392,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   // strict：這筆操作若在套用層被擱置成衝突，就當成寫入失敗（回滾、不寫進操作檔、丟錯）。
   // 自己寫出的操作不該一寫就變成待決定衝突；各方法的寫入前檢查會先給好懂的錯誤，這裡是最後一道。
   // keepHeld：被擱置成這些種類時照樣寫進操作紀錄、留成待決衝突（不當成寫入失敗）。Task 8 第二輪 I2：看不到舊事實的更正。
-  const emit = (type, space, data, { strict = false, v2 = false, keepHeld = [] } = {}) => locked(() => {
-    const op = { id: ulid(), dev: device, hlc: hlc.now(), type, space, data };
+  // id、at：呼叫端先取好的操作 id 與 hlc（emitBatch 試跑時要用同一組，子操作的建立身分才對得上）。
+  const emit = (type, space, data, { strict = false, v2 = false, keepHeld = [], id = null, at = null } = {}) => locked(() => {
+    const op = { id: id ?? ulid(), dev: device, hlc: at ?? hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。v2：呼叫端要求一律寫版本 2（套用層靠版本分辨新舊語意）。
     // 版本 3（第五輪 I2）：帶了版本 2 程式會忽略的新引用欄位。
     const ver = Math.max(opVersion(type, data), v2 ? 2 : 1);
@@ -449,15 +487,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     return keyBetween(lo, sibs.slice(i + 1).find((u) => u.ord > lo)?.ord ?? null);
   };
 
-  const checkWidth = (space, writeAud, factId) => {
-    const f = get('SELECT audience FROM facts WHERE id = ? AND space = ?', factId ?? null, space ?? null);
-    if (!f) throw new Error(`找不到事實：${factId}`);
-    if (writeAud === 'public' || writeAud === f.audience) return;
-    if (writeAud.startsWith('person:') && f.audience.startsWith('person:')) {
-      throw new Error(`不能用另一人的私下資訊改動這條事實：${factId}（${f.audience}）`);
-    }
-    throw new Error(`不能用較私下的資訊改動較公開的事實：${factId}（${f.audience}）`);
-  };
+  const checkWidth = (space, writeAud, factId) => checkWidthOf(db, space, writeAud, factId);
 
   // 整份清單寫入（setChapters、帶清單的 createSpace）的前置檢查：套用層也會擱置（strict），這裡先給清楚的說明。
   const checkListWrite = (sp, ids) => {
@@ -842,7 +872,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     addAlias(space, entityId, alias, { platform, isHandle, audience } = {}) {
-      if ([...nameKey(alias)].length < 2) throw new Error('別名至少兩個字');
+      checkAliasText(alias);
       // 實體要在這個空間（第四輪 I5）：不然別名成了孤兒，findByHandle 還會回傳不存在的人物
       if (!get('SELECT 1 AS x FROM entities WHERE id = ? AND space IS ?', entityId ?? null, space ?? null)) throw new Error(`找不到人物：${entityId}（要在空間 ${space} 裡）`);
       const aliasId = ulid();
@@ -864,8 +894,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     logEpisode(space, { at, source, audience, body, entityIds }) {
-      checkAudience(audience);
-      checkTime(db, space, at);
+      PRECHECKS.log_episode(db, space, { audience, at });
       const episodeId = ulid();
       const data = { episodeId, at, source, audience, body };
       if (entityIds != null) data.entityIds = entityIds;
@@ -1332,6 +1361,59 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (!c) throw new Error(`找不到衝突：${conflictId}`);
       if (c.status !== 'pending') throw new Error(`這筆衝突已經解決：${conflictId}`);
       emit('resolve_conflict', space, { conflictId, choice });
+    },
+
+    // Task 11：一次寫入一筆批次操作（設計 5.11）。subs：[{ type, data, space?, v? }]；v 沒給就照 opVersion 算。
+    // 寫入前在 SAVEPOINT 裡依序試跑每筆子操作（PRECHECKS、先定義後引用、套用層），任何一筆丟錯或會被擱置就整批不寫，
+    // 丟「第 N 筆：…」並帶 .index（從 0 起算）；試跑一律回滾，通過後才寫出一行批次操作。
+    // id：呼叫端先取好的批次 id（要預先算子操作 id 的匯入器用得到），沒給就新取。
+    emitBatch(space, subs, { label = '', id = null } = {}) {
+      if (!Array.isArray(subs) || subs.length === 0) throw new Error('批次至少要有一筆子操作');
+      if (id != null && (typeof id !== 'string' || id === '' || /[:#]/.test(id))) throw new Error('批次的 id 要是不含「:」「#」的非空字串');
+      if (id != null && get('SELECT 1 AS x FROM applied WHERE op_id = ?', id)) throw new Error('這個批次 id 已經用過');
+      const fail = (i, msg) => Object.assign(new Error(`第 ${i + 1} 筆：${msg}`), { index: i });
+      const ops = subs.map((s, i) => {
+        if (s === null || typeof s !== 'object' || Array.isArray(s) || typeof s.type !== 'string') throw fail(i, '子操作要是有 type 的物件');
+        if (BATCH_FORBIDDEN.has(s.type)) throw fail(i, `批次裡不能有 ${s.type}`);
+        const data = s.data ?? {};
+        const out = { type: s.type, data };
+        if (s.space != null && s.space !== space) out.space = s.space;
+        const v = s.v ?? opVersion(s.type, data);
+        if (v >= 2) out.v = v;
+        return out;
+      });
+      const data = { label, ops };
+      if (Buffer.byteLength(JSON.stringify(data)) > MAX_BATCH_BYTES) throw new Error('批次超過 50 MB，請分卷匯入');
+      const probe = { id: id ?? ulid(), dev: device, hlc: hlc.now(), space };
+      const expanded = ops.map((s, i) => expandSub(probe, s, i));
+      // 每筆紀錄最早由第幾筆建立：引用到序號比自己大的（後面才建立的）就拒絕
+      const producer = new Map();
+      expanded.forEach((sub, i) => {
+        if (!Object.hasOwn(HANDLERS, sub.type)) return; // 看不懂的類型在下面試跑時報錯（帶序號）
+        for (const p of producedIds(sub)) if (!producer.has(p)) producer.set(p, i);
+      });
+      db.exec('SAVEPOINT batch_dry');
+      try {
+        expanded.forEach((sub, i) => {
+          try {
+            assertSupported(sub);
+            PRECHECKS[sub.type]?.(db, sub.space, sub.data);
+            const fwd = referencedIds(sub).find((r) => (producer.get(r) ?? -1) > i);
+            if (fwd) throw new Error(`引用了同一批後面第 ${producer.get(fwd) + 1} 筆才建立的紀錄；先建立、後引用，請調換順序`);
+            globalThis.__myceliumOpCheck?.(sub, db);
+            if (HANDLERS[sub.type](db, sub, {}) === 'held') {
+              throw new Error('這筆跟現有資料衝突，寫入後會被擱置成待決衝突（例如同一個 id 已經有內容不同的寫入）');
+            }
+          } catch (e) {
+            if (e.index !== undefined) throw e;
+            throw fail(i, e instanceof UnsupportedOpError ? e.reason : e.message);
+          }
+        });
+      } finally {
+        db.exec('ROLLBACK TO batch_dry');
+        db.exec('RELEASE batch_dry');
+      }
+      return emit('batch', space, data, { id: probe.id, at: probe.hlc });
     },
 
     close() {

@@ -67,6 +67,7 @@ const WRITE_CALLS = (i) => ({
   decide: (s) => s.decide('demo', i.fact, { channel: 'cli', ref: 'tty:測試', by: '作者', at: '一' }),
   reject: (s) => s.reject('demo', i.fact, { channel: 'cli', ref: 'tty:測試', by: '作者', at: '一' }),
   reopen: (s) => s.reopen('demo', i.fact),
+  emitBatch: (s) => s.emitBatch('demo', [{ type: 'create_entity', data: { entityId: 'bt', type: 'person', name: '庚某' } }]),
   mergeEntities: (s) => s.mergeEntities('demo', i.a, i.b, '再併'),
   unmerge: (s) => s.unmerge('demo', i.mergeId),
   resolveMerge: (s) => s.resolveMerge('demo', i.mergeId),
