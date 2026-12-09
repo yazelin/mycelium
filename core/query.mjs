@@ -112,12 +112,29 @@ function overrideOf(db, sc, cur, edge) {
     const s = db.prepare(`SELECT fact_id FROM fact_events WHERE by_fact = ? AND kind = 'supersede' AND status = 'active' AND (route IS NULL OR route = '')
       ORDER BY hlc, id LIMIT 1`).get(cur);
     if (!s) return null;
-    const best = scopedCors(s.fact_id).sort((a, b) => a.r - b.r)[0];
-    if (best?.by_fact != null && db.prepare(`SELECT 1 FROM fact_events WHERE fact_id = ? AND kind = 'supersede' AND status = 'active'
-      AND (route IS NULL OR route = '') LIMIT 1`).get(best.by_fact)) return { by: best.by_fact };
+    // R4-M2 性質測試找到：p 的更正鏈往下（範圍在鏈上最具體的優先，再來是不分作品的）任何一層是作品範圍的更正、新事實自己有取代，
+    // 都是這部作品自己的時間線（那條新事實不沿用上一層的終止）。
+    const hid = ownTimelineBelow(db, order, s.fact_id);
+    if (hid != null) return { by: hid };
     cur = s.fact_id;
   }
   return null;
+}
+// 從 p 沿更正往下走到查詢 order（作品鏈）呈現的那一版：每層挑範圍在鏈上最具體的更正，沒有就挑不分作品的。
+// 走到某層是作品範圍的更正、新事實自己有取代，回那條新事實；沒有回 null。
+function ownTimelineBelow(db, order, p) {
+  const seen = new Set([p]);
+  let cur = p;
+  for (;;) {
+    const cors = db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id").all(cur);
+    const scoped = cors.filter((c) => c.work != null && order.includes(c.work)).sort((a, b) => order.indexOf(a.work) - order.indexOf(b.work))[0];
+    const next = scoped ?? cors.find((c) => c.work == null);
+    if (!next || next.by_fact == null || seen.has(next.by_fact)) return null;
+    if (scoped && db.prepare(`SELECT 1 FROM fact_events WHERE fact_id = ? AND kind = 'supersede' AND status = 'active'
+      AND (route IS NULL OR route = '') LIMIT 1`).get(next.by_fact)) return next.by_fact;
+    cur = next.by_fact;
+    seen.add(cur);
+  }
 }
 // 第五輪 I-1：對 oldFactId 做範圍 scopeWork 的更正，新事實（作品 newWork）在 newWork 的查詢裡會不會被蓋過。
 // 回 { by } 或 null；新事實不分作品（到處都看得到）時不判斷，回 null。

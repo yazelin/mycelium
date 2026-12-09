@@ -157,3 +157,15 @@ test('R4-M1：蓋過它的那條已再被更正時，指引往下追到那部作
   assert.match(msg, /list_events/);
   s.close();
 });
+
+test('R4-M2 性質測試找到：被取代的事實往下第二層才是作品範圍的更正、且它有自己的取代時，查那部作品不呈現原事實往下的取代', () => {
+  const { s, 甲, W1, W2 } = story();
+  const h = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't1', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  s.supersede('s1', h, { at: 't3', objectText: '海邊', audience: 'public', author: 't' });
+  const hg = s.correct('s1', h, { fact: { objectText: '村裡', canon: 'source' }, reason: '勘誤', audience: 'public' }).factId;
+  const hw = s.correct('s1', hg, { work: W2, fact: { objectText: '山上', canon: 'source' }, reason: '續作', audience: 'public' }).factId;
+  s.supersede('s1', hw, { at: 't8', objectText: '王城', audience: 'public', author: 't' });
+  // 原作：勘誤後的「村裡」到 t3，之後「海邊」；續作：自己的時間線，「山上」到 t8，之後「王城」
+  assert.deepEqual([ask(s, W1, 't2'), ask(s, W1, 't5'), ask(s, W2, 't5'), ask(s, W2, 't9')], [['村裡'], ['海邊'], ['山上'], ['王城']]);
+  s.close();
+});
