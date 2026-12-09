@@ -849,6 +849,7 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
    - I2：`audiences` 要是非空陣列、每個都是合法的可見範圍標籤，以集合完全相等比對；字串、空陣列、類陣列物件拒絕。MCP 照 `inputSchema` 驗頂層參數的 `string` 與字串陣列型別。
    - I3：`checkSources`、`checkSourcesAsAuthor` 讀資料走 Store 的受保護入口 `sourceFacts`、`authorSourceFacts`（庫比程式新、遇過看不懂的操作都丟錯），命令列與 MCP 共用。
    - M1：`makeSourceRef` 去掉路徑的 `.` 片段（`./a.md` 存成 `a.md`）；直接給的 `sourceRef` 含 `.` 片段拒絕（同一個檔只有一種寫法，不在比對時才正規化）。
+8. **第三輪（複審 R2-I1）**：M1 讓重播多略過含 `.` 片段的 `sourceRef`，改了重播語意，`REPLAY_REV` 升到 20；舊版（19）建的庫開啟時清空衍生表、照新規則重播，升級重開＝全新重建＝再次重開（含下游引用，`tests/core/sources.upgrade.test.mjs`）。含 `./` 的舊操作被略過並警告，只可能是不准發佈的中間版本寫的。
 
 **Files:**
 - Create: `core/sources.mjs`
