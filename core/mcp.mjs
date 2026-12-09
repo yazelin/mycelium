@@ -1,6 +1,7 @@
 // MCP server：stdio、換行分隔的 JSON-RPC 2.0。stdout 只寫 JSON-RPC 行，日誌一律走 stderr。
 import readline from 'node:readline';
 import { checkSources } from './sources.mjs';
+import { importStory } from './import.mjs';
 
 const VERSION = '0.1.2';
 const AUD_READ = "audiences 必填。公開場合只給 ['public']；跟某人私下對話時給 ['public','person:<對方 id>']。";
@@ -308,6 +309,17 @@ export const TOOLS = [
     description: `列出與某人物有關係的其他人物（可指定跳數）。${AUD_READ}`,
     inputSchema: obj({ space, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.neighbors(a.space, a.entityId, a),
+  },
+  {
+    name: 'import_story',
+    description: '整批匯入一份 JSONL（設計第七節）：每行 {"type": 操作類型, "data": 該操作的 data, "authorDecided"?: true}，空行與 # 開頭的行略過。'
+      + '類型：insert_time_point、update_time_point、create_unit、update_unit、create_entity、add_alias、log_episode、remember、supersede、correct、invalidate。'
+      + '區域代號用 @ 開頭（例 @甲、@f1）：寫在該行自己的 entityId、unitId、factId、aliasId、episodeId 或 fact.factId 是定義，其他欄位是引用（要先定義）。'
+      + '整批一次寫入，任何一行有錯就整批不寫，錯誤逐行列出「第 n 行：…」。不能直接寫 decided：作者定的事實標 authorDecided，回傳的 pendingDecide 交給作者定案。'
+      + '帶 sourceRef 的 remember 已有內容相同的事實（同一個可見範圍）就略過。這裡只能取代、更正、失效同一份檔案裡新建的事實；既有的事實用 supersede、correct、invalidate。'
+      + '小說空間沒有作品時自動補一部。回傳 { batchId, written, skipped, pendingDecide }。',
+    inputSchema: obj({ space, text: { ...S, description: 'JSONL 全文' }, label: { ...S, description: '批次的說明（給人看，可省）' } }, ['space', 'text']),
+    run: (st, a) => importStory(st, a.space, a.text, { label: a.label }),
   },
   {
     name: 'list_spaces',
