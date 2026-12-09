@@ -58,8 +58,9 @@ test('轉述的定案：等級升為 decided、列在 listReview().relayed；操
   assert.equal(opVersion('decide', op.data), 4);
   assert.equal(opVersion('reject', {}), 4);
   assert.equal(opVersion('reopen', {}), 4);
-  // 作者在終端機覆核：仍是定案，不再列為轉述
-  s.decide('s1', f, cli);
+  // 作者在終端機覆核：仍是定案，不再列為轉述（確認來源多的欄位不寫進操作紀錄）
+  s.decide('s1', f, { ...cli, extra: '不寫' });
+  assert.deepEqual(s.oplog.readAll().filter((o) => o.type === 'decide').at(-1).data.confirmation, cli);
   assert.equal(row(s, f).relayed, 0);
   assert.equal(row(s, f).prior_canon, 'proposed', '已經是定案時不改 prior_canon');
   assert.deepEqual(s.listReview('s1', { audiences: ['public'] }).relayed, []);
