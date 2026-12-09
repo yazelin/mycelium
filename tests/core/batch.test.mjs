@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openDb } from '../../core/sqlite.mjs';
 import { applyOp, UnsupportedOpError, HANDLERS } from '../../core/apply.mjs';
-import { openStore, rebuildAll, MAX_BATCH_BYTES } from '../../core/store.mjs';
+import { openStore, rebuildAll, catchUp, MAX_BATCH_BYTES } from '../../core/store.mjs';
 import { RESOLVERS, opVersion } from '../../core/registry.mjs';
 import { producedIds, referencedIds, OPREFS } from '../../core/oprefs.mjs';
 import { ulid } from '../../core/ids.mjs';
@@ -171,26 +171,28 @@ test('批次操作一律版本 4（跟 Task 8 到 10 的新操作同版發布）
 
 // ---- producedIds／referencedIds ----
 test('producedIds／referencedIds：每一種操作類型一個案例，登記表涵蓋全部類型', () => {
+  // 時間點的鍵帶空間（第二輪 I3）；案例一律在空間 s9
+  const T = (id) => `time_point:${JSON.stringify(['s9', id])}`;
   const C = {
-    create_space: [{ space: 's9', data: { name: 'n', kind: 'story', timeAxis: 'chapter', chapters: ['a', { id: 'b', label: 'B' }] } }, ['space:s9', 'time_point:a', 'time_point:b'], []],
-    set_chapters: [{ data: { chapters: ['a', { id: 'b' }] } }, ['time_point:a', 'time_point:b'], []],
-    insert_time_point: [{ data: { id: 'x', label: 'x', after: 'a', before: 'b' } }, ['time_point:x'], ['time_point:a', 'time_point:b']],
-    update_time_point: [{ data: { id: 'x', label: 'y' } }, [], ['time_point:x']],
-    move_time_point: [{ data: { id: 'x', after: 'a', before: 'b' } }, [], ['time_point:x', 'time_point:a', 'time_point:b']],
-    remove_time_point: [{ data: { id: 'x' } }, [], ['time_point:x']],
+    create_space: [{ space: 's9', data: { name: 'n', kind: 'story', timeAxis: 'chapter', chapters: ['a', { id: 'b', label: 'B' }] } }, ['space:s9', T('a'), T('b')], []],
+    set_chapters: [{ data: { chapters: ['a', { id: 'b' }] } }, [T('a'), T('b')], []],
+    insert_time_point: [{ data: { id: 'x', label: 'x', after: 'a', before: 'b' } }, [T('x')], [T('a'), T('b')]],
+    update_time_point: [{ data: { id: 'x', label: 'y' } }, [], [T('x')]],
+    move_time_point: [{ data: { id: 'x', after: 'a', before: 'b' } }, [], [T('x'), T('a'), T('b')]],
+    remove_time_point: [{ data: { id: 'x' } }, [], [T('x')]],
     create_unit: [{ data: { unitId: 'u', parent: 'w', basedOn: 'w0', present: ['e1', 'e2'], timeFrom: 'a', timeTo: 'b', afterUnit: 'u0' } }, ['unit:u'],
-      ['unit:w', 'unit:w0', 'entity:e1', 'entity:e2', 'time_point:a', 'time_point:b', 'unit:u0']],
+      ['unit:w', 'unit:w0', 'entity:e1', 'entity:e2', T('a'), T('b'), 'unit:u0']],
     update_unit: [{ data: { unitId: 'u', field: 'present', value: ['e1'] } }, [], ['unit:u', 'entity:e1']],
     move_unit: [{ data: { unitId: 'u', parent: 'w', fromParent: 'w0', afterUnit: 'u0' } }, [], ['unit:u', 'unit:w', 'unit:w0', 'unit:u0']],
     create_entity: [{ data: { entityId: 'e1', type: 'person', name: '甲' } }, ['entity:e1'], []],
     update_entity: [{ data: { entityId: 'e1', field: 'name', value: '乙' } }, [], ['entity:e1']],
     add_alias: [{ data: { aliasId: 'a1', entityId: 'e1', alias: '阿甲' } }, ['alias:a1'], ['entity:e1']],
-    log_episode: [{ data: { episodeId: 'p1', at: 'a', entityIds: ['e1'] } }, ['episode:p1'], ['time_point:a', 'entity:e1']],
+    log_episode: [{ data: { episodeId: 'p1', at: 'a', entityIds: ['e1'] } }, ['episode:p1'], [T('a'), 'entity:e1']],
     remember: [{ data: { factId: 'f1', subjectId: 'u', subjectKind: 'unit', object: { kind: 'fact', id: 'f0' }, supersedes: ['f9'], sourceEpisode: 'p1', validFrom: 'a', validTo: 'b', work: 'w' } },
-      ['fact:f1'], ['unit:u', 'fact:f0', 'fact:f9', 'episode:p1', 'time_point:a', 'time_point:b', 'unit:w']],
-    invalidate: [{ data: { factId: 'f1', at: 'a', by: 'f2' } }, [], ['fact:f1', 'time_point:a', 'fact:f2']],
+      ['fact:f1'], ['unit:u', 'fact:f0', 'fact:f9', 'episode:p1', T('a'), T('b'), 'unit:w']],
+    invalidate: [{ data: { factId: 'f1', at: 'a', by: 'f2' } }, [], ['fact:f1', T('a'), 'fact:f2']],
     supersede: [{ data: { oldFactId: 'f0', at: 'a', fact: { factId: 'f1', subjectId: 'e1', objectEntity: 'e2', validTo: 'b' } } }, ['fact:f1'],
-      ['fact:f0', 'time_point:a', 'entity:e1', 'entity:e2', 'time_point:b']],
+      ['fact:f0', T('a'), 'entity:e1', 'entity:e2', T('b')]],
     correct: [{ data: { oldFactId: 'f0', work: 'w', fact: { factId: 'f1', subject: { kind: 'unit', id: 'u' }, objectFact: 'f8' } } }, ['fact:f1'], ['fact:f0', 'unit:w', 'unit:u', 'fact:f8']],
     mark_doc_synced: [{ data: { factId: 'f1' } }, [], ['fact:f1']],
     decide: [{ data: { factId: 'f1' } }, [], ['fact:f1']],
@@ -207,8 +209,8 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
   assert.deepEqual(Object.keys(OPREFS).sort(), Object.keys(HANDLERS).sort(), '登記表要涵蓋每一種操作類型');
   assert.deepEqual(Object.keys(C).sort(), Object.keys(HANDLERS).sort(), '測試要每一種類型一個案例');
   for (const [type, [sub, prod, refs]] of Object.entries(C)) {
-    assert.deepEqual(producedIds({ type, ...sub }), prod, `${type} 產生`);
-    assert.deepEqual(referencedIds({ type, ...sub }), refs, `${type} 引用`);
+    assert.deepEqual(producedIds({ type, space: 's9', ...sub }), prod, `${type} 產生`);
+    assert.deepEqual(referencedIds({ type, space: 's9', ...sub }), refs, `${type} 引用`);
   }
   assert.throws(() => producedIds({ type: 'nope', data: {} }), /未知的操作類型/);
 });
@@ -252,7 +254,7 @@ test('emitBatch：第二筆不合法，丟「第 2 筆」（錯誤帶 index）�
   const msg = (bad) => { try { s.emitBatch('soc', [ent('n1', '甲某'), bad]); } catch (e) { return e.message; } return null; };
   assert.equal(msg({ type: 'log_episode', data: { episodeId: 'p1', at: '2026-01-01', source: 's', audience: '亂寫', body: 'b' } }), '第 2 筆：未知的可見範圍：亂寫');
   assert.equal(msg({ type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '甲' } }), '第 2 筆：別名至少兩個字');
-  assert.equal(msg({ type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } }), '第 2 筆：操作格式版本 99 不在支援的範圍（1 到 4 的整數）');
+  assert.equal(msg({ type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } }), '第 2 筆：格式版本要是 1 到 4 的整數：99');
   // remember 的變寬檢查（PRECHECKS.remember）：用私下的資訊取代公開的事實
   s.emitBatch('soc', [ent('n7', '庚某'), { type: 'remember', data: { factId: 'f7', subjectId: 'n7', predicate: '住在', objectText: '城裡', audience: 'public' } }]);
   assert.equal(msg({ type: 'remember', data: { factId: 'f8', subjectId: 'n7', predicate: '住在', objectText: '城外', audience: 'person:n7', supersedes: ['f7'] } }),
@@ -347,4 +349,124 @@ test('當機點三：操作檔結尾是半行批次 → 重開後什麼都沒有
   assert.ok(s3.db.prepare("SELECT 1 FROM entities WHERE id = 'n5'").get());
   assert.equal(s3.db.prepare("SELECT COUNT(*) AS n FROM entities WHERE id IN ('n1', 'n2')").get().n, 0);
   s3.close();
+});
+
+// ---- 第二輪（codex 審查 rev11）----
+const rmX = () => mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
+const kfSub = () => mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+
+test('C1：指向子操作的 keep_first 晚到（那筆子操作在這台已經生效）→ 補套＝重開＝重建，子操作與依賴者都撤回', () => {
+  const ops = [...baseOps(), tpA, rmX(), depBatch(), kfSub()];
+  const d = assertThreeWay(ops, { late: [kfSub().id] });
+  assert.equal(d.time_points.some((p) => p.id === 'x' && !p.vacated), false);
+  assert.deepEqual(d.episodes, []);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [['op-B-0020:0', 'declined', 'resolved'], ['op-B-0020:1', 'batch_dependent', 'pending']]);
+  // 每一種到達順序（記憶體 catchUp 一筆一筆補）都等於整份重播
+  assertEveryArrival([...baseOps(), tpA], [rmX(), depBatch(), kfSub()]);
+});
+
+test('C1：catchUp 補套時，指向子操作的晚到 keep_first 觸發重建（回報 rebuilt）', () => {
+  const db = openDb(':memory:');
+  const have = [...baseOps(), tpA, rmX(), depBatch()];
+  rebuildAll(db, have);
+  have.push(kfSub());
+  const r = catchUp({ db, oplog: { readAll: () => have }, hlc: { observe() {} } });
+  assert.deepEqual(r, { applied: 1, rebuilt: true });
+  assert.deepEqual(db.prepare('SELECT id FROM episodes').all(), []);
+  db.close();
+});
+
+// 批內先後對 x、y 插入到不同位置（都跟先到者衝突而擱置），第三筆版本 1 的 remember 以 x 起、y 止
+const tpY = mkOp('insert_time_point', { id: 'y', label: 'y', after: 't9' }, 11, { v: 2 });
+const multiBatch = () => batch([
+  { type: 'insert_time_point', data: { id: 'x', label: 'xx', after: 't1' }, v: 2 },
+  { type: 'insert_time_point', data: { id: 'y', label: 'yy', after: 't8' }, v: 2 },
+  { type: 'remember', data: { factId: 'multi', subjectId: 'e1', predicate: '住在', objectText: '城裡', validFrom: 'x', validTo: 'y', audience: 'public' } },
+], 20, 'B');
+const take = (i, k) => mkOp('resolve_conflict', { conflictId: `op-B-0020:${i}`, choice: 'take_second' }, k, { v: 2 });
+
+test('I1：依賴者有兩個批內上游，只有一個生效時改採後到者維持待決；兩個都生效才照套', () => {
+  const a = assertThreeWay([...baseOps(), tpA, tpY, multiBatch(), take(0, 30), take(2, 31)]);
+  assert.deepEqual(a.conflicts.map((c) => [c.id, c.kind, c.status]),
+    [['op-B-0020:0', 'time_point_clash', 'resolved'], ['op-B-0020:1', 'time_point_clash', 'pending'], ['op-B-0020:2', 'batch_dependent', 'pending']]);
+  assert.equal(a.facts.find((f) => f.id === 'multi'), undefined);
+  // 反過來只解決第二個上游也一樣
+  const b = assertThreeWay([...baseOps(), tpA, tpY, multiBatch(), take(1, 30), take(2, 31)]);
+  assert.equal(b.conflicts.find((c) => c.id === 'op-B-0020:2').status, 'pending');
+  assert.equal(b.facts.find((f) => f.id === 'multi'), undefined);
+  // 兩個上游都改採後到者，再對依賴者改採後到者：照套
+  const c = assertThreeWay([...baseOps(), tpA, tpY, multiBatch(), take(0, 30), take(1, 31), take(2, 32)]);
+  assert.equal(c.conflicts.find((x) => x.id === 'op-B-0020:2').status, 'resolved');
+  assert.ok(c.facts.find((f) => f.id === 'multi'));
+});
+
+test('I1：依賴鏈（第三筆依賴第二筆、第二筆依賴第一筆）：第一筆沒生效，第三筆就不能照套', () => {
+  const chain = batch([
+    { type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'insert_time_point', data: { id: 'z', label: 'z', after: 'x' }, v: 2 },
+    { type: 'log_episode', data: { episodeId: 'pz', at: 'z', source: 's', audience: 'public', body: '乙到了' } },
+  ], 20, 'B');
+  const d = assertThreeWay([...baseOps(), tpA, chain, take(2, 30)]);
+  assert.deepEqual(d.conflicts.map((c) => [c.kind, c.status]), [['time_point_clash', 'pending'], ['batch_dependent', 'pending'], ['batch_dependent', 'pending']]);
+  assert.deepEqual(d.episodes, []);
+});
+
+test('I3：不同空間的同名時間點不算同批依賴；批次寫入的先定義後引用也分空間', () => {
+  const s2 = mkOp('create_space', { name: '另一部', kind: 'story', timeAxis: 'chapter', chapters: ['x', 't0'] }, 6, { space: 's2' });
+  const b = batch([
+    { type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'log_episode', space: 's2', data: { episodeId: 'p2', at: 'x', source: 's', audience: 'public', body: '丙到了' } },
+  ], 20, 'B');
+  const d = assertThreeWay([...baseOps(), s2, tpA, b]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind]), [['op-B-0020:0', 'time_point_clash']]);
+  assert.deepEqual(d.episodes.map((e) => [e.id, e.space]), [['p2', 's2']]);
+  // 引用鍵帶空間
+  assert.notDeepEqual(referencedIds({ type: 'log_episode', space: 's2', data: { at: 'x' } }), referencedIds({ type: 'log_episode', space: 's1', data: { at: 'x' } }));
+  assert.deepEqual(referencedIds({ type: 'log_episode', space: 's2', data: { at: 'x', entityIds: ['e1'] } }).filter((k) => k.startsWith('entity')),
+    referencedIds({ type: 'log_episode', space: 's1', data: { at: 'x', entityIds: ['e1'] } }).filter((k) => k.startsWith('entity')));
+});
+
+test('I3：emitBatch 的前向引用檢查分空間（別的空間後面才插入同名點，不算引用它）', () => {
+  const { s } = store();
+  s.createSpace({ id: 'st', name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['c1', 'c2'] });
+  s.createSpace({ id: 'st2', name: '故事二', kind: 'story', timeAxis: 'chapter', chapters: ['q', 'c1'] });
+  const qNode = s.db.prepare("SELECT node FROM time_points WHERE space = 'st2' AND id = 'q' AND vacated = 0").get().node;
+  s.emitBatch('st', [
+    { type: 'log_episode', space: 'st2', data: { episodeId: 'pq', at: 'q', atGen: qNode, source: 's', audience: 'public', body: '在 q' }, v: 2 },
+    { type: 'insert_time_point', data: { id: 'q', label: 'q', after: 'c1' }, v: 2 },
+  ]);
+  assert.ok(s.db.prepare("SELECT 1 FROM episodes WHERE id = 'pq' AND space = 'st2'").get());
+  // 同一個空間就仍是前向引用
+  assert.throws(() => s.emitBatch('st', [
+    { type: 'log_episode', data: { episodeId: 'pr', at: 'r', source: 's', audience: 'public', body: '在 r' } },
+    { type: 'insert_time_point', data: { id: 'r', label: 'r', after: 'c1' }, v: 2 },
+  ]), (e) => /^第 1 筆：引用了同一批後面第 2 筆/.test(e.message) && e.index === 0);
+  s.close();
+});
+
+test('I2：emitBatch 的子操作明寫 v 要是合法整數、不低於內容需要的版本；版本 1 不能帶建立身分欄位', () => {
+  const { s, cfg } = store();
+  const before = lines(cfg).length;
+  const msg = (sub) => { try { s.emitBatch('soc', [ent('n1', '甲某'), sub]); } catch (e) { return [e.message, e.index]; } return null; };
+  const rem = (v, extra = {}) => ({ type: 'remember', v, data: { factId: 'f', subjectId: 'n1', predicate: '住在', objectText: '舊', audience: 'public', ...extra } });
+  // 內容需要版本 2（object），明寫 1：拒絕
+  assert.deepEqual(msg(rem(1, { objectText: undefined, object: { kind: 'text', text: '新' } })), ['第 2 筆：格式版本 1 低於這筆內容需要的版本 2', 1]);
+  // 審查重現的那一筆（object＋subjectGen 卻寫版本 1）
+  assert.deepEqual(msg(rem(1, { object: { kind: 'text', text: '新' }, subjectGen: 'nonexistent' })), ['第 2 筆：格式版本 1 低於這筆內容需要的版本 2', 1]);
+  // 帶建立身分、擺放欄位卻寫版本 1：拒絕（跟單筆 emit 的保護一樣；fromNode 不會讓 opVersion 升版，靠這道擋）
+  assert.deepEqual(msg(rem(1, { fromNode: 'n' })), ['第 2 筆：版本 1 的操作不能帶建立身分欄位（fromNode）', 1]);
+  assert.deepEqual(msg(rem(undefined, { fromNode: 'n' })), ['第 2 筆：版本 1 的操作不能帶建立身分欄位（fromNode）', 1]);
+  for (const v of [0, 2.5, '2', null]) {
+    assert.deepEqual(msg(rem(v)), [`第 2 筆：格式版本要是 1 到 4 的整數：${JSON.stringify(v)}`, 1], JSON.stringify(v));
+  }
+  assert.equal(lines(cfg).length, before);
+  // 合法的版本 1：照寫，操作裡沒有 v 欄（跟單筆 emit 寫出的一樣）
+  const op = s.emitBatch('soc', [ent('n1', '甲某'), rem(1)]);
+  assert.equal(op.data.ops[1].v, undefined);
+  assert.equal(s.db.prepare("SELECT object_text FROM facts WHERE id = 'f'").get().object_text, '舊');
+  // 明寫較高的合法版本照收（set_chapters 的版本 2 是新的清單語意，Store 自己也這樣寫）
+  s.createSpace({ id: 'st', name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['c1'] });
+  const op2 = s.emitBatch('st', [{ type: 'set_chapters', v: 2, data: { chapters: ['c1', 'c2'] } }]);
+  assert.equal(op2.data.ops[0].v, 2);
+  s.close();
 });

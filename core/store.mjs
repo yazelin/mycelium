@@ -3,7 +3,7 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION } from './apply.mjs';
 import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
@@ -1383,7 +1383,13 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         const data = s.data ?? {};
         const out = { type: s.type, data };
         if (s.space != null && s.space !== space) out.space = s.space;
-        const v = s.v ?? opVersion(s.type, data);
+        // 明寫的 v（第二輪 I2）：要是 1 到 OP_VERSION 的整數，不能低於內容需要的版本；版本 1 不能帶建立身分、擺放欄位（跟單筆 emit 一樣）
+        const need = Object.hasOwn(HANDLERS, s.type) ? opVersion(s.type, data) : 1;
+        if (s.v !== undefined && (!Number.isInteger(s.v) || s.v < 1 || s.v > OP_VERSION)) throw fail(i, `格式版本要是 1 到 ${OP_VERSION} 的整數：${JSON.stringify(s.v)}`);
+        const v = s.v ?? need;
+        if (v < need) throw fail(i, `格式版本 ${v} 低於這筆內容需要的版本 ${need}`);
+        const gens = v >= 2 || typeof data !== 'object' || data === null ? [] : Object.keys(data).filter((k) => /Gen$|^fromNode$|^fromPlaced$/.test(k) && data[k] !== undefined);
+        if (gens.length) throw fail(i, `版本 1 的操作不能帶建立身分欄位（${gens.join('、')}）`);
         if (v >= 2) out.v = v;
         return out;
       });
