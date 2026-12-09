@@ -159,7 +159,9 @@ function mdFiles(root) {
 }
 
 // 這個空間每條生效、帶出處位置的事實，回 [{ factId, state, path?, line? }]（依事實 id 排序）。
-export function checkSources(store, space, { root }) {
+// missing 的 path 是原本記的檔案（沒有行號），方便找。audiences 給了就只回看得到的事實（可見範圍逐字比對）。
+export function checkSources(store, space, { root, audiences } = {}) {
+  if (typeof root !== 'string' || root === '' || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`找不到文件資料夾（root）：${root}`);
   const files = mdFiles(root);
   const set = new Set(files);
   const cache = new Map();
@@ -168,6 +170,11 @@ export function checkSources(store, space, { root }) {
     if (!cache.has(p)) cache.set(p, fs.readFileSync(path.join(root, ...p.split('/')), 'utf8'));
     return cache.get(p);
   };
-  const rows = store.db.prepare(`SELECT id, source_ref_json FROM facts WHERE space = ? AND status = 'active' AND source_ref_json IS NOT NULL ORDER BY id`).all(space);
-  return rows.map((r) => ({ factId: r.id, ...locate(JSON.parse(r.source_ref_json), readFile, () => files) }));
+  const rows = store.db.prepare(`SELECT id, audience, source_ref_json FROM facts WHERE space = ? AND status = 'active' AND source_ref_json IS NOT NULL ORDER BY id`).all(space);
+  const seen = audiences == null ? rows : rows.filter((r) => audiences.includes(r.audience));
+  return seen.map((r) => {
+    const ref = JSON.parse(r.source_ref_json);
+    const at = locate(ref, readFile, () => files);
+    return { factId: r.id, ...at, ...(at.state === 'missing' ? { path: ref.path } : {}) };
+  });
 }

@@ -224,3 +224,59 @@ test('mark_doc_synced：兩台各自更新出處，依 hlc 後寫者為準；每
   assert.deepEqual(d3.conflicts.map((x) => x.id).sort(), [r1b.id, m.id].sort());
   assert.equal(d3.facts.find((f) => f.id === 'f1').doc_state, 'pending');
 });
+
+// ---- checkSources（讀 root 底下的 .md 檔）----
+import fs from 'node:fs';
+import { checkSources } from '../../core/sources.mjs';
+
+const write = (root, rel, text) => { const p = path.join(root, ...rel.split('/')); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+function sourcedStory() {
+  const x = story();
+  const docs = path.join(x.root, 'docs');
+  write(docs, '設定/人物.md', DOC);
+  const R = (text, r, extra = {}) => x.s.remember('s1', { subjectId: x.甲, predicate: '住在', objectText: text, validFrom: 't2', canon: 'source', sourceRef: r, audience: 'public', author: 't', ...extra }).factId;
+  const q2 = '乙是甲的鄰居，兩家只隔一道矮牆。';
+  const a = R('城裡', ref);
+  const b = R('村裡', makeSourceRef({ path: '設定/人物.md', locator: 'L5', fileText: DOC, quote: q2 }));
+  return { ...x, docs, a, b, R, q2 };
+}
+
+test('checkSources：每條帶出處的生效事實一列，依事實 id 排序；檔案改了照四種類別回報', () => {
+  const { s, docs, a, b, R } = sourcedStory();
+  const c = R('谷裡', ref, { audience: 'person:p1' });
+  const p = s.remember('s1', { subjectId: s.db.prepare('SELECT subject_id FROM facts WHERE id = ?').get(a).subject_id, predicate: '住在', objectText: '巷裡', canon: 'proposed', audience: 'public', author: 't' }).factId;
+  const all = checkSources(s, 's1', { root: docs });
+  assert.deepEqual(all.map((r) => r.factId), [a, b, c].sort());
+  assert.ok(!all.some((r) => r.factId === p));
+  assert.ok(all.every((r) => r.state === 'match'));
+  // 只回看得到的
+  assert.deepEqual(checkSources(s, 's1', { root: docs, audiences: ['public'] }).map((r) => r.factId), [a, b].sort());
+  const now = () => Object.fromEntries(checkSources(s, 's1', { root: docs, audiences: ['public'] }).map((r) => [r.factId, r]));
+  // 改寫第三行：a 是 rewritten，b 還在原處
+  write(docs, '設定/人物.md', DOC.replace('每天清晨', '每天傍晚'));
+  assert.deepEqual([now()[a], now()[b].state], [{ factId: a, state: 'rewritten', path: '設定/人物.md', line: 3 }, 'match']);
+  // 前面多兩行：兩條都 moved 帶新行號
+  write(docs, '設定/人物.md', '前言\n\n' + DOC);
+  assert.deepEqual([now()[a], now()[b]], [{ factId: a, state: 'moved', path: '設定/人物.md', line: 5 }, { factId: b, state: 'moved', path: '設定/人物.md', line: 7 }]);
+  // 第五行搬到別的檔
+  write(docs, '設定/人物.md', DOC.replace('乙是甲的鄰居，兩家只隔一道矮牆。', ''));
+  write(docs, '設定/鄰居.md', '# 鄰居\n\n乙是甲的鄰居，兩家只隔一道矮牆。\n');
+  assert.deepEqual(now()[b], { factId: b, state: 'moved', path: '設定/鄰居.md', line: 3 });
+  // 檔案都不見：missing，path 是原本記的檔案
+  fs.rmSync(path.join(docs, '設定'), { recursive: true });
+  assert.deepEqual(now()[a], { factId: a, state: 'missing', path: '設定/人物.md' });
+  assert.ok(Object.values(now()).every((r) => r.state === 'missing'));
+  s.close();
+});
+
+test('checkSources：略過 .git 與 node_modules 底下的檔、不是 .md 的檔；不讀 root 以外', () => {
+  const { s, docs, a } = sourcedStory();
+  fs.rmSync(path.join(docs, '設定'), { recursive: true });
+  for (const dir of ['.git', 'node_modules', 'sub/node_modules']) write(docs, `${dir}/人物.md`, DOC);
+  write(docs, '設定/人物.txt', DOC);
+  assert.equal(checkSources(s, 's1', { root: docs }).find((r) => r.factId === a).state, 'missing');
+  write(docs, '其他/人物.md', DOC);
+  assert.deepEqual(checkSources(s, 's1', { root: docs }).find((r) => r.factId === a), { factId: a, state: 'moved', path: '其他/人物.md', line: 3 });
+  assert.throws(() => checkSources(s, 's1', { root: path.join(docs, '沒有這個資料夾') }), /root/);
+  s.close();
+});

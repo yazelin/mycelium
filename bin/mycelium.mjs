@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 菌絲體命令列：init、mcp、export、sync、rebuild。
+// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources。
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -8,6 +8,7 @@ import { openStore, isValidOp } from '../core/store.mjs';
 import { sync, rebuild } from '../core/sync.mjs';
 import { compareOps } from '../core/apply.mjs';
 import { runMcp } from '../core/mcp.mjs';
+import { checkSources } from '../core/sources.mjs';
 
 const USAGE = `用法：mycelium <指令> [選項]
 指令：
@@ -18,6 +19,9 @@ const USAGE = `用法：mycelium <指令> [選項]
   export --space <id>                                                     把該空間的操作以 JSONL 印出
   sync                                                                    與 git 遠端同步
   rebuild                                                                 從操作紀錄重建資料庫
+  check-sources --space <id> --root <目錄>                                檢查事實的出處還在不在文件裡：每筆一行
+                                                                          <state>\t<factId>\t<path>:<line>（state 是 match、moved、rewritten、
+                                                                          missing），有任何一筆不是 match 就以狀態碼 1 結束
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -30,13 +34,13 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
-      chapters: { type: 'string' },
+      chapters: { type: 'string' }, root: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -85,6 +89,14 @@ async function main() {
         process.stderr.write(`同步失敗：${String(e.message).trim()}\n`);
         process.exitCode = 1;
       }
+    } else if (cmd === 'check-sources') {
+      const id = need('space', '--space');
+      const root = need('root', '--root');
+      const sp = store.listSpaces().find((s) => s.id === id);
+      if (!sp) { process.stderr.write(`找不到空間：${id}\n`); process.exit(1); }
+      const rows = checkSources(store, id, { root });
+      process.stdout.write(rows.map((r) => `${r.state}\t${r.factId}\t${r.path ?? ''}${r.line != null ? `:${r.line}` : ''}\n`).join(''));
+      if (rows.some((r) => r.state !== 'match')) process.exitCode = 1;
     } else if (cmd === 'mcp') {
       await runMcp(store);
     }

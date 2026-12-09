@@ -97,3 +97,35 @@ test('--chapters 只能用在章節軸；chapters 指令找不到空間時報錯
   assert.equal(c.status, 1);
   assert.match(c.stderr, /找不到空間/);
 });
+
+// ---- Task 9：check-sources ----
+import { makeSourceRef } from '../../core/sources.mjs';
+
+test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束碼 1 且輸出含該事實 id', () => {
+  const root = tmp();
+  assert.equal(run(root, 'init', '--space', 's1', '--name', '示範', '--kind', 'story', '--axis', 'chapter', '--chapters', 't0,t1,t2').status, 0);
+  const DOC = ['# 人物', '', '甲住在城裡，每天清晨到河邊打水。', '', '乙是甲的鄰居，兩家只隔一道矮牆。', ''].join('\n');
+  const docs = path.join(root, 'docs');
+  fs.mkdirSync(path.join(docs, '設定'), { recursive: true });
+  fs.writeFileSync(path.join(docs, '設定', '人物.md'), DOC);
+  const store = openStore({ dbPath: path.join(root, 'c.db'), opsDir: path.join(root, 'ops') });
+  const 甲 = store.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
+  const ref = (q, l) => makeSourceRef({ path: '設定/人物.md', locator: l, fileText: DOC, quote: q });
+  const a = store.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: ref('甲住在城裡，每天清晨到河邊打水。', 'L3'), audience: 'public' }).factId;
+  const b = store.remember('s1', { subjectId: 甲, predicate: '鄰居', objectText: '乙', canon: 'source', sourceRef: ref('乙是甲的鄰居，兩家只隔一道矮牆。', 'L5'), audience: 'public' }).factId;
+  store.close();
+  const ok = run(root, 'check-sources', '--space', 's1', '--root', docs);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(ok.stdout.trim().split('\n').sort(), [`match\t${a}\t設定/人物.md:3`, `match\t${b}\t設定/人物.md:5`].sort());
+  fs.writeFileSync(path.join(docs, '設定', '人物.md'), DOC.replace('每天清晨', '每天傍晚'));
+  const bad = run(root, 'check-sources', '--space', 's1', '--root', docs);
+  assert.equal(bad.status, 1);
+  assert.ok(bad.stdout.split('\n').includes(`rewritten\t${a}\t設定/人物.md:3`), bad.stdout);
+  fs.rmSync(path.join(docs, '設定'), { recursive: true });
+  const gone = run(root, 'check-sources', '--space', 's1', '--root', docs);
+  assert.equal(gone.status, 1);
+  assert.ok(gone.stdout.split('\n').includes(`missing\t${a}\t設定/人物.md`), gone.stdout);
+  // 缺參數、找不到空間
+  assert.equal(run(root, 'check-sources', '--space', 's1').status, 1);
+  assert.equal(run(root, 'check-sources', '--space', '沒有', '--root', docs).status, 1);
+});
