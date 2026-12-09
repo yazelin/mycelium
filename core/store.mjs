@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, needSourceRef, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -575,6 +575,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
     checkCanon(sp, canon);
     checkSourceRef(sp, sourceRef);
+    needSourceRef(sp, canon ?? (story ? 'proposed' : null), sourceRef); // Task 9
     if (!story) return {};
     return { canon: canon ?? 'proposed', ...workArg(sp.id, work), ...(sourceRef != null ? { sourceRef } : {}) };
   };

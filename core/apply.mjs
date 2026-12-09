@@ -33,7 +33,7 @@ import { unitHandlers, unitTimeProblem, hold, workChain } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, needSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -407,6 +407,7 @@ function factV2Check(db, sp, d, opts) {
   // Task 8：等級（decided 與不認得的值丟錯；社交空間給了丟錯）、出處位置（物件）
   checkCanon(sp, d.canon);
   checkSourceRef(sp, d.sourceRef);
+  needSourceRef(sp, d.canon, d.sourceRef); // Task 9
 
   let why = checkRef(db, sp, subjectKind, d.subjectId, d.subjectGen, '主體', opts);
   if (obj && obj.kind !== 'text') {

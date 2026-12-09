@@ -10,6 +10,7 @@ import { openStore } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { REF } from './helpers/ref.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('correct-r3-');
@@ -40,7 +41,7 @@ const w1 = W('w1', 6); w1.gen = w1.id;
 const w2 = W('w2', 7, { id: 'w1', gen: w1.id }); w2.gen = w2.id;
 const w4 = W('w4', 8, { id: 'w2', gen: w2.id });
 const base = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, work: 'w1', workGen: w1.id,
-  validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source' }, 10, { v: 4 });
+  validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source', sourceRef: REF }, 10, { v: 4 });
 // recall 的名稱至少兩個字：e1 改叫甲某
 const named = () => baseOps().map((o) => (o.data?.entityId === 'e1' ? { ...o, data: { ...o.data, name: '甲某' } } : o));
 const wBase = () => [...named(), w1, w2, w4, base];
@@ -48,7 +49,7 @@ const wk = { w1, w2, w4 };
 // 更正 f0：scope 是 null（不分作品）或作品 id；新事實的作品等於範圍（不分作品時等於 f0 的 w1）
 const cor = (k, dev, { factId, text, scope = null, canon = 'source' }) => mkOp('correct', {
   oldFactId: 'f0', oldFactGen: base.id, reason: '原文寫錯', audience: 'public',
-  ...(factId ? { fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text }, audience: 'public', canon,
+  ...(factId ? { fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text }, audience: 'public', canon, sourceRef: REF,
     work: scope ?? 'w1', workGen: wk[scope ?? 'w1'].id } } : { canon }),
   ...(scope ? { work: scope, workGen: wk[scope].id } : {}) }, k, { dev, v: 4 });
 
@@ -65,9 +66,9 @@ const ask = (s, work) => says(s.recall('s1', { names: ['甲某'], audiences: ['p
 
 test('第三輪：續作 W2 先更正、再做不分作品的勘誤：可以寫入；查 W1 是勘誤、查 W2 是續作的、不帶 work 照舊規則（每部作品各一種）', () => {
   const { s, 甲, W1, W2 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  s.correct('s1', x, { fact: { objectText: '山上', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
-  const g = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '山上', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
+  const g = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作勘誤', audience: 'public' });
   assert.ok(g.factId);
   const q = (work) => says(s.recall('s1', { names: ['甲某'], audiences: ['public'], ...(work ? { work } : {}) }).text);
   assert.deepEqual([q(W1), q(W2), q(null)], [['村裡'], ['山上'], ['村裡', '山上']]);
@@ -76,9 +77,9 @@ test('第三輪：續作 W2 先更正、再做不分作品的勘誤：可以寫�
 
 test('第三輪：續作 W2 先更正、再做原作範圍（W1）的勘誤：可以寫入；查 W1、W2 各一種說法（不帶 work 照舊規則）', () => {
   const { s, 甲, W1, W2 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  s.correct('s1', x, { fact: { objectText: '山上', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
-  s.correct('s1', x, { fact: { objectText: '鎮上', canon: 'source' }, work: W1, reason: '原作勘誤', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '山上', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
+  s.correct('s1', x, { fact: { objectText: '鎮上', canon: 'source', sourceRef: REF }, work: W1, reason: '原作勘誤', audience: 'public' });
   const q = (work) => says(s.recall('s1', { names: ['甲某'], audiences: ['public'], ...(work ? { work } : {}) }).text);
   // 不帶 work 照舊規則：作品範圍的更正不濾舊事實，原事實（w1）、原作勘誤（w1）、續作的（w2）都列
   assert.deepEqual([q(W1), q(W2), q(null)], [['鎮上'], ['山上'], ['城裡', '鎮上', '山上']]);
@@ -87,14 +88,14 @@ test('第三輪：續作 W2 先更正、再做原作範圍（W1）的勘誤：�
 
 test('第三輪：先做不分作品的勘誤、再在續作 W2 直接更正原事實：可以寫入；查 W1、W2、不帶 work 跟反過來的順序相同', () => {
   const { s, 甲, W1, W2 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
-  const r = s.correct('s1', x, { fact: { objectText: '山上', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作勘誤', audience: 'public' });
+  const r = s.correct('s1', x, { fact: { objectText: '山上', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
   assert.ok(r.factId);
   const q = (work) => says(s.recall('s1', { names: ['甲某'], audiences: ['public'], ...(work ? { work } : {}) }).text);
   assert.deepEqual([q(W1), q(W2), q(null)], [['村裡'], ['山上'], ['村裡', '山上']]);
   // 同一範圍仍然拒絕（double_correct 的入口檢查）
-  assert.throws(() => s.correct('s1', x, { fact: { objectText: '河邊', canon: 'source' }, work: W2, reason: '再改', audience: 'public' }), /這個範圍已經被更正/);
+  assert.throws(() => s.correct('s1', x, { fact: { objectText: '河邊', canon: 'source', sourceRef: REF }, work: W2, reason: '再改', audience: 'public' }), /這個範圍已經被更正/);
   s.close();
 });
 
@@ -162,10 +163,10 @@ test('第三輪：canon_downgrade、double_correct 的決議不再因為範圍�
 
 test('第三輪：引用勘誤後新事實的事實，在續作範圍（勘誤被較具體的更正蓋過）查詢時標待審閱；續作更正的 affected 列出它', () => {
   const { s, 甲, 乙, W1, W2 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  const g = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
-  const z = s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: g.factId }, canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  const r = s.correct('s1', x, { fact: { objectText: '山上', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  const g = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作勘誤', audience: 'public' });
+  const z = s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: g.factId }, canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  const r = s.correct('s1', x, { fact: { objectText: '山上', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
   assert.ok(r.affected.includes(z));
   const txt = (work) => s.recall('s1', { names: ['乙某'], audiences: ['public'], work }).text;
   assert.match(txt(W2), /待審閱/);

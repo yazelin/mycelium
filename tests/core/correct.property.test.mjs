@@ -19,6 +19,7 @@ import { rankOf } from '../../core/canon.mjs';
 import { corrected, outOfScope } from '../../core/query.mjs';
 import { mkOp, baseOps, dumpDb, assertThreeWay } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
+import { REF } from './helpers/ref.mjs';
 
 const SEED = Number.parseInt(process.env.PROP_SEED ?? '20261208', 10);
 const enough = (ok, msg) => { if (process.env.PROP_SEED == null) assert.ok(ok, msg); };
@@ -51,8 +52,8 @@ function gen(r) {
   const works = { w: w.id, w2: w2.id, w3: w3.id, w4: w4.id };
   const f0work = r.int(2) ? 'w' : null;
   const f0 = mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't1', validFromGen: seedNode('t1'),
-    audience: 'public', canon: r.pick(CANONS), ...(f0work ? { work: 'w', workGen: w.id } : {}) }, 10, { v: 4 });
-  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', object: { kind: 'text', text: '鑰匙' }, audience: 'public', canon: r.pick(CANONS),
+    audience: 'public', canon: r.pick(CANONS), sourceRef: REF, ...(f0work ? { work: 'w', workGen: w.id } : {}) }, 10, { v: 4 });
+  const g0 = mkOp('remember', { factId: 'g0', subjectId: 'e2', predicate: '持有', object: { kind: 'text', text: '鑰匙' }, audience: 'public', canon: r.pick(CANONS), sourceRef: REF,
     validFrom: 't1', validFromGen: seedNode('t1') }, 11, { v: 4 });
   // 版本 1 的事實（未分級）
   const h0 = mkOp('remember', { factId: 'h0', subjectId: 'e3', predicate: '是', objectText: '工匠', audience: 'public' }, 12);
@@ -80,7 +81,7 @@ function gen(r) {
       else {
         // 第三輪：新事實的作品等於更正的範圍（不分作品時等於舊事實的作品），偶爾故意給錯（格式錯、略過）
         const fw = r.int(10) === 0 ? r.pick([null, 'w', 'w2', 'w3', 'w4']) : (scope ?? workOf.get(target) ?? null);
-        data.fact = { factId: `c${i}`, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `第${i}說` }, audience: 'public', canon: cn,
+        data.fact = { factId: `c${i}`, subjectId: 'e4', predicate: '住在', object: { kind: 'text', text: `第${i}說` }, audience: 'public', canon: cn, sourceRef: REF,
           ...(fw ? { work: fw, workGen: works[fw] } : {}) };
         workOf.set(`c${i}`, fw ?? scope ?? workOf.get(target) ?? null); // 沒給作品時套用層補成範圍或舊事實的作品
       }
@@ -94,7 +95,7 @@ function gen(r) {
       // 不寫作品是舊格式（套用層照舊），只在舊事實不分作品時才用
       const sw = r.int(5) === 0 ? r.pick(['w', 'w2', 'w3', 'w4', ...(workOf.get(target) == null ? [null] : [])]) : (workOf.get(target) ?? null);
       op = mkOp('supersede', { oldFactId: target, oldFactGen: made.get(target), at, atGen: seedNode(at), route: null,
-        fact: { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS),
+        fact: { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS), sourceRef: REF,
           ...(sw ? { work: sw, workGen: works[sw] } : {}) } }, k, { dev, v: 4 });
       made.set(id, op.id);
       workOf.set(id, sw);
@@ -111,7 +112,7 @@ function gen(r) {
       const same = workOf.get(olds[0]) ?? null;
       const mw = r.int(5) === 0 ? r.pick(['w', 'w2', 'w3', 'w4', ...(olds.every((o) => workOf.get(o) == null) ? [null] : [])]) : same;
       const at = T[2 + r.int(8)];
-      op = mkOp('remember', { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS),
+      op = mkOp('remember', { factId: id, subjectId: 'e3', predicate: '住在', object: { kind: 'text', text: `第${i}處` }, audience: 'public', canon: r.pick(CANONS), sourceRef: REF,
         validFrom: at, validFromGen: seedNode(at), supersedes: olds, supersedesGen: olds.map((o) => made.get(o)), ...(mw ? { work: mw, workGen: works[mw] } : {}) }, k, { dev, v: 4 });
       made.set(id, op.id);
       workOf.set(id, mw);

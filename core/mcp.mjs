@@ -9,7 +9,7 @@ const AUD_WRITE = "可見範圍標籤：'public'、'person:<人物 id>'、'group
 const CANON = "canon 是出處等級（只用在小說空間；社交空間給了會被拒絕）：'source' 原作明文、'derived' 從明文推算、'proposed' AI 補的、作者還沒看（預設）。作者拍板的 decided 不能用這裡寫。";
 const WORK_W = '作品範圍：作品的單位 id（可省；省略表示各作品共用）。只屬於某部作品（例如續作）的設定才給。';
 const WORK_R = '作品的單位 id（可省）：給了只回這部作品（含它的前作鏈）範圍內的事實，續作的更正會蓋過原作的說法。';
-const SOURCE_REF = { type: 'object', description: '出處位置（可省）：{ path, locator, quote_len, quote_hash, context_hash }' };
+const SOURCE_REF = { type: 'object', description: '出處位置：{ path, locator, quote_len, quote_hash, context_hash, commit? }。canon 是 source 或 derived 時必填，proposed 可省。path 是文件資料夾底下 / 分隔的相對路徑；locator 寫 L 加行號（例 L42）才能驗位置；quote_len 是引用文字正規化（NFKC、去掉所有空白）後的字數；quote_hash 是 sha256: 加正規化後引用文字的 sha256 十六進位；context_hash 是 sha256: 加前 16 字與後 16 字各自 sha256 的前 32 個十六進位字元。' };
 
 const S = { type: 'string' };
 const space = { type: 'string', description: '空間 id（必填）' };

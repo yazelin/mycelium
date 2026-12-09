@@ -11,6 +11,7 @@ import { mkOp, baseOps } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
 import { oldCore as loadOld } from './helpers/old-core.mjs';
 import { everyone } from './helpers/everyone.mjs';
+import { REF } from './helpers/ref.mjs';
 
 const OLD = 'f045fce';
 const oldCore = () => loadOld(OLD);
@@ -124,7 +125,7 @@ test('Task 8：新版 Store 寫出的版本 4 remember、supersede、correct；a
   s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['甲', '乙', '丙'] });
   const e = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
   const w = s.createUnit('s1', { kind: 'work', title: '作品' });
-  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測', canon: 'source', work: w }).factId;
+  const f = s.remember('s1', { subjectId: e, predicate: '住在', objectText: '城裡', validFrom: '甲', audience: 'public', author: '測', canon: 'source', sourceRef: REF, work: w }).factId;
   s.supersede('s1', f, { at: '乙', objectText: '山上', audience: 'public', author: '測' });
   const g = s.remember('s1', { subjectId: e, predicate: '有', objectText: '刀', validFrom: '甲', audience: 'public', author: '測' }).factId;
   s.correct('s1', g, { fact: { objectText: '劍' }, reason: '寫錯', audience: 'public' });
@@ -147,7 +148,7 @@ test('Task 8 對照：同一筆帶 canon、work 的 remember 寫成版本 3，a6
   const old = await loadOld('a69eff0');
   if (!old) return t.skip('拿不到 a69eff0');
   const w = mkOp('create_unit', { unitId: 'w', parent: null, kind: 'work', title: '作品', ord: 'a' }, 8, { v: 2 });
-  const r = mkOp('remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source', work: 'w', workGen: w.id }, 20, { v: 4 });
+  const r = mkOp('remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source', sourceRef: REF, work: 'w', workGen: w.id }, 20, { v: 4 });
   // 新版：等級與作品範圍都在
   const s = openStore(cfgWith([...baseOps(), w, r]));
   assert.deepEqual({ ...s.db.prepare("SELECT canon, work FROM facts WHERE id = 'f1'").get() }, { canon: 'source', work: 'w' });

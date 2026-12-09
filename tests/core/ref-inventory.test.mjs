@@ -12,6 +12,7 @@ import { TOOLS } from '../../core/mcp.mjs';
 import { INVENTORY, TOOL_OPS, CONVERSIONS, statusOf, toMarkdown } from './helpers/ref-inventory.mjs';
 import { checkOp } from './helpers/op-check.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { REF } from './helpers/ref.mjs';
 
 process.env.GIT_AUTHOR_NAME ??= '測試';
 process.env.GIT_AUTHOR_EMAIL ??= 'test@example.com';
@@ -85,8 +86,8 @@ function exercise() {
   call('supersede', 'st', f6, { ...base, at: 't2', object: { kind: 'time_point', id: 't3' } });
   // Task 8：等級、作品範圍、出處；更正（新事實主體是單位、客體是事實、明給開始與結束、帶作品；只撤回）
   const f7 = call('remember', 'st', { ...base, subjectId: 甲, predicate: '是', objectText: '工匠', validFrom: 't1', canon: 'source', work: w,
-    sourceRef: { path: '設定.md', locator: 'L1', quote_len: 2, quote_hash: 'sha256:x', context_hash: 'sha256:y' } }).factId;
-  call('correct', 'st', f7, { fact: { subject: { kind: 'unit', id: c1 }, object: { kind: 'fact', id: f1 }, validFrom: 't1', validTo: 't2', canon: 'source', work: w2,
+    sourceRef: REF }).factId;
+  call('correct', 'st', f7, { fact: { subject: { kind: 'unit', id: c1 }, object: { kind: 'fact', id: f1 }, validFrom: 't1', validTo: 't2', canon: 'source', sourceRef: REF, work: w2,
     sourceEpisode: ep }, work: w2, reason: '續作改寫', audience: 'public' });
   const f8 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '有', objectText: '刀' }).factId;
   call('correct', 'st', f8, { reason: '寫錯了', canon: 'derived', audience: 'public' });

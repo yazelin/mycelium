@@ -94,3 +94,55 @@ test('checkSourceRef：形狀不對丟錯', () => {
   void locator;
   assert.throws(() => checkSourceRef(noLocator), /sourceRef/);
 });
+
+// ---- 事實的出處位置（Store 與套用層）----
+import path from 'node:path';
+import { openStore } from '../../core/store.mjs';
+import { mkOp, baseOps, assertThreeWay } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
+
+const POINTS = Array.from({ length: 11 }, (_, i) => `t${i}`);
+const seedNode = (t) => `op-A-0001:${t.slice(1)}`;
+function story() {
+  const root = mkTmp('sources-');
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  s.createSpace({ id: 's1', name: '示範故事', kind: 'story', timeAxis: 'chapter', chapters: POINTS });
+  const 甲 = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
+  return { s, 甲, root };
+}
+
+test('source 等級沒有 sourceRef：Store 丟錯；重播同樣的操作被略過', (t) => {
+  const { s, 甲 } = story();
+  const base = { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', audience: 'public', author: 't' };
+  for (const canon of ['source', 'derived']) {
+    assert.throws(() => s.remember('s1', { ...base, canon }), /sourceRef/);
+  }
+  assert.throws(() => s.remember('s1', { ...base, canon: 'source', sourceRef: { ...ref, quote_hash: 'sha256:x' } }), /sourceRef/);
+  const n = s.oplog.readAll().length;
+  const f = s.remember('s1', { ...base, canon: 'source', sourceRef: ref }).factId;
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT source_ref_json FROM facts WHERE id = ?').get(f).source_ref_json), ref);
+  assert.ok(s.remember('s1', { ...base, objectText: '村裡', canon: 'proposed' }).factId);
+  assert.equal(s.oplog.readAll().length, n + 2);
+  // supersede、correct 的新事實同樣適用
+  assert.throws(() => s.supersede('s1', f, { at: 't5', objectText: '山上', canon: 'source', audience: 'public', author: 't' }), /sourceRef/);
+  assert.throws(() => s.correct('s1', f, { fact: { objectText: '村裡', canon: 'derived' }, reason: '改', audience: 'public' }), /sourceRef/);
+  assert.ok(s.correct('s1', f, { fact: { objectText: '村裡', canon: 'source', sourceRef: ref }, reason: '改', audience: 'public' }).factId);
+  s.close();
+
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const fact = (id, extra) => ({ factId: id, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', ...extra });
+  const ok = mkOp('remember', { ...fact('f1', { canon: 'source', sourceRef: ref }), validFrom: 't2', validFromGen: seedNode('t2') }, 10, { v: 4 });
+  const ops = [
+    ok,
+    mkOp('remember', { ...fact('f2', { canon: 'source' }), validFrom: 't2', validFromGen: seedNode('t2') }, 11, { v: 4 }),
+    mkOp('remember', { ...fact('f3', { canon: 'derived', sourceRef: { ...ref, context_hash: 'x' } }), validFrom: 't2', validFromGen: seedNode('t2') }, 12, { v: 4 }),
+    mkOp('supersede', { oldFactId: 'f1', oldFactGen: ok.id, at: 't5', atGen: seedNode('t5'), route: null, fact: fact('f4', { canon: 'derived' }) }, 13, { v: 4 }),
+    mkOp('correct', { oldFactId: 'f1', oldFactGen: ok.id, reason: '改', audience: 'public', fact: fact('f5', { canon: 'source' }) }, 14, { v: 4 }),
+    mkOp('remember', { ...fact('f6', { canon: 'proposed' }), validFrom: 't2', validFromGen: seedNode('t2') }, 15, { v: 4 }),
+  ];
+  const d = assertThreeWay([...baseOps(), ...ops]);
+  assert.deepEqual(d.facts.map((x) => x.id).sort(), ['f1', 'f6']);
+  assert.deepEqual([d.facts.find((x) => x.id === 'f1').valid_to, d.conflicts], [null, []]);
+  assert.ok(warns.filter((w) => /sourceRef/.test(w)).length >= 4);
+});

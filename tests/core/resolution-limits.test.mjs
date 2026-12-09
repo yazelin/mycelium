@@ -7,6 +7,7 @@ import { openDb } from '../../core/sqlite.mjs';
 import { rebuildAll } from '../../core/store.mjs';
 import { RESOLVERS } from '../../core/registry.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
+import { REF } from './helpers/ref.mjs';
 
 const seedNode = (i) => `op-A-0001:${i}`;
 const pick = (id, choice, space = 's1') => ({ id: `pick-${id}-${choice}`, dev: 'A', hlc: '0000000009000-0000-A', type: 'resolve_conflict', space, v: 2, data: { conflictId: id, choice } });
@@ -133,9 +134,9 @@ const CASES = [];
 
 // ---- Task 8：double_correct、canon_downgrade 有專屬的 RESOLVERS（不走 retry 重跑；兩者都不適用 keep_both）----
 {
-  const h0 = mkOp('remember', { factId: 'h0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source' }, 10, { v: 4 });
+  const h0 = mkOp('remember', { factId: 'h0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'source', sourceRef: REF }, 10, { v: 4 });
   const co = (factId, k, dev, canon = 'source') => mkOp('correct', { oldFactId: 'h0', oldFactGen: h0.id, reason: '寫錯', audience: 'public',
-    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon } }, k, { dev, v: 4 });
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon, sourceRef: REF } }, k, { dev, v: 4 });
   const ca = co('ca', 20, 'A'); const cb = co('cb', 21, 'B');
   // 先到者沒被引用：撤下先到者、後到者生效、corrected_by 換成後到者
   CASES.push(['double_correct（先到者沒被引用）', [...baseOps(), h0, ca, cb], cb.id, 'applied',
@@ -155,11 +156,11 @@ const CASES = [];
 // ---- Task 8 第二輪：corrected_target 有專屬的 RESOLVERS（SAVEPOINT 裡整筆重套；keep_both 不適用）----
 {
   const k0 = mkOp('remember', { factId: 'k0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, validFrom: 't2', validFromGen: 'op-A-0001:2',
-    audience: 'public', canon: 'source' }, 10, { v: 4 });
+    audience: 'public', canon: 'source', sourceRef: REF }, 10, { v: 4 });
   const kc = mkOp('correct', { oldFactId: 'k0', oldFactGen: k0.id, reason: '寫錯', audience: 'public',
-    fact: { factId: 'kn', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source' } }, 20, { v: 4 });
+    fact: { factId: 'kn', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'source', sourceRef: REF } }, 20, { v: 4 });
   const ksup = (factId, oldFactId, oldFactGen, at, k, dev) => mkOp('supersede', { oldFactId, oldFactGen, at, atGen: `op-A-0001:${at.slice(1)}`, route: null,
-    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon: 'source' } }, k, { dev, v: 4 });
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon: 'source', sourceRef: REF } }, k, { dev, v: 4 });
   const ks = ksup('ks', 'k0', k0.id, 't6', 21, 'B');
   // 取代不分作品已被更正的事實：改採後到者套到舊事實上，新事實沿用終止
   CASES.push(['corrected_target', [...baseOps(), k0, kc, ks], ks.id, 'applied',

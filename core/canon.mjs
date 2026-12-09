@@ -13,6 +13,7 @@ import { REF_KINDS } from './refs.mjs';
 import { V4_FIELDS, V4_WHEN, HELD_TARGET, TIME_REF_OPS, RESOLVERS, addRelatedFacts, nul } from './registry.mjs';
 import { factDependents, refreshCache, activeSupersedes } from './events.mjs';
 import { workChain } from './units.mjs';
+import { checkSourceRef as checkRefShape } from './sources.mjs';
 
 export const CANON_RANK = { decided: 4, source: 3, derived: 2, proposed: 1 };
 // 一般寫入可以給的等級（decided 只能經由定案）
@@ -34,11 +35,17 @@ export function checkCanon(spaceRow, canon) {
   if (!WRITABLE_CANON.includes(canon)) throw new Error(`未知的等級：${JSON.stringify(canon)}（可以給 ${WRITABLE_CANON.join('、')}）`);
 }
 
-// 出處位置：Task 8 只接受並原樣存下（物件）；形狀與雜湊的驗證在 Task 9。社交空間不接受。
+// 出處位置：形狀與雜湊格式照 sources.mjs 的 checkSourceRef（Task 9）。社交空間不接受。
 export function checkSourceRef(spaceRow, ref) {
   if (ref == null) return;
   if (!canonRulesOn(spaceRow)) throw new Error('社交空間的事實沒有出處位置（sourceRef），不能給');
-  if (typeof ref !== 'object' || Array.isArray(ref)) throw new Error(`sourceRef 要是物件：${JSON.stringify(ref)}`);
+  checkRefShape(ref);
+}
+// Task 9：等級是 source（原作明文）或 derived（從明文推算）的事實一定要帶出處位置。Store 與套用層（remember、supersede 與 correct 的新事實）共用。
+export function needSourceRef(spaceRow, canon, ref) {
+  if (canonRulesOn(spaceRow) && (canon === 'source' || canon === 'derived') && ref == null) {
+    throw new Error(`等級 ${canon} 的事實要帶出處位置（sourceRef）；沒有原文可指的請用 proposed`);
+  }
 }
 
 // 套用層：作品範圍的引用。回 null（沒問題）或 [衝突種類, 對象, 說明]（要擱置）；指到的不是作品、或不存在、在別的空間就丟錯。

@@ -9,6 +9,7 @@ import { openStore } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival } from './helpers/threeway.mjs';
 import { cacheProblems } from './helpers/events-check.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { REF } from './helpers/ref.mjs';
 
 const mkdirs = () => {
   const root = mkTmp('correct-r2-');
@@ -34,22 +35,22 @@ const pick = (id, choice, k = 90, dev = 'A') => mkOp('resolve_conflict', { confl
 
 // 重播用：e1 住在城裡（t2 起，source）
 const base = (extra = {}) => mkOp('remember', { factId: 'f0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' },
-  validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source', ...extra }, 10, { v: 4 });
+  validFrom: 't2', validFromGen: seedNode('t2'), audience: 'public', canon: 'source', sourceRef: REF, ...extra }, 10, { v: 4 });
 const cor = (k, dev, { factId, text = '村裡', canon = 'source', work, workGen, oldFactId = 'f0', oldFactGen = 'op-A-0010', fact: f = {}, data = {} } = {}) => mkOp('correct', {
   oldFactId, oldFactGen, reason: '原文寫錯', audience: 'public',
-  ...(factId ? { fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text }, audience: 'public', canon, ...(work ? { work, workGen } : {}), ...f } } : { canon }),
+  ...(factId ? { fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text }, audience: 'public', canon, sourceRef: REF, ...(work ? { work, workGen } : {}), ...f } } : { canon }),
   ...(work ? { work, workGen } : {}), ...data }, k, { dev, v: 4 });
 const sup = (k, dev, { factId, at, text, oldFactId = 'f0', oldFactGen = 'op-A-0010' }) => mkOp('supersede', { oldFactId, oldFactGen, at, atGen: seedNode(at), route: null,
-  fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: text ?? factId }, audience: 'public', canon: 'source' } }, k, { dev, v: 4 });
+  fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: text ?? factId }, audience: 'public', canon: 'source', sourceRef: REF } }, k, { dev, v: 4 });
 const inv = (k, dev, { at, factId = 'f0', factGen = 'op-A-0010' }) => mkOp('invalidate', { factId, factGen, at, atGen: seedNode(at) }, k, { dev, v: 2 });
 
 // ---- C1-1：更正的新事實沿用舊事實的終止（快取推導，不是寫入當下的快照）----
 
 test('C1：先取代再更正，新事實的結束由快取沿用舊事實的終止（操作不帶 validTo）；t7 只有一種說法', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   const y = s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }).factId;
-  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作寫錯', audience: 'public' });
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作寫錯', audience: 'public' });
   assert.equal('validTo' in lastOp(s, 'correct').data.fact, false);
   const n = fact(s, r.factId);
   assert.deepEqual([n.own_valid_to, n.valid_to, n.superseded_by], [null, 't6', y]);
@@ -91,9 +92,9 @@ test('C1：新事實自帶較早的結束時取較早者；舊事實被失效（
 test('C1：新事實沿用的取代也擋住對新事實的取代（Store 拒絕、套用層擱置成 double_supersede）', (t) => {
   quiet(t);
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' });
-  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作寫錯', audience: 'public' }).factId;
+  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作寫錯', audience: 'public' }).factId;
   // Store 自己先擋（訊息是 Store 的，不是套用層擱置後丟回來的）
   assert.throws(() => s.supersede('s1', n, { at: 't4', objectText: '海邊', audience: 'public', author: 't' }), /這條事實是更正後的新事實，它沿用了被更正那條的取代/);
   s.close();
@@ -119,8 +120,8 @@ test('C1：cacheProblems 抓得到新事實沒沿用舊事實的終止', () => {
 
 test('C1（審查 e2）：Store 對不分作品已被更正的事實拒絕 supersede、invalidate、remember.supersedes，指引改對新事實操作；不寫操作', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
-  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作寫錯', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作寫錯', audience: 'public' });
   const n = s.oplog.readAll().length;
   const guide = new RegExp(`已經被更正.*${r.factId}`);
   assert.throws(() => s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }), guide);
@@ -132,7 +133,7 @@ test('C1（審查 e2）：Store 對不分作品已被更正的事實拒絕 super
   assert.match(recallText(s, 't7'), /山上/);
   assert.doesNotMatch(recallText(s, 't7'), /村裡|城裡/);
   // 只撤回的更正：也拒絕，說明已被撤回
-  const g = s.remember('s1', { subjectId: 甲, predicate: '有', objectText: '一把刀', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const g = s.remember('s1', { subjectId: 甲, predicate: '有', objectText: '一把刀', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   s.correct('s1', g, { reason: '寫錯了', canon: 'source', audience: 'public' });
   assert.throws(() => s.invalidate('s1', g, 't5', null, 'public'), /已經被更正.*撤回/);
   s.close();
@@ -176,7 +177,7 @@ test('C1：失效（版本 1、2）、remember 的 supersedes（版本 1、4）�
   const v2inv = inv(21, 'B', { at: 't5' });
   const v1inv = mkOp('invalidate', { factId: 'f0', at: 't5' }, 21, { dev: 'B' });
   const v4rem = mkOp('remember', { factId: 'r1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't6', validFromGen: seedNode('t6'),
-    supersedes: ['f0'], supersedesGen: ['op-A-0010'], audience: 'public', canon: 'source' }, 21, { dev: 'B', v: 4 });
+    supersedes: ['f0'], supersedesGen: ['op-A-0010'], audience: 'public', canon: 'source', sourceRef: REF }, 21, { dev: 'B', v: 4 });
   const v1rem = mkOp('remember', { factId: 'r1', subjectId: 'e1', predicate: '住在', objectText: '山上', validFrom: 't6', supersedes: ['f0'], audience: 'public' }, 21, { dev: 'B' });
   for (const [name, op] of [['版本 2 失效', v2inv], ['版本 1 失效', v1inv], ['版本 4 remember', v4rem], ['版本 1 remember', v1rem]]) {
     const d = assertThreeWay([...baseOps(), base(), c, op]);
@@ -206,8 +207,8 @@ test('C1：只在作品範圍內被更正的事實仍可取代（原作的時間
   assert.deepEqual([q.conflicts, row(q, 'n1').valid_to, row(q, 'f0').valid_to], [[], 't8', 't6']);
   const { s, 甲 } = story();
   const W2 = s.createUnit('s1', { kind: 'work', title: '續作' });
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
-  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
   s.supersede('s1', r.factId, { at: 't8', objectText: '海邊', audience: 'public', author: 't' });
   assert.ok(s.supersede('s1', x, { at: 't6', objectText: '山上', audience: 'public', author: 't' }).factId);
   s.close();
@@ -217,24 +218,24 @@ test('C1：只在作品範圍內被更正的事實仍可取代（原作的時間
 
 test('I1（審查 e3）：correct 的 audience 必填（Store、MCP 的必填清單）；新事實沿用舊事實的主詞、謂詞或受詞時，可見範圍不能比舊事實寬', async () => {
   const { s, 甲, 乙 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
   const n = s.oplog.readAll().length;
-  assert.throws(() => s.correct('s1', x, { fact: { canon: 'source' }, reason: '改寫' }), /audience|可見範圍/);
+  assert.throws(() => s.correct('s1', x, { fact: { canon: 'source', sourceRef: REF }, reason: '改寫' }), /audience|可見範圍/);
   // 審查 e3：public 的新事實沿用私下事實的主詞、謂詞、受詞
-  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', canon: 'source' }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
-  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
-  assert.throws(() => s.correct('s1', x, { fact: { audience: 'person:丙', objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'public', objectText: '樹下', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { audience: 'person:丙', objectText: '樹下', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'person:乙' }), /可見範圍.*寬/);
   assert.equal(s.oplog.readAll().length, n);
   assert.doesNotMatch(s.recall('s1', { names: ['甲某'], audiences: ['public'] }).text, /井底|樹下/);
   // 沒給就沿用舊事實的可見範圍；同樣或較窄可以
-  const r = s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  const r = s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'person:乙' });
   assert.equal(fact(s, r.factId).audience, 'person:乙');
-  const pub = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', audience: 'public', author: 't' }).factId;
-  const r2 = s.correct('s1', pub, { fact: { objectText: '村裡', canon: 'source', audience: 'person:乙' }, reason: '只有乙知道', audience: 'public' });
+  const pub = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
+  const r2 = s.correct('s1', pub, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF, audience: 'person:乙' }, reason: '只有乙知道', audience: 'public' });
   assert.equal(fact(s, r2.factId).audience, 'person:乙');
   // 主詞、謂詞、受詞都換掉：不算沿用
-  const y = s.remember('s1', { subjectId: 甲, predicate: '欠', objectText: '一筆錢', canon: 'source', audience: 'person:乙', author: 't' }).factId;
-  s.correct('s1', y, { fact: { subjectId: 乙, predicate: '住在', objectText: '城外', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' });
+  const y = s.remember('s1', { subjectId: 甲, predicate: '欠', objectText: '一筆錢', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', y, { fact: { subjectId: 乙, predicate: '住在', objectText: '城外', canon: 'source', sourceRef: REF, audience: 'public' }, reason: '記錯人', audience: 'public' });
   s.close();
   const { TOOLS } = await import('../../core/mcp.mjs');
   assert.ok(TOOLS.find((t) => t.name === 'correct').inputSchema.required.includes('audience'));
@@ -242,9 +243,9 @@ test('I1（審查 e3）：correct 的 audience 必填（Store、MCP 的必填清
 
 test('M4（第四輪 I-b 改）：supersede 用較寬的可見範圍改私下的事實、新事實沿用主詞與謂詞時拒絕；remember.supersedes 全是明寫的，照 7b 可以', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
   assert.throws(() => s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'public', author: 't' }), /可見範圍.*寬/);
-  const y = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '屋頂', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const y = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '屋頂', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
   assert.ok(s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '樹下', validFrom: 't5', supersedes: [y], audience: 'public', author: 't' }).factId);
   s.supersede('s1', x, { at: 't5', objectText: '樹下', audience: 'person:乙', author: 't' });
   s.close();
@@ -255,9 +256,9 @@ test('M4（第四輪 I-b 改）：supersede 用較寬的可見範圍改私下的
 const ULID_RE = /[0-9A-HJKMNP-TV-Z]{26}/;
 test('I2（審查 e4）：呼叫者看不到舊事實時 Store 不比等級，照寫操作、回同樣形狀加固定提醒；等級較低的由套用層擱置成 canon_downgrade', () => {
   const { s, 甲 } = story();
-  const mk = (o) => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: o, canon: 'source', audience: 'person:乙', author: 't' }).factId;
+  const mk = (o) => s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: o, canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
   const [x1, x2, x3] = [mk('井底'), mk('樹下'), mk('屋頂')];
-  const results = [['proposed', x1], ['derived', x2], ['source', x3]].map(([canon, x]) => s.correct('s1', x, { fact: { objectText: '河邊', canon }, reason: '改寫', audience: 'public' }));
+  const results = [['proposed', x1], ['derived', x2], ['source', x3]].map(([canon, x]) => s.correct('s1', x, { fact: { objectText: '河邊', canon, sourceRef: REF }, reason: '改寫', audience: 'public' }));
   // 三種等級的回傳形狀與提醒一樣，看不出哪一筆被擱置
   const shape = (r) => JSON.stringify([Object.keys(r).sort(), r.notice, r.affected, r.hiddenAffected]);
   assert.equal(new Set(results.map(shape)).size, 1);
@@ -270,14 +271,14 @@ test('I2（審查 e4）：呼叫者看不到舊事實時 Store 不比等級，�
 
 test('I2（審查 e4）：看不到的舊事實已被更正、等級的拒絕，錯誤都不帶 id 與等級；看得到的照舊帶', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
-  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'person:乙' });
   let msg = '';
-  assert.throws(() => s.correct('s1', x, { fact: { objectText: '河邊', canon: 'source' }, reason: '再改', audience: 'public' }), (e) => { msg = e.message; return /已經被更正/.test(e.message); });
+  assert.throws(() => s.correct('s1', x, { fact: { objectText: '河邊', canon: 'source', sourceRef: REF }, reason: '再改', audience: 'public' }), (e) => { msg = e.message; return /已經被更正/.test(e.message); });
   assert.doesNotMatch(msg, ULID_RE);
   assert.doesNotMatch(msg, /source|proposed|derived|等級/);
   // 看得到：照舊帶事件 id、等級與 existing
-  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', audience: 'public', author: 't' }).factId;
+  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   assert.throws(() => s.correct('s1', y, { fact: { objectText: '村裡', canon: 'proposed' }, reason: 'x', audience: 'public' }), (e) => /source/.test(e.message) && e.existing?.id === y);
   s.close();
 });
@@ -285,8 +286,8 @@ test('I2（審查 e4）：看不到的舊事實已被更正、等級的拒絕，
 test('I2：衝突清單給非作者本人的樣板，double_correct、canon_downgrade 一律寫成同一種（correct_review），不透露等級高低', (t) => {
   quiet(t);
   const pr = (k, dev, factId, canon) => mkOp('correct', { oldFactId: 'f0', oldFactGen: 'op-A-0010', reason: '寫錯', audience: 'person:乙',
-    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'person:乙', canon } }, k, { dev, v: 4 });
-  const pub = mkOp('remember', { factId: 'p1', subjectId: 'e2', predicate: '住在', object: { kind: 'text', text: '城外' }, audience: 'public', canon: 'source' }, 11, { v: 4 });
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'person:乙', canon, sourceRef: REF } }, k, { dev, v: 4 });
+  const pub = mkOp('remember', { factId: 'p1', subjectId: 'e2', predicate: '住在', object: { kind: 'text', text: '城外' }, audience: 'public', canon: 'source', sourceRef: REF }, 11, { v: 4 });
   const ops = [...baseOps(), base({ audience: 'person:乙' }), pub, pr(20, 'A', 'na', 'source'), pr(21, 'B', 'nb', 'source'), pr(22, 'C', 'nc', 'proposed')];
   // 用 Store 讀：先把操作寫進資料夾再開
   const cfg = mkdirs();
@@ -317,11 +318,11 @@ test('I3（審查 e5 情況 A、B）：新事實的作品要等於更正的範�
   quiet(t);
   const { s, 甲, W1 } = story();
   const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
-  const x = s.remember('s1', { subjectId: 甲, predicate: '是乙的', objectText: '兄長', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '是乙的', objectText: '兄長', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
   const n = s.oplog.readAll().length;
   // Store 自己先擋（訊息是 Store 的）
-  assert.throws(() => s.correct('s1', x, { fact: { objectText: '表兄', canon: 'source', work: W1 }, work: W2, reason: '續作改設定', audience: 'public' }), /新事實的作品.*不然某部作品/);
-  assert.throws(() => s.correct('s1', x, { fact: { objectText: '表兄', canon: 'source', work: W2 }, reason: '續作改設定', audience: 'public' }), /新事實的作品.*不然某部作品/);
+  assert.throws(() => s.correct('s1', x, { fact: { objectText: '表兄', canon: 'source', sourceRef: REF, work: W1 }, work: W2, reason: '續作改設定', audience: 'public' }), /新事實的作品.*不然某部作品/);
+  assert.throws(() => s.correct('s1', x, { fact: { objectText: '表兄', canon: 'source', sourceRef: REF, work: W2 }, reason: '續作改設定', audience: 'public' }), /新事實的作品.*不然某部作品/);
   assert.equal(s.oplog.readAll().length, n);
   s.close();
   const a = cor(20, 'A', { factId: 'n1', work: 'w2', workGen: w2.id, fact: { work: 'w1', workGen: w1.id } });
@@ -335,18 +336,18 @@ test('I3（審查 e5 情況 A、B）：新事實的作品要等於更正的範�
 test('I3（審查 e5 情況 D，第三輪改）：已有不分作品的更正，作品範圍的更正可以直接寫，也可以更正勘誤後的新事實；兩種做法原作、續作各一種說法', () => {
   const { s, 甲, W1 } = story();
   const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
-  const x = s.remember('s1', { subjectId: 甲, predicate: '是乙的', objectText: '兄長', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  const g = s.correct('s1', x, { fact: { objectText: '堂兄', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
-  s.correct('s1', g.factId, { fact: { objectText: '表兄', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '是乙的', objectText: '兄長', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  const g = s.correct('s1', x, { fact: { objectText: '堂兄', canon: 'source', sourceRef: REF }, reason: '原作勘誤', audience: 'public' });
+  s.correct('s1', g.factId, { fact: { objectText: '表兄', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
   const q = (work) => s.recall('s1', { names: ['甲某'], audiences: ['public'], work }).text;
   assert.match(q(W1), /堂兄/);
   assert.doesNotMatch(q(W1), /表兄|兄長/);
   assert.match(q(W2), /表兄/);
   assert.doesNotMatch(q(W2), /堂兄|兄長/);
   // 第三輪：直接更正原事實（範圍互相包含）也可以，查詢時最具體的範圍勝出
-  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  s.correct('s1', y, { fact: { objectText: '村裡', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
-  s.correct('s1', y, { fact: { objectText: '鎮上', canon: 'source' }, reason: '原作勘誤', audience: 'public' });
+  const y = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', y, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
+  s.correct('s1', y, { fact: { objectText: '鎮上', canon: 'source', sourceRef: REF }, reason: '原作勘誤', audience: 'public' });
   assert.match(q(W1), /鎮上/);
   assert.doesNotMatch(q(W1), /村裡|城裡/);
   assert.match(q(W2), /村裡/);
@@ -374,10 +375,10 @@ test('M1：correct 回傳的 affected 只列在這次範圍查詢時會標待審
   const { s, 甲, 乙, W1 } = story();
   const W2 = s.createUnit('s1', { kind: 'work', title: '續作', basedOn: W1 });
   const W3 = s.createUnit('s1', { kind: 'work', title: '外傳', basedOn: W1 });
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
-  const ref = (work) => s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: x }, canon: 'source', ...(work ? { work } : {}), audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  const ref = (work) => s.remember('s1', { subjectId: 乙, predicate: '知道', object: { kind: 'fact', id: x }, canon: 'source', sourceRef: REF, ...(work ? { work } : {}), audience: 'public', author: 't' }).factId;
   const [r0, r1, r2, r3] = [ref(null), ref(W1), ref(W2), ref(W3)];
-  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, work: W2, reason: '續作改設定', audience: 'public' });
+  const r = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, work: W2, reason: '續作改設定', audience: 'public' });
   assert.deepEqual(r.affected, [r0, r1, r2].sort());
   assert.equal(r.hiddenAffected, 0);
   void r3;
@@ -408,9 +409,9 @@ test('M2、M3：double_correct 決議的說明不再暗示現在就能「由作�
 
 test('C1：時間點換序會讓更正的新事實最早的終止換人（自帶的結束與沿用的終止交換先後）就拒絕', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   s.supersede('s1', x, { at: 't5', objectText: '山上', audience: 'public', author: 't' });
-  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', validTo: 't4' }, reason: '原作寫錯', audience: 'public' }).factId;
+  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF, validTo: 't4' }, reason: '原作寫錯', audience: 'public' }).factId;
   assert.deepEqual([fact(s, n).valid_to, fact(s, n).superseded_by], ['t4', null]);
   // 把 t4 移到 t6 之後：新事實自帶的結束會晚於沿用的 t5，快取會換成沿用的那條
   assert.throws(() => s.moveTimePoint('s1', 't4', { after: 't6' }), /最早的終止|先後/);
@@ -420,8 +421,8 @@ test('C1：時間點換序會讓更正的新事實最早的終止換人（自帶
 
 test('C1、I2：看不到的舊事實已被更正，取代、失效的錯誤不帶 id', () => {
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', audience: 'person:乙', author: 't' }).factId;
-  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source' }, reason: '改寫', audience: 'person:乙' });
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
+  s.correct('s1', x, { fact: { objectText: '樹下', canon: 'source', sourceRef: REF }, reason: '改寫', audience: 'person:乙' });
   // public 看不到：不帶 id
   let msg = '';
   assert.throws(() => s.invalidate('s1', x, 't5', null, 'public'), (e) => { msg = e.message; return /已經被更正/.test(e.message); });
@@ -444,9 +445,9 @@ test('C1：double_correct 撤下先到者之後，它的新事實不再沿用舊
 test('C1：新事實沿用了失效（舊事實在 t5 結束），之後的時間點取代新事實：Store 拒絕、套用層擱置成 double_supersede', (t) => {
   quiet(t);
   const { s, 甲 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', audience: 'public', author: 't' }).factId;
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', sourceRef: REF, audience: 'public', author: 't' }).factId;
   s.invalidate('s1', x, 't5', null, 'public');
-  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source' }, reason: '原作寫錯', audience: 'public' }).factId;
+  const n = s.correct('s1', x, { fact: { objectText: '村裡', canon: 'source', sourceRef: REF }, reason: '原作寫錯', audience: 'public' }).factId;
   assert.throws(() => s.supersede('s1', n, { at: 't6', objectText: '海邊', audience: 'public', author: 't' }), /這條事實在 t6 已經不成立/);
   s.close();
   const c = cor(30, 'C', { factId: 'n1' });
@@ -457,9 +458,9 @@ test('C1：新事實沿用了失效（舊事實在 t5 結束），之後的時�
 
 test('I1：只沿用舊事實的謂詞、或只沿用受詞，也算沿用（可見範圍不能變寬）；第四輪 I-b：三項都明寫就不算沿用', () => {
   const { s, 甲, 乙 } = story();
-  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', audience: 'person:乙', author: 't' }).factId;
-  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, objectText: '樹下', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
-  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
-  assert.ok(s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', objectText: '井底', canon: 'source', audience: 'public' }, reason: '記錯人', audience: 'public' }).factId);
+  const x = s.remember('s1', { subjectId: 甲, predicate: '藏寶在', objectText: '井底', canon: 'source', sourceRef: REF, audience: 'person:乙', author: 't' }).factId;
+  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, objectText: '樹下', canon: 'source', sourceRef: REF, audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
+  assert.throws(() => s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', canon: 'source', sourceRef: REF, audience: 'public' }, reason: '記錯人', audience: 'public' }), /可見範圍.*寬/);
+  assert.ok(s.correct('s1', x, { fact: { subjectId: 乙, predicate: '知道', objectText: '井底', canon: 'source', sourceRef: REF, audience: 'public' }, reason: '記錯人', audience: 'public' }).factId);
   s.close();
 });

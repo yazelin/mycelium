@@ -169,7 +169,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //     同一輪：更正的範圍要是舊事實的作品或以它為本的作品（不然套用層略過）。
 // 17：Task 8 第四輪（主控裁定）：supersede、remember.supersedes 明寫的作品比舊事實的寬時套用層略過。
 // 18：Task 8 第五輪 C-1：supersede、remember.supersedes 明寫的作品要等於舊事實的作品（較窄也略過）。
-export const REPLAY_REV = 18;
+// 19：Task 9：sourceRef 驗證形狀與雜湊格式，source、derived 等級的事實沒有 sourceRef 略過。
+export const REPLAY_REV = 19;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
