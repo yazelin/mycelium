@@ -1020,6 +1020,21 @@ test('decide 在非互動環境被拒絕', () => {
 
 ### Task 11：批次操作
 
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準；標「待主線確認」的是計畫沒寫或跟規則有出入、照推薦做的）**
+
+1. **版本 4，不是 2（待主線確認）**：子操作會有 Task 8 到 10 的版本 4 操作（小說空間的 `remember`、`correct`、`decide`…），批次跟它們同一版發布；只懂到版本 3 的程式遇到整批停下。`opVersion('batch')` 一律回 4（`V4_WHEN.batch`）。
+2. **子操作的身分**：id `批次 id:i`、hlc `批次 hlc#六位序號`、`batch` 欄記批次 id。子操作的 `insert_time_point` 建出的時間點節點是 `批次 id:i:0`（節點＝操作 id＋序號，跟單筆一致），引用它的 `validFromGen` 要寫這個。
+3. **assertSupported 往下看子操作**：子操作看不懂，開啟、補套、重建前的整體檢查就擋下（資料庫不動）。子操作格式有誤（不是物件、沒有 type、data 不是物件、空陣列）是資料有誤，整批略過並警告，訊息帶第幾筆。
+4. **批內禁止 `batch`、`resolve_conflict`（待主線確認）**：巢狀批次計畫已禁；`resolve_conflict` 也禁，因為 `declinedOps` 與決議的排序都以整筆操作為單位，放進批次會讓「決議排在被擱置者之後」的判斷多一層，用不到就不開。
+5. **batch_dependent 的決議（待主線確認）**：專屬 `RESOLVERS.batch_dependent`。上游（`against`，同批被擱置的那筆）還在待決或被保留先到者時，改採後到者維持待決並寫下理由；上游生效後在 SAVEPOINT 裡照一般寫入重套（不帶 `retry`，所有檢查照查），又被擱置或資料有誤就退回、維持待決。`resolution-limits` 的專屬清單補上它。
+6. **declinedOps 認得子操作 id**：子操作被保留先到者後，之後更早的操作晚到、當初的衝突消失，它仍不生效（`declined`），引用它的子操作仍是 `batch_dependent`。
+7. **emitBatch**：`emitBatch(space, subs, { label, id })`。寫入前在 SAVEPOINT 依序試跑：`assertSupported`、`PRECHECKS`、先定義後引用、op-check 鉤子（只在測試）、套用層；有錯或會被擱置就丟「第 N 筆：…」帶 `index`（從 0 起算），試跑一律回滾。會被擱置的訊息是固定文字、不帶衝突對象。`id` 給匯入器預先算子操作 id 用：不能含「:」「#」、不能是用過的。子操作沒給 `v` 就照 `opVersion` 算。
+8. **PRECHECKS**：`add_alias`（別名至少兩個字、可見範圍）、`log_episode`（可見範圍、時間）、`remember`（可見範圍、時間、`supersedes` 的變寬檢查）。`checkWidth` 從 Store 閉包搬到模組層；`addAlias`、`logEpisode`、`remember` 用同一組函式。
+9. **大小上限**量的是 `data` 的 JSON（整行再多約 150 位元組），超過 50 MB 丟「批次超過 50 MB，請分卷匯入」。
+10. **REPLAY_REV 不升**：既有操作的重播語意沒變；`batch` 是新類型，之前的程式（含本分支 Task 10 的 REPLAY_REV 21）遇到一律 `UnsupportedOpError` 停下、不記 `applied`，不會有快取裡少套一筆的庫。資料表也沒變。
+11. **emitBatch 的錯誤訊息**：被擱置用固定文字；其他錯誤沿用各檢查與套用層的訊息（帶的是呼叫端自己給的 id）。emitBatch 沒有可見範圍參數，是作者本機的入口，沒有 MCP 工具；Task 12 若把 `import_story` 開給 MCP，要回頭看這些訊息（待主線確認）。
+12. `listConflicts` 給非作者的說明加「同批依賴」。
+
 **Files:**
 - Create: `core/oprefs.mjs`
 - Modify: `core/apply.mjs`（`applyOp`、`HANDLERS`、`writeField` 第 74–92 行不改，靠子操作的 `hlc` 解決）、`core/store.mjs`（`emit` 旁邊加 `emitBatch`；匯出 `PRECHECKS`）

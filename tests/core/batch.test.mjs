@@ -112,6 +112,14 @@ test('batch_dependent：上游還在待決時，依賴者選改採後到者維�
   assert.deepEqual(d.episodes, []);
 });
 
+test('batch_dependent：上游被保留先到者（不採用）之後，依賴者選改採後到者仍維持待決', () => {
+  const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+  const ts = mkOp('resolve_conflict', { conflictId: 'op-B-0020:1', choice: 'take_second' }, 31, { v: 2 });
+  const d = assertThreeWay([...baseOps(), tpA, depBatch(), kf, ts]);
+  assert.deepEqual(d.conflicts.map((c) => [c.kind, c.status, c.resolution]), [['time_point_clash', 'resolved', 'keep_first'], ['batch_dependent', 'pending', null]]);
+  assert.deepEqual(d.episodes, []);
+});
+
 test('子操作被決定不採用（keep_first）跨重建有效：之後更早的移除晚到、當初的衝突消失，它仍不生效', () => {
   const rm = mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
   const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
@@ -240,6 +248,15 @@ test('emitBatch：第二筆不合法，丟「第 2 筆」（錯誤帶 index）�
   }
   assert.equal(lines(cfg).length, before);
   assert.equal(s.db.prepare("SELECT 1 FROM entities WHERE id = 'n1'").get(), undefined);
+  // 訊息逐字：Store 寫入前的檢查（PRECHECKS）與版本檢查，不靠套用層或測試鉤子才擋下
+  const msg = (bad) => { try { s.emitBatch('soc', [ent('n1', '甲某'), bad]); } catch (e) { return e.message; } return null; };
+  assert.equal(msg({ type: 'log_episode', data: { episodeId: 'p1', at: '2026-01-01', source: 's', audience: '亂寫', body: 'b' } }), '第 2 筆：未知的可見範圍：亂寫');
+  assert.equal(msg({ type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '甲' } }), '第 2 筆：別名至少兩個字');
+  assert.equal(msg({ type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } }), '第 2 筆：操作格式版本 99 不在支援的範圍（1 到 4 的整數）');
+  // remember 的變寬檢查（PRECHECKS.remember）：用私下的資訊取代公開的事實
+  s.emitBatch('soc', [ent('n7', '庚某'), { type: 'remember', data: { factId: 'f7', subjectId: 'n7', predicate: '住在', objectText: '城裡', audience: 'public' } }]);
+  assert.equal(msg({ type: 'remember', data: { factId: 'f8', subjectId: 'n7', predicate: '住在', objectText: '城外', audience: 'person:n7', supersedes: ['f7'] } }),
+    '第 2 筆：不能用較私下的資訊改動較公開的事實：f7（public）');
   s.close();
 });
 
