@@ -883,6 +883,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if ((sub || obj) && !sp) throw new Error(`找不到空間：${space}`);
       const story = sp?.kind === 'story';
+      // 第五輪 M-3：小說空間的 remember.supersedes 沒給 work 時，要取代的事實都屬於同一部作品就沿用它（跟 supersede 一致）
+      if (story && work == null && hasOld) {
+        const ws = [...new Set(supersedes.map((id) => get('SELECT work FROM facts WHERE id = ? AND space = ?', id, space)?.work ?? null))];
+        if (ws.length === 1 && ws[0] != null && ws[0] !== '') work = ws[0];
+      }
       const extra = canonArgs(sp, { canon, work, sourceRef });
       // 來源紀錄要在這個空間（所有空間都查；以前不查，facts 會留下指向不存在紀錄的值）
       const srcEp = filled(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space ?? null) : null;

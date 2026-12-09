@@ -234,7 +234,7 @@ test('取代的作品：續作的事實不能取代成原作或不分作品的�
   assert.ok(s.supersede('s1', a, { at: 't5', objectText: '山上', audience: 'public', author: 't' }).factId); // 預設同舊事實
   const b = y();
   assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W1, audience: 'public', author: 't' }), /取代的新事實的作品.*要等於舊事實的作品/);
-  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', audience: 'public', author: 't' }), /取代的新事實的作品（不分作品）.*要等於舊事實的作品/);
+  // 第五輪 M-3：沒給 work 時沿用舊事實的作品（W2）
   assert.ok(s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W2, audience: 'public', author: 't' }).factId);
   // 第五輪 C-1：原作的事實取代成續作的新事實（較窄）也拒絕（會截斷原作的時間線）
   const c = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;

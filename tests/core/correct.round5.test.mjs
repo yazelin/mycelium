@@ -55,6 +55,20 @@ test('C-1（審查 q1 甲）：續作有自己的時間線時，原作那條也�
   s.close();
 });
 
+test('M-3：remember.supersedes 沒給 work 時沿用舊事實的作品；給了不同的作品拒絕；舊事實作品不一致又沒給 work 拒絕', () => {
+  const { s, 甲, W1, W2 } = story();
+  const mk = (work) => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', ...(work ? { work } : {}), audience: 'public', author: 't' }).factId;
+  const a = mk(W1);
+  const r = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [a], canon: 'source', audience: 'public', author: 't' });
+  assert.equal(s.db.prepare('SELECT work FROM facts WHERE id = ?').get(r.factId).work, W1);
+  const b = mk(W1);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [b], canon: 'source', work: W2, audience: 'public', author: 't' }), /要等於舊事實的作品/);
+  const c1 = mk(W1);
+  const c2 = mk(W2);
+  assert.throws(() => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '山上', validFrom: 't5', supersedes: [c1, c2], canon: 'source', audience: 'public', author: 't' }), /要等於舊事實的作品/);
+  s.close();
+});
+
 // 重播用
 const W = (id, k, basedOn) => mkOp('create_unit', { unitId: id, parent: null, kind: 'work', title: id, ord: `a${k}`, ...(basedOn ? { basedOn: basedOn.id, basedOnGen: basedOn.gen } : {}) }, k, { v: 2 });
 const w1 = W('w1', 6); w1.gen = w1.id;
