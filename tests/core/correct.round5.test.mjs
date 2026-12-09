@@ -120,3 +120,14 @@ test('I-1：對被蓋過的事實做不分作品的更正（新事實不分作�
   assert.deepEqual([ask(s, W1, 't3'), ask(s, W2, 't3')], [['巷裡'], ['村裡']]);
   s.close();
 });
+
+test('I-1：好幾條較具體的更正時，指引指向新事實作品裡最具體的那條', () => {
+  const { s, 甲, W1, W2, W3 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  const xw2 = s.correct('s1', x, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '續作', audience: 'public' }).factId;
+  const xw3 = s.correct('s1', x, { work: W3, fact: { objectText: '谷裡', canon: 'source' }, reason: '三部', audience: 'public' }).factId;
+  const xg = s.correct('s1', x, { fact: { objectText: '堂裡', canon: 'source' }, reason: '勘誤', audience: 'public' }).factId;
+  assert.throws(() => s.correct('s1', xg, { work: W3, fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' }), new RegExp(`蓋過它的那條 ${xw3}`));
+  assert.throws(() => s.correct('s1', xg, { work: W2, fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' }), new RegExp(`蓋過它的那條 ${xw2}`));
+  s.close();
+});
