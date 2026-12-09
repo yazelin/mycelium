@@ -61,6 +61,12 @@ test('批次裡不能有批次、resolve_conflict；ops 要是非空陣列：資
     const d = assertThreeWay([...baseOps(), batch(subs, 10)]);
     assert.equal(d.entities.find((e) => e.id === 'n1'), undefined, JSON.stringify(subs));
   }
+  // 直接套用：丟一般錯誤（不是 UnsupportedOpError），訊息講清楚
+  const db = openDb(':memory:'); for (const o of baseOps()) applyOp(db, o);
+  assert.throws(() => applyOp(db, batch([], 10)), (e) => !(e instanceof UnsupportedOpError) && e.message === '批次的 ops 要是非空陣列');
+  assert.throws(() => applyOp(db, batch([ent('n1', '甲'), { type: 'batch', data: { ops: [] } }], 10)), (e) => e.message === '第 2 筆：批次裡不能有 batch');
+  assert.throws(() => applyOp(db, batch([ent('n1', '甲'), { type: 'resolve_conflict', data: {} }], 10)), (e) => e.message === '第 2 筆：批次裡不能有 resolve_conflict');
+  db.close();
 });
 
 // 先有 A 的 insert_time_point x；B 的批次裡：x 的另一個版本（clash，擱置）、引用 x 的事實（batch_dependent）、建立 n1（照常）
@@ -91,6 +97,30 @@ test('批次內的擱置可以決議：keep_first 跨重建有效；依賴者在
   const c = assertThreeWay([...baseOps(), tpA, clashBatch(), pick('op-B-0020:0', 'keep_first', 30), pick('op-B-0020:1', 'take_second', 31)]);
   assert.deepEqual(c.conflicts.map((x) => [x.kind, x.status, x.resolution]), [['time_point_clash', 'resolved', 'keep_first'], ['batch_dependent', 'pending', null]]);
   assert.equal(c.facts.find((f) => f.id === 'f1'), undefined);
+});
+
+// 依賴者是不帶身分欄位的舊格式紀錄（at 指向 x）：上游還在待決時，就算 x 在別處存在，改採後到者也不能照套
+const depBatch = () => batch([
+  { type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+  { type: 'log_episode', data: { episodeId: 'p1', at: 'x', source: 's', audience: 'public', body: '甲到了' } },
+], 20, 'B');
+
+test('batch_dependent：上游還在待決時，依賴者選改採後到者維持待決（不因為同 id 的對象在別處存在就照套）', () => {
+  const d = assertThreeWay([...baseOps(), tpA, depBatch(), mkOp('resolve_conflict', { conflictId: 'op-B-0020:1', choice: 'take_second' }, 30, { v: 2 })]);
+  assert.deepEqual(d.conflicts.map((c) => [c.kind, c.status]), [['time_point_clash', 'pending'], ['batch_dependent', 'pending']]);
+  assert.deepEqual(d.episodes, []);
+});
+
+test('子操作被決定不採用（keep_first）跨重建有效：之後更早的移除晚到、當初的衝突消失，它仍不生效', () => {
+  const rm = mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
+  const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+  const d = assertThreeWay([...baseOps(), tpA, depBatch(), kf, rm], { late: [rm.id] });
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind, c.status]), [['op-B-0020:0', 'declined', 'resolved'], ['op-B-0020:1', 'batch_dependent', 'pending']]);
+  assert.equal(d.time_points.some((p) => p.id === 'x' && !p.vacated), false);
+  assert.deepEqual(d.episodes, []);
+  // 對照：沒有 keep_first 時同一組操作，x 照 B 的位置生效
+  const c = assertThreeWay([...baseOps(), tpA, rm, depBatch()]);
+  assert.ok(c.time_points.some((p) => p.id === 'x' && !p.vacated && p.after_id === 't5'));
 });
 
 test('batch_dependent 登記了專屬的 RESOLVERS', () => {
@@ -140,7 +170,9 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
     unmerge: [{ data: { mergeId: 'm1' } }, [], ['merge:m1']],
     resolve_merge: [{ data: { keepMergeId: 'm1' } }, [], ['merge:m1']],
     resolve_conflict: [{ data: { conflictId: 'c1', choice: 'keep_first' } }, [], ['conflict:c1']],
-    batch: [{ data: { ops: [ent('e1', '甲'), { type: 'update_entity', data: { entityId: 'e3', field: 'name', value: 'x' } }] } }, ['entity:e1'], ['entity:e3']],
+    // 批內後面引用前面建立的（e1）不算批次的對外引用；e3 是批外的
+    batch: [{ data: { ops: [ent('e1', '甲'), { type: 'update_entity', data: { entityId: 'e3', field: 'name', value: 'x' } },
+      { type: 'add_alias', data: { aliasId: 'a1', entityId: 'e1', alias: '阿甲' } }] } }, ['entity:e1', 'alias:a1'], ['entity:e3']],
   };
   assert.deepEqual(Object.keys(OPREFS).sort(), Object.keys(HANDLERS).sort(), '登記表要涵蓋每一種操作類型');
   assert.deepEqual(Object.keys(C).sort(), Object.keys(HANDLERS).sort(), '測試要每一種類型一個案例');
@@ -180,7 +212,8 @@ test('emitBatch：第二筆不合法，丟「第 2 筆」（錯誤帶 index）�
   for (const bad of [{ type: 'update_entity', data: { entityId: 'n1', field: 'bogus', value: 'x' } },
     { type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '甲' } }, // 別名至少兩個字（PRECHECKS）
     { type: 'log_episode', data: { episodeId: 'p1', at: '2026-01-01', source: 's', audience: '亂寫', body: 'b' } }, // 可見範圍（PRECHECKS）
-    { type: 'nope', data: {} }]) {
+    { type: 'nope', data: {} }, { type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } },
+    { type: 'batch', data: { label: 'x', ops: [ent('n2', '乙某')] } }]) {
     assert.throws(() => s.emitBatch('soc', [ent('n1', '甲某'), bad]), (e) => /^第 2 筆：/.test(e.message) && e.index === 1, JSON.stringify(bad));
   }
   assert.equal(lines(cfg).length, before);
