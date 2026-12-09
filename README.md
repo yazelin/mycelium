@@ -115,6 +115,8 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 
 升級說明（故事記憶 1a 第五輪起，操作格式版本 3）：插入、移動時間點時用 `before` 指定位置，以及建立、移動敘事單位時用 `after` 指定排在哪個單位之後，寫出的操作會另外記下所指的對象（`before`、`afterUnit`、`afterUnitGen`），這種操作寫成版本 3（`v: 3`）。只支援到版本 2 的程式會停下來（同上面的「看不懂操作」訊息），不會忽略這些欄位照套。沒用到這幾個參數的寫入仍寫版本 1 或 2。所以寫出第一筆版本 3 的操作之前，同一份記憶用到的每一台裝置都要先升到這一版。
 
+升級說明（`0.2.0`，故事記憶 1a 完成）：資料庫格式版本升到 4，操作格式版本最高到 4。第一次用 `0.2.0` 開啟舊的資料庫時，會印「資料庫格式版本 N 與程式的 4 不同，清空重建」，從操作紀錄自動重建，不需要手動處理，也不要刪操作檔。社交空間的寫入照舊寫版本 1、欄位跟以前逐位元相同，現有查詢的結果逐筆不變。小說空間的出處等級、作品範圍、出處位置、定案、退回、重開、更正與批次匯入寫成版本 4；只支援到版本 3 的程式讀到會停下來（「看不懂操作……可能需要升級 mycelium 再開啟」）。所以同一份記憶用到的每一台裝置、每一個常駐程序（MCP server、排程），都要先升到 `0.2.0` 並重啟，才在任何一台上寫小說空間的這些操作。
+
 資料庫檔也有格式版本。從 `0.1.2` 起，程式發現庫檔的格式比自己新（已被較新版的 mycelium 升級過）會丟 `NewerDbError`，訊息寫明庫檔是格式 N、這個程式只支援到 M。開啟（`openStore`、命令列各指令、`mcp` 啟動）、`rebuild`、`sync` 補套，以及已經開著的 Store 之後的每一次寫入與查詢，都一樣拒絕；遇到之後這個 Store 的讀寫都丟同一個錯，直到升級並重新開啟（常駐的 `mcp` 要重啟）。保證的範圍是不修改邏輯資料與格式版本：資料表內容與 `user_version` 不動，不清空、不降版、不寫操作檔；不保證檔案位元組與附屬檔（`-wal`、`-shm`）完全不變，SQLite 讀取 WAL 庫時可能建立或整理它們。處理方式是升級這台裝置的 mycelium，不要刪庫檔。庫檔格式較舊的照舊自動清空並從操作紀錄重建。庫的格式升級必須在操作檔的跨程序鎖內進行。公開介面是 `openStore` 回傳的 Store；`core/query.mjs`、`replayOp`、`catchUp`、`rebuildAll` 的直接匯出屬內部介面，直接呼叫不保證有檢查（寫入類的內部函式仍會自己擋下較新格式的庫，查詢類不會）。
 
 多個 Claude Code 各起一個 MCP server、再加上命令列 `sync`，可以同時用同一份記憶：寫入在 `ops/.lock` 這把鎖內排隊，寫入前會先讀進別的程序寫下的操作。沒有設定 git 身分（`user.name`／`user.email`）時，自動提交改用 `mycelium <mycelium@localhost>`。
@@ -181,6 +183,51 @@ npx github:yazelin/mycelium sync
 - 各種列表輸出裡指向別條事實的欄位（`superseded_by`、`corrected_by`、事件的 `byFact`），目標整筆看得到（含客體引用鏈）才帶 id，否則是 `null`。
 - `list_review`（要帶 `audiences`）：`relayed` 轉述的定案、`proposedEndsHigher` 由 `proposed` 結束了 `source` 或 `decided` 的事件（新事實是 `proposed`，或失效沒有給 `by`）、`unrated` 等級是 `proposed` 的事實、`pendingConflicts` 待決衝突數、`repairs` 待修復數。只列看得到的。
 - 核心保證的是每一條 `decided` 都有可以回頭查核的確認來源。有終端機權限的 agent 仍可能偽造提交或終端輸入，核心擋不住。
+
+### 新操作一覽（故事記憶 1a）
+
+操作紀錄裡的操作類型與它寫出的格式版本（沒寫 `v` 的是版本 1）。社交空間只會用到版本 1 的類型。
+
+| 操作類型 | 格式版本 | 用途 | 入口（MCP 工具／命令列） |
+|---|---|---|---|
+| `insert_time_point`、`update_time_point`、`move_time_point`、`remove_time_point` | 2（用 `before` 時 3） | 時間點：插入、改名、移動、刪除 | 同名工具 |
+| `create_unit`、`update_unit`、`move_unit` | 2（用 `after` 指定單位時 3） | 敘事單位（作品、章、場） | 同名工具 |
+| `resolve_conflict` | 2 | 決定一筆待決定衝突 | `resolve_conflict` |
+| `supersede` | 2（新事實帶等級、作品、出處時 4） | 從某個時間點起取代事實 | `supersede` |
+| `correct` | 4 | 更正、撤回一條事實 | `correct` |
+| `mark_doc_synced` | 4 | 文件改好了，清掉待修復 | `mark_doc_synced` |
+| `decide`、`reject`、`reopen` | 4 | 定案、退回、重開 | `decide`、`reject`（MCP 只收對話來源）；命令列 `decide`；`reopen` 只在作者本機 |
+| `batch` | 4 | 一批子操作整批套用 | `import_story`；命令列 `import` |
+| `create_space`、`set_chapters` | 帶章節清單時 2 | 建空間、換章節清單 | 命令列 `init`、`chapters`；`set_chapters` |
+| `remember` | 1（帶等級、作品、出處或 `docSync` 時 4） | 原有語意不變 | `remember` |
+| `invalidate`、`create_entity`、`add_alias`、`log_episode`、`merge` 等其他原有類型 | 1 | 原有語意不變 | 原有工具 |
+
+命令列的三個新指令（細節見上面的指令表）：
+
+```bash
+# 整批匯入一份 JSONL（格式見「匯入」）
+npx github:yazelin/mycelium import --space <id> --file story.jsonl
+# 檢查帶出處的事實，原文還在不在設定文件資料夾裡（不是 match 的就以狀態碼 1 結束）
+npx github:yazelin/mycelium check-sources --space <id> --root ./設定
+# 作者在終端機定案一條事實（要互動式終端機，輸入 yes 才寫入）
+npx github:yazelin/mycelium decide --space <id> --fact <事實 id>
+```
+
+### 待決定衝突怎麼看、怎麼選
+
+兩台裝置離線各自改了同一筆資料，同步後先寫的生效，後到的那筆擱置成「待決定衝突」，兩邊的內容都留著，被擱置的那筆在決定之前查不到。哪一筆算先到只看操作的時間戳記，跟哪一台先同步無關，所以每一台看到的衝突都一樣。
+
+- **看**：MCP 的 `list_conflicts { space, status: 'pending', audiences }`（`audiences` 必填）。每筆有種類 `kind`、狀態、相關事實的 id，只列至少一條相關事實看得到的；作者本人另外看得到說明、雙方的操作 id。`list_review` 的 `pendingConflicts` 是待決筆數。常見的種類：
+  - `double_supersede`：兩台各自取代同一條事實。
+  - `canon_downgrade`、`double_correct`（給非作者本人時都顯示成 `correct_review`）：更正的等級低於舊事實，或兩台各自更正同一條。
+  - `corrected_target`：一台更正、一台取代或失效同一條事實。
+  - `decide_on_corrected`、`decide_reject`：定案碰上更正，或定案與退回互斥。
+  - `time_list_overwrite`、`time_point_ref_held` 等時間點類：見上面的「已知限制」。`batch_dependent`：同一批前面的子操作被擱置，引用它的也跟著擱置。
+- **選**：`resolve_conflict { space, conflictId, choice }`，選擇是三種之一：
+  - `keep_first`：保留先到者，後到的那筆不採用，衝突結案。
+  - `take_second`：改採後到者。後到的那筆照當下的狀態重新檢查一次，仍然不能生效（例如對象已經被退回）就維持待決，說明會寫明原因。
+  - `keep_both`：兩者都留。只有 `double_supersede` 支援（後到的取代改接在先到的新事實之後）；其他種類選了會維持待決。
+- 決定本身也是一筆操作（`resolve_conflict`），會跟著同步，任何一台重建的結果都一樣。衝突要由使用者確認之後才選，agent 不要自己替作者決定。
 
 ### 批次寫入
 
@@ -251,7 +298,7 @@ net.close();
 
 ### English summary
 
-The memory core is a zero-dependency (Node 22.13+) relational memory for AI agents: people, events and things, with relations that change over time. Everything stays on your own machine, in a SQLite cache rebuilt from append-only JSONL operation logs. Each device appends only to its own `ops/<device>.jsonl`, so syncing through git never conflicts. Facts carry an `audience` label (`public`, `person:<id>`, `group:`, `role:`), and recall requires the caller's audiences. A narrower audience can never supersede or invalidate a broader fact (only the same audience or `public` can). `person:` labels match exactly and do not follow merges; use the id bound to the handle. Entity names, summaries and merges are treated as public. Run it with `npx github:yazelin/mycelium <command>` and connect Claude Code with `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`.
+The memory core is a zero-dependency (Node 22.13+) relational memory for AI agents: people, events and things, with relations that change over time. Everything stays on your own machine, in a SQLite cache rebuilt from append-only JSONL operation logs. Each device appends only to its own `ops/<device>.jsonl`, so syncing through git never conflicts. Facts carry an `audience` label (`public`, `person:<id>`, `group:`, `role:`), and recall requires the caller's audiences. A narrower audience can never supersede or invalidate a broader fact (only the same audience or `public` can). `person:` labels match exactly and do not follow merges; use the id bound to the handle. Entity names, summaries and merges are treated as public. Version 0.2.0 (long-form story memory 1a) bumps the database format to 4 and rebuilds it automatically from the operation logs on first open; social spaces keep writing version-1 operations unchanged, while story-space operations (canon levels, work scope, source references, decide/reject/reopen, correct, batch import) are version 4, so upgrade every device and long-running process before writing them. Pending conflicts are listed with `list_conflicts` and settled with `resolve_conflict` (`keep_first`, `take_second`, or `keep_both` for competing supersedes only). Run it with `npx github:yazelin/mycelium <command>` and connect Claude Code with `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`.
 
 **Install guide for AI agents.** When a user asks you to install mycelium by following this README, do the steps in 「給 AI 的安裝說明」 above: check `node -v` (22.13+) and `git --version` and stop with upgrade instructions if Node is too old; register the MCP server for your client (Claude Code: `claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp`; Codex and JSON-config clients such as Cursor: command `npx`, args `["-y", "github:yazelin/mycelium", "mcp"]`, shown as examples); run `npx -y github:yazelin/mycelium init --space <id> --name <name> --kind social --axis date` (or `--kind story --axis chapter --chapters ch01,ch02` for novels; add chapters later with the `chapters` command or the `set_chapters` tool); smoke-test in a separate `install-check` space with `upsert_entity`, `remember` and `recall` using audiences `['public']`; then offer cross-device sync through a private GitHub repo (`git -C ~/.mycelium/ops remote add origin <url>`, `gh auth login`, `sync`). The package is not on npm; always use `npx -y github:yazelin/mycelium`. Recall always needs audiences, and private facts use `person:<id>` with the entity originally bound to the handle.
 
