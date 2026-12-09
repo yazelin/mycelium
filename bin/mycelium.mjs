@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources。
+// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide。
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -9,6 +9,7 @@ import { sync, rebuild } from '../core/sync.mjs';
 import { compareOps } from '../core/apply.mjs';
 import { runMcp } from '../core/mcp.mjs';
 import { checkSourcesAsAuthor } from '../core/sources.mjs';
+import readline from 'node:readline/promises';
 
 const USAGE = `用法：mycelium <指令> [選項]
 指令：
@@ -22,6 +23,7 @@ const USAGE = `用法：mycelium <指令> [選項]
   check-sources --space <id> --root <目錄>                                檢查事實的出處還在不在文件裡：每筆一行
                                                                           <state>\t<factId>\t<path>:<line>（state 是 match、moved、rewritten、
                                                                           missing），有任何一筆不是 match 就以狀態碼 1 結束
+  decide --space <id> --fact <事實 id>                                    定案一條事實：印出事實內容，輸入 yes 才寫入（要互動式終端機）
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -34,13 +36,13 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
-      chapters: { type: 'string' }, root: { type: 'string' },
+      chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -52,6 +54,11 @@ async function main() {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const need = (k, label) => { if (!values[k]) { process.stderr.write(`缺少 ${label}\n`); process.exit(1); } return values[k]; };
 
+  // 定案只接受作者在終端機親自確認：沒有互動式終端機（管線、背景程式、agent 呼叫）一律拒絕，什麼都不開、不寫。
+  if (cmd === 'decide' && !(process.stdin.isTTY && process.stdout.isTTY)) {
+    process.stderr.write('定案需要互動式終端機：請作者本人在終端機執行 mycelium decide\n');
+    process.exit(1);
+  }
   const store = openStore({ dbPath, opsDir });
   try {
     if (cmd === 'init') {
@@ -98,6 +105,22 @@ async function main() {
       const rows = checkSourcesAsAuthor(store, id, { root });
       process.stdout.write(rows.map((r) => `${r.state}\t${r.factId}\t${r.path ?? ''}${r.line != null ? `:${r.line}` : ''}\n`).join(''));
       if (rows.some((r) => r.state !== 'match')) process.exitCode = 1;
+    } else if (cmd === 'decide') {
+      const id = need('space', '--space');
+      const factId = need('fact', '--fact');
+      const f = store.db.prepare('SELECT * FROM facts WHERE id = ? AND space = ?').get(factId, id);
+      if (!f) { process.stderr.write(`找不到事實：${factId}\n`); process.exit(1); }
+      const name = (eid) => store.db.prepare('SELECT name FROM entities WHERE id = ?').get(eid)?.name ?? eid;
+      const obj = f.object_text ?? (f.object_entity != null ? name(f.object_entity) : f.object_ref ?? f.object_fact ?? '');
+      process.stdout.write(`事實 ${f.id}（目前等級 ${f.canon ?? '未分級'}）：\n  ${name(f.subject_id)} ${f.predicate} ${obj}`
+        + `${f.valid_from ? `（從 ${f.valid_from}${f.valid_to ? ` 到 ${f.valid_to}` : ''}）` : ''}\n`);
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const ans = (await rl.question('確定把這條定案？輸入 yes 確認：')).trim();
+      rl.close();
+      if (ans !== 'yes') { process.stdout.write('沒有定案\n'); process.exitCode = 1; return; }
+      const at = new Date().toISOString();
+      store.decide(id, factId, { channel: 'cli', ref: `tty:${at}`, by: os.userInfo().username, at });
+      process.stdout.write(`已定案：${factId}\n`);
     } else if (cmd === 'mcp') {
       await runMcp(store);
     }

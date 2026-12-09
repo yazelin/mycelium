@@ -129,3 +129,12 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
   assert.equal(run(root, 'check-sources', '--space', 's1').status, 1);
   assert.equal(run(root, 'check-sources', '--space', '沒有', '--root', docs).status, 1);
 });
+
+// ---- Task 10：decide ----
+test('decide 在非互動環境被拒絕', () => {
+  const root = tmp();
+  assert.equal(run(root, 'init', '--space', 'demo', '--name', '示範', '--kind', 'story', '--axis', 'chapter', '--chapters', 't0,t1').status, 0);
+  const r = run(root, 'decide', '--space', 'demo', '--fact', 'x'); // spawnSync 沒有終端機
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /定案需要互動式終端機/);
+});
