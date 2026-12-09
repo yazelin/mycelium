@@ -15,6 +15,8 @@ jobs:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 相容測試要載入舊提交（old-core.test.mjs）
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
