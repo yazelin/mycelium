@@ -187,7 +187,9 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 25：Task 11 第五輪：被擱置或不採用的清單（create_space、set_chapters）把清單裡新增或改了前一個點的時間點登記進 held_points，
 //     跨批、單筆的後續引用跟著擱置（I1）；版本 1 的時間引用（紀錄、事實、失效）指向有擱置或不採用寫入的點時擱置（I2）。
 // 26：Task 11 第六輪 I1：清單登記的點改成「不存在、相鄰點任一邊變了、先後跟現在相反」的聯集（整段搬移的點全部登記）。
-export const REPLAY_REV = 26;
+// 27：Task 11 第七輪 I1：作者對擱置選改採後到者時，錨點（after、before、移動、改名）與敘事單位時間點不再查擱置登記
+//     （確認用目前的點）；以前被清單保守登記的誤報點擋住、決議不生效。
+export const REPLAY_REV = 27;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
