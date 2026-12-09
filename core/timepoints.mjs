@@ -512,12 +512,12 @@ function finish(db, sp, ids) {
 }
 
 // 把 node 這個點移到 after 之後（after 為 null 表示最前）。回傳新的有序 id 陣列，或 'held'。
-function relocate(db, op, sp, node, after) {
+function relocate(db, op, sp, node, after, opts = {}) {
   let anchor = null;
   if (after != null) {
     anchor = liveNode(db, sp.id, after);
     if (!anchor) return holdOp(db, op, 'time_point_violation', null, `移動的錨點不存在：${after}`);
-    const held = anchorHeld(db, sp.id, after);
+    const held = anchorHeld(db, sp.id, after, opts);
     if (held) return holdOp(db, op, 'time_point_ref_held', held, `移動的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   }
   const ids = currentIds(db, sp).filter((x) => x !== node.id);
@@ -541,14 +541,16 @@ function relocate(db, op, sp, node, after) {
 
 // 錨點只認 id：這個 id 有一筆插入被擱置（還在待決定，或已決定不採用；例如兩台各插了同 id、位置不同的點），
 // 分不出寫的人看到的是哪一個，依賴它的插入、移動跟著擱置（比照 heldFactWrite、pendingCreate）。回那筆衝突的 id 或 null。
-const anchorHeld = (db, space, id) => heldWrite(db, space, 'time_point', id);
+// 作者對這筆擱置選了改採後到者（opts.retry）＝確認用目前的點（Task 11 第七輪 I1）：不再查，否則清單保守登記的誤報點
+// （例如沒動過的 t3）在上游保留先到者之後永遠解不開。決議是操作，重建時照樣帶 retry，結果可重現。
+const anchorHeld = (db, space, id, opts = {}) => (opts.retry ? null : heldWrite(db, space, 'time_point', id));
 
 // before（Store 把它換算成 after，原本的 before 也寫進版本 2 操作）：指的點有一筆插入被擱置、不在清單、或移除後重插過，
 // 這筆跟著擱置（第四輪 I4）。回 null 或 [衝突種類, 對象, 說明]。
 function beforeWhy(db, sp, d, op, opts) {
   if (d.before == null) return null;
   if (typeof d.before !== 'string' || d.before === '') throw new Error(`before 要是時間點的 id：${JSON.stringify(d.before)}`);
-  const held = anchorHeld(db, sp.id, d.before);
+  const held = anchorHeld(db, sp.id, d.before, opts);
   if (held) return ['time_point_ref_held', held, `before 指的時間點 ${d.before} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
   if (!liveNode(db, sp.id, d.before)) return ['time_point_violation', null, `before 指的時間點不存在：${d.before}`];
   return reinsertWhy(db, sp, d.before, op, opts, 'before 指的時間點');
@@ -567,7 +569,7 @@ function insertTimePoint(db, op, opts = {}) {
   const bw = beforeWhy(db, sp, d, op, opts);
   if (bw) return holdOp(db, op, ...bw);
   if (after != null) {
-    const held = anchorHeld(db, sp.id, after);
+    const held = anchorHeld(db, sp.id, after, opts);
     if (held) return holdOp(db, op, 'time_point_ref_held', held, `插入的錨點 ${after} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   }
   const cur = liveNode(db, sp.id, id);
@@ -583,7 +585,7 @@ function insertTimePoint(db, op, opts = {}) {
     // 作者選了改採後到者：改成更新 label 並移到新錨點
     let next = null;
     if (cur.after_id !== after) {
-      next = relocate(db, op, sp, cur, after);
+      next = relocate(db, op, sp, cur, after, opts);
       if (next === 'held') return next;
     }
     setLabel(db, op, liveNode(db, sp.id, id), label);
@@ -604,7 +606,7 @@ function updateTimePoint(db, op, opts = {}) {
   const id = pointId(d);
   if (typeof d.label !== 'string') throw new Error(`時間點的 label 要是字串：${JSON.stringify(d.label)}`);
   // 只認 id：同 id 有一筆插入被擱置，認不出改的是哪一個點，比照錨點連鎖擱置（第三輪 6）
-  const held = anchorHeld(db, sp.id, id);
+  const held = anchorHeld(db, sp.id, id, opts);
   if (held) return holdOp(db, op, 'time_point_ref_held', held, `改名的時間點 ${id} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`);
   const node = liveNode(db, sp.id, id);
   if (!node) return holdOp(db, op, 'time_point_violation', null, `要改名的時間點不存在：${id}`);
@@ -630,7 +632,7 @@ function moveTimePoint(db, op, opts = {}) {
     return holdOp(db, op, 'time_point_moved', node.c_op,
       `時間點 ${id} 已經被另一筆操作移動過（現在在 ${node.after_id ?? '最前'} 之後），跟這次移動寫入時看到的位置不同`);
   }
-  const next = relocate(db, op, sp, node, after);
+  const next = relocate(db, op, sp, node, after, opts);
   if (next === 'held') return next;
   return finish(db, sp, next);
 }
