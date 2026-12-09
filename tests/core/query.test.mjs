@@ -426,3 +426,35 @@ test('upsertEntity 候選帶 resolvedId，同一個 resolvedId 只列一次', ()
   const c2 = s.upsertEntity(SP, { type: 'person', name: '夜行者' });
   assert.ok(c2.candidates.some((x) => x.entityId === ids.黑袍 && x.resolvedId === ids.城主 && x.why === 'alias'));
 });
+
+// Task 13：搜尋先過濾再截斷；走關係逐層檢查空間
+test('search：排名在前的 300 筆都不可見時，後面可見的那一筆仍找得到', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 300; i++) s.remember(SP, { subjectId: ids.城主, predicate: '密談', objectText: `河邊的舊倉庫 ${i}`, validFrom: '2026-01-01', audience: `person:${ids.城主}`, author: 't' });
+  // 計畫原本可見那筆只寫「河邊的舊倉庫」：文字最短、bm25 排第一，修正前也會通過。加長文字讓它排在 300 筆之後，才測得到截斷。
+  const pub = s.remember(SP, { subjectId: ids.小雨, predicate: '路過', objectText: '河邊的舊倉庫，門口堆著好幾袋受潮的米與一輛沒有輪子的推車', validFrom: '2026-01-02', audience: 'public', author: 't' }).factId;
+  const hits = s.search(SP, '河邊的舊倉庫', { audiences: ['public'], limit: 5 });
+  assert.deepEqual(hits.map((h) => h.id), [pub]);
+  // 前提：不過濾時它確實排在 300 筆之後（排名是 bm25，與修正無關）
+  const order = s.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank`).all(SP, '"河邊的舊倉庫"').map((r) => r.ref_id);
+  assert.ok(order.indexOf(pub) >= 300);
+});
+test('search：兩個字的查詢（LIKE 分支）前面 300 筆都不可見時，後面可見的那一筆仍找得到', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 300; i++) s.remember(SP, { subjectId: ids.城主, predicate: '密談', objectText: `倉庫 ${i}`, validFrom: '2026-01-01', audience: `person:${ids.城主}`, author: 't' });
+  const pub = s.remember(SP, { subjectId: ids.小雨, predicate: '路過', objectText: '倉庫', validFrom: '2026-01-02', audience: 'public', author: 't' }).factId;
+  assert.deepEqual(s.search(SP, '倉庫', { audiences: ['public'], limit: 5 }).map((h) => h.id), [pub]);
+});
+test('走關係：事實的客體是別的空間的實體，不會被帶出來', () => {
+  const { s, ids } = fresh();
+  s.createSpace({ id: 'st', name: '故事', kind: 'story', timeAxis: 'date' });
+  const other = s.upsertEntity('st', { type: 'person', name: '甲' }).entityId;
+  s._emit('remember', SP, { factId: 'x1', subjectId: ids.小雨, predicate: '認識', objectEntity: other, validFrom: '2026-01-01', audience: 'public' });
+  // 計畫原本用 _emit 寫 x2：小說空間的操作要帶格式版本，改走正式入口（寫入內容相同）
+  s.remember('st', { subjectId: other, predicate: '持有', objectText: '鑰匙', validFrom: '2026-01-01', audience: 'public', author: 't' });
+  const r = s.neighbors(SP, ids.小雨, { hops: 2, audiences: ['public'] });
+  assert.ok(!r.entities.some((e) => e.id === other));
+  const rc = s.recall(SP, { names: ['林小雨'], hops: 2, audiences: ['public'] });
+  assert.ok(!JSON.stringify(rc).includes('鑰匙'));
+  assert.ok(!rc.entities.some((e) => e.id === other)); // recall 的 entities 只含這個空間的實體
+});

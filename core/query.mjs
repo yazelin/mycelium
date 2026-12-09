@@ -312,6 +312,11 @@ export function timeline(store, space, { entityId, audiences, work } = {}) {
 // 從 seeds 沿事實走 hops 層；回傳碰到的實體集合與走過的（可見、當下成立的）事實。
 function walk(store, sp, space, seeds, { hops, at, isVisible }) {
   const facts = visibleFacts(store, space, isVisible).filter((f) => activeAt(sp, f, at ?? null));
+  const spaceOf = new Map();
+  const inSpace = (id) => {
+    if (!spaceOf.has(id)) spaceOf.set(id, get(store, 'SELECT space FROM entities WHERE id = ?', id)?.space ?? null);
+    return spaceOf.get(id) === space;
+  };
   const reached = new Map(); // id -> 層數
   for (const s of seeds) reached.set(s, 0);
   const used = new Map();
@@ -329,7 +334,8 @@ function walk(store, sp, space, seeds, { hops, at, isVisible }) {
       used.set(f.id, f);
       if (layers === 0) continue;
       for (const other of [sub, obj]) {
-        if (other != null && !reached.has(other)) { reached.set(other, layer); next.push(other); }
+        // Task 13：只有這個空間的實體才算走到（別的空間的實體不進 reached、不當下一層的出發點）
+        if (other != null && !reached.has(other) && inSpace(other)) { reached.set(other, layer); next.push(other); }
       }
     }
     frontier = next;
@@ -354,14 +360,16 @@ export function search(store, space, query, { audiences, limit = 20, work } = {}
   const isVisible = scoped(visibility(store, audiences, 'search'), scopeOf(store, space, work));
   const key = nameKey(query);
   if (!key) return [];
+  // Task 13：不先用 SQL 的 LIMIT 截斷再過濾（排名在前的全是看不到的紀錄時，後面可見的會被截掉）。
+  // 依排名逐列讀，每列先過可見範圍、狀態、更正濾網，湊滿 limit 筆就停。
   let rows;
   if (chars(key).length >= 3) {
-    rows = all(store, `SELECT kind, ref_id, text FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank LIMIT ?`,
-      space, quoteFts(query), limit * 5 + 50);
+    rows = store.db.prepare(`SELECT kind, ref_id, text FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank`)
+      .iterate(space, quoteFts(query));
   } else {
     const like = `%${String(query).normalize('NFKC').replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    rows = all(store, `SELECT kind, ref_id, text FROM fts WHERE space = ? AND text LIKE ? ESCAPE '\\' LIMIT ?`,
-      space, like, limit * 5 + 50);
+    rows = store.db.prepare(`SELECT kind, ref_id, text FROM fts WHERE space = ? AND text LIKE ? ESCAPE '\\'`)
+      .iterate(space, like);
   }
   const hits = [];
   const seen = new Set();
@@ -370,6 +378,7 @@ export function search(store, space, query, { audiences, limit = 20, work } = {}
     if (!seen.has(k) && hits.length < limit) { seen.add(k); hits.push(h); }
   };
   for (const r of rows) {
+    if (hits.length >= limit) break;
     if (r.kind === 'entity' || r.kind === 'alias') {
       let src = r.ref_id;
       if (r.kind === 'alias') {
