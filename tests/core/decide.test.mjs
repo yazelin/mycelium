@@ -424,4 +424,9 @@ test('第二輪：取代事件沒有生效（ignored）時照常可以退回', (
   const d = assertThreeWay([...baseOps(), F0, a, b, r]);
   assert.deepEqual(d.fact_events.filter((e) => e.by_fact === 'fb').map((e) => e.status), ['ignored']);
   assert.equal(fx(d, 'fb').status, 'rejected');
+  // 作者入口也只列生效的取代、結束（第三輪）
+  const st = storeWithOps([...baseOps(), F0, a, b]);
+  assert.deepEqual(st.authorBlockers('s1', 'fb').ends, []);
+  assert.equal(st.authorBlockers('s1', 'fa').ends.length, 1);
+  st.close();
 });

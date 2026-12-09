@@ -47,7 +47,9 @@ test('Task 9 的 listRepairs、findBySource 與 listEvents 同樣不漏出隱藏
   const ev = [s.listEvents('s1', old, A), s.listEvents('s1', cOld, A)];
   assert.deepEqual(leaks(ev, [succ, cNew, secret]), []);
   assert.ok(ev.flat().every((e) => e.byFact === null && e.hidden === true));
-  // 事實本身整筆看不到（客體引用私密事實）：listEvents 不回它的事件
+  // 事實本身整筆看不到（客體引用私密事實）：listEvents 不回它的事件（它自己有一筆失效事件）
+  s.invalidate('s1', succ, 't4');
   assert.deepEqual(s.listEvents('s1', succ, A), []);
+  assert.equal(s.listEvents('s1', succ, { audiences: ['public', 'person:secret'] }).length, 1);
   s.close();
 });
