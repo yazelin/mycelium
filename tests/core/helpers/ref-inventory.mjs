@@ -254,7 +254,7 @@ export const INVENTORY = {
   // Task 11：批次操作（設計 5.11）。一律版本 4；子操作各自是本表的一列，emitBatch 試跑時逐筆過 op-check（子操作的欄位、版本照各自那一列核對）。
   // 批內的依賴用 core/oprefs.mjs 的 producedIds／referencedIds：引用到同批被擱置的子操作建立的紀錄，一併擱置成 batch_dependent。
   batch: {
-    writers: ['emitBatch'], tools: [],
+    writers: ['emitBatch'], tools: ['import_story'],
     v: { story: 4, social: 4 },
     creates: {},
     refs: {},
@@ -362,6 +362,7 @@ export const TOOL_OPS = {
   list_units: [], get_unit: [], recall: [], get_entity: [], search: [], timeline: [], neighbors: [], list_spaces: [],
   mark_doc_synced: ['mark_doc_synced'], list_repairs: [], check_sources: [],
   decide: ['decide'], reject: ['reject'], list_review: [],
+  import_story: ['batch'],
 };
 
 // 盤點表攤成 Markdown（報告用）。
