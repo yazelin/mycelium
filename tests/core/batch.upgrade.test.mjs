@@ -75,3 +75,24 @@ test('I3：上一版把別的空間的同名時間點當成同批依賴而擱置
   assert.deepEqual(d.episodes.map((e) => e.id), ['p2']);
   assert.deepEqual(d.conflicts.map((c) => c.kind), ['time_point_clash']);
 });
+
+// 第三輪 M1：REPLAY_REV 23。上一版（22）判斷 keep_first 是否排在子操作之後用的是子操作 hlc（帶 #序號），
+// 跟批次同 hlc、靠 id 排在批次之後的 keep_first 不算數，較早的移除晚到後被拒絕的子操作又生效。
+// 上一版留下的庫：x 與 p1 都在、沒有衝突（決議找不到待決衝突、略過並記成已處理）。
+test('M1：上一版把同 hlc 的 keep_first 當成不算數的庫，升級重開＝全新重建＝再次重開', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const rm = mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
+  const b = batch([{ type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'log_episode', data: { episodeId: 'p1', at: 'x', source: 's', audience: 'public', body: '甲到了' } }], 20);
+  const kf = { ...mkOp('resolve_conflict', { conflictId: `${b.id}:0`, choice: 'keep_first' }, 21, { v: 2 }), hlc: b.hlc };
+  const cfg = cfgWith([...baseOps(), tpA, rm, b]);
+  openStore(cfg).close();
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(kf) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(kf.id, kf.hlc);
+  raw.prepare("UPDATE meta SET value = '22' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes, []);
+  assert.equal(d.time_points.some((p) => p.id === 'x' && !p.vacated), false);
+});

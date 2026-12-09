@@ -1027,7 +1027,9 @@ export function declinedOps(ops) {
     if (r?.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;
     const x = byId.get(r.data.conflictId);
     if (!x || x.type === 'create_space' || x.type === 'resolve_conflict') continue;
-    if (nul(x.space) !== nul(r.space) || compareOps(x, r) >= 0) continue;
+    // 先後看整筆操作的全序：子操作比的是所屬批次（第三輪 M1）。子操作 hlc 帶的 #序號 只用來排同批內的欄位，
+    // 拿它比會讓同 hlc、靠 id 排在批次之後的決議被誤判成排在子操作之前。
+    if (nul(x.space) !== nul(r.space) || compareOps(typeof x.batch === 'string' ? byId.get(x.batch) ?? x : x, r) >= 0) continue;
     out.add(x.id);
   }
   return out;

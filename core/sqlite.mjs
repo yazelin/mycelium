@@ -178,7 +178,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 21：Task 10 第二輪：取代或結束了別條事實的事實不准退回（reject 略過）；第一輪允許，舊庫要照新規則重建（審查 I1）。
 // 22：Task 11 第二輪：晚到的 keep_first 指向已生效的子操作時重建（C1）；batch_dependent 要全部批內上游生效才照套（I1）；
 //     批內依賴的時間點鍵分空間（I3）。上一版補套會留下跟重建不同的庫，舊庫要照新規則重建。
-export const REPLAY_REV = 22;
+// 23：Task 11 第三輪 M1：判斷 keep_first 是否排在子操作之後，改用所屬批次的整筆操作順序（同 hlc、靠 id 排在批次之後的決議以前不算數）。
+export const REPLAY_REV = 23;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
