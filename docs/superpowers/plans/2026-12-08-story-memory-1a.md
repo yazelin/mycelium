@@ -1035,6 +1035,14 @@ test('decide 在非互動環境被拒絕', () => {
 11. **emitBatch 的錯誤訊息**：被擱置用固定文字；其他錯誤沿用各檢查與套用層的訊息（帶的是呼叫端自己給的 id）。emitBatch 沒有可見範圍參數，是作者本機的入口，沒有 MCP 工具；Task 12 若把 `import_story` 開給 MCP，要回頭看這些訊息（待主線確認）。
 12. `listConflicts` 給非作者的說明加「同批依賴」。
 
+**第二輪（codex 審查 rev11，主控裁定）**
+
+13. **C1 晚到的 keep_first 指向子操作**：`catchUp` 判斷晚到決議的對象生效過沒有時，子操作看所屬批次在不在 `applied`。生效過就整份重建，跟重建的結果一致，重建時 `declinedOps` 會撤回那筆子操作，引用它的子操作也一併擱置。這比單獨撤回慢，但只發生在這種晚到的決議上。
+14. **I1 多個批內上游**：`batch_dependent` 的決議從衝突紀錄裡還原全部上游，條件是同批、序號較小、被擱置過、建立的紀錄被它引用。任何一個待決或不採用，就維持待決。依賴鏈上的中間者本身也是被擱置的子操作，一樣算上游。`against` 照舊只記第一個，給人看。
+15. **I2 明寫版本**：`emitBatch` 的子操作明寫 `v` 時，要是 1 到 `OP_VERSION` 的整數，不能低於 `opVersion` 推算的版本。版本 1 不能帶建立身分、擺放欄位，跟單筆 `emit` 相同。比需要的版本高照收，例如 `set_chapters` 的版本 2 是新的清單語意，Store 自己也這樣寫。合法的版本 1 操作，重播語意不變。
+16. **I3 時間點鍵分空間**：逐一看過 26 種操作。資料表裡只有時間點的 id 只在空間內唯一（`time_points` 以 `node` 為主鍵、以 `(space, id)` 查），其餘種類的主鍵都是全庫唯一的 `id`。所以只有時間點的鍵寫成 `time_point:["空間","id"]`。`emitBatch` 先查前向引用，再跑 PRECHECKS。
+17. **REPLAY_REV 升到 22**：C1、I1、I3 都會讓上一版補套或重播的結果不同。`batch.upgrade.test.mjs` 把現行程式寫出的庫改成上一版會留下的樣子（replay_rev 記 21），驗證升級重開＝全新重建＝再次重開。
+
 **Files:**
 - Create: `core/oprefs.mjs`
 - Modify: `core/apply.mjs`（`applyOp`、`HANDLERS`、`writeField` 第 74–92 行不改，靠子操作的 `hlc` 解決）、`core/store.mjs`（`emit` 旁邊加 `emitBatch`；匯出 `PRECHECKS`）
