@@ -177,3 +177,22 @@ test('第六輪：上一版漏登整段搬移、紀錄接到另一台同名點�
   assert.ok(['b0', 'b1'].every((id) => d.held_points.some((h) => h.id === id)));
   assert.deepEqual(d.conflicts.find((c) => c.id === ep.id).kind, 'time_point_ref_held');
 });
+
+// 第七輪 I1：REPLAY_REV 27。上一版（26）改採後到者仍被清單登記的誤報錨點擋住：決議記成已處理、z 沒有生效。
+// 升級後照新規則重播，z 生效。
+test('第七輪：上一版改採後到者仍被誤報錨點擋住的庫，升級重開＝全新重建＝再次重開', () => {
+  const remoteY = mkOp('insert_time_point', { id: 'y', label: 'A 的 y', after: 't0' }, 10, { v: 2 });
+  const up = mkOp('set_chapters', { chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] }, 20, { dev: 'B', v: 2 });
+  const z = mkOp('insert_time_point', { id: 'z', label: 'z', after: 't3' }, 30, { dev: 'B', v: 2 });
+  const tk = mkOp('resolve_conflict', { conflictId: z.id, choice: 'take_second' }, 41, { v: 2 });
+  const cfg = cfgWith([...baseOps(), remoteY, up, z]);
+  openStore(cfg).close();
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(tk) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(tk.id, tk.hlc);
+  raw.prepare("UPDATE meta SET value = '26' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.equal(d.conflicts.find((c) => c.id === z.id).status, 'resolved');
+  assert.ok(d.time_points.some((p) => p.id === 'z' && !p.vacated));
+});
