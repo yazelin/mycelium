@@ -389,11 +389,10 @@ export function newlyInverted(db, space, oldIds, newIds) {
 // set_chapters 與帶 chapters 的 create_space 共用。回傳 'held' 表示被擱置。
 //   沒用過增量操作：照舊整份覆寫；例外是章節軸的空間裡，新清單少了已被引用的點，擱置（設計 5.1）。
 //   用過增量操作：新清單要包含現有全部的點而且相對順序不變，多出來的每個點插在清單裡它前一項之後；否則擱置。
-// 清單被擱置（或決定不採用）時要登記的時間點（Task 11 第五輪 I1）：清單裡現在不存在的點，與相對位置跟現在不同的點。
+// 清單被擱置（或決定不採用）時要登記的時間點（Task 11 第五輪 I1）：清單裡現在不存在的點，與前後兩個相鄰點都跟現在不同的點。
 // 寫的人用清單把這些點放在他看到的位置；被擱置後，這些 id 可能指向另一台放在別處的同名點，後續引用分不出指的是哪一個，跟著擱置。
-// 「相對位置不同」：取清單與現在順序一致的最長子序列（以現在的位置做最長遞增子序列，O(n log n)），不在裡面的點才登記；
-// 兩邊都有、順序一致的既有點（例如另一台在中間插了點，後面的 t1 前一個點變了）不登記，免得既有點的引用都被擱置。
-// 沒有清單或格式不對回空陣列。
+// 只有一邊相鄰點變了（例如另一台在它前面插了點）的既有點不登記，免得既有點的引用都被擱置；被搬到別處的點兩邊相鄰點都會變。
+// （不用最長一致子序列：平手時會留下被搬動的點、改登記旁邊沒動的點。）沒有清單或格式不對回空陣列。
 function listHeldPoints(db, op) {
   const items = op.data?.chapters;
   if (!Array.isArray(items)) return [];
@@ -401,22 +400,16 @@ function listHeldPoints(db, op) {
   try { ({ points } = normalizeList(items, { objects: isV2(op) })); } catch { return []; }
   const sp = get(db, 'SELECT * FROM spaces WHERE id IS ?', nul(op.space));
   const cur = sp?.time_axis === 'chapter' ? currentIds(db, sp) : [];
-  const at = new Map(cur.map((id, i) => [id, i]));
   const ids = [...new Set(points.map((p) => p.id).filter((id) => typeof id === 'string' && id !== ''))];
-  // 最長遞增子序列（現在的位置），記每個長度結尾的索引與前驅，最後回溯出保留的點
-  const tails = [];
-  const prev = new Array(ids.length).fill(-1);
-  ids.forEach((id, i) => {
-    if (!at.has(id)) return;
-    const v = at.get(id);
-    let lo = 0, hi = tails.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (at.get(ids[tails[mid]]) < v) lo = mid + 1; else hi = mid; }
-    prev[i] = lo > 0 ? tails[lo - 1] : -1;
-    tails[lo] = i;
+  const near = (list) => new Map(list.map((id, i) => [id, [list[i - 1] ?? null, list[i + 1] ?? null]]));
+  const now = near(cur);
+  const want = near(ids);
+  return ids.filter((id) => {
+    if (!now.has(id)) return true;
+    const [p0, n0] = now.get(id);
+    const [p1, n1] = want.get(id);
+    return p0 !== p1 && n0 !== n1;
   });
-  const keep = new Set();
-  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) keep.add(ids[i]);
-  return ids.filter((id) => !keep.has(id));
 }
 HELD_POINTS.create_space = listHeldPoints;
 HELD_POINTS.set_chapters = listHeldPoints;
