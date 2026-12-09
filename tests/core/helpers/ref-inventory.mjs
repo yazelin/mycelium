@@ -253,7 +253,7 @@ export const INVENTORY = {
   },
   // Task 10：定案、退回、重開（decide.mjs）。只用在小說空間；一律版本 4。確認來源不合格：略過並警告。
   decide: {
-    writers: ['decide'], tools: [],
+    writers: ['decide'], tools: ['decide'],
     v: { story: 4 },
     creates: {},
     refs: {
@@ -263,7 +263,7 @@ export const INVENTORY = {
     plain: ['confirmation'],
   },
   reject: {
-    writers: ['reject'], tools: [],
+    writers: ['reject'], tools: ['reject'],
     v: { story: 4 },
     creates: {},
     refs: {
@@ -352,6 +352,7 @@ export const TOOL_OPS = {
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],
   list_units: [], get_unit: [], recall: [], get_entity: [], search: [], timeline: [], neighbors: [], list_spaces: [],
   mark_doc_synced: ['mark_doc_synced'], list_repairs: [], check_sources: [],
+  decide: ['decide'], reject: ['reject'], list_review: [],
 };
 
 // 盤點表攤成 Markdown（報告用）。

@@ -44,8 +44,8 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'affected_facts', 'check_sources', 'correct', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_repairs', 'list_spaces',
-    'list_time_points', 'list_units', 'log_episode', 'mark_doc_synced', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
+  assert.deepEqual(names, ['add_alias', 'affected_facts', 'check_sources', 'correct', 'create_unit', 'decide', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_repairs', 'list_review', 'list_spaces',
+    'list_time_points', 'list_units', 'log_episode', 'mark_doc_synced', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'reject', 'remember', 'remove_time_point',
     'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'supersede', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
@@ -78,7 +78,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 35);
+  assert.equal(out[1].result.tools.length, 38);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -447,5 +447,47 @@ test('待修復紀錄與出處檢查的工具：list_repairs、check_sources 要
   assert.deepEqual(JSON.parse(text(res[5])).map((x) => x.id), [p]);
   assert.equal(res[6].result.isError, true);
   assert.match(text(res[6]), /sourceRef/);
+  st.close();
+});
+
+// ---- Task 10：decide、reject、list_review（一律 via: 'mcp'；reopen 不開放）----
+test('MCP 的 decide、reject 只收對話來源並附原話；list_review 要帶 audiences；沒有 reopen 工具', async () => {
+  const r = mkTmp('mcp-');
+  const st = openStore({ dbPath: path.join(r, 'm.db'), opsDir: path.join(r, 'ops') });
+  st.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
+  const a = st.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const f = st.remember('demo', { subjectId: a, predicate: '住在', objectText: '城裡', validFrom: '一', audience: 'public', author: 't' }).factId;
+  const g = st.remember('demo', { subjectId: a, predicate: '喜歡', objectText: '茶', validFrom: '一', audience: 'public', author: 't' }).factId;
+  const conv = { channel: 'conversation', ref: 'conv-01', by: '作者', at: '2026-12-08', quote: '這條就這樣定了' };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const done = runMcp(st, { input, output });
+  for (const l of [
+    call(1, 'decide', { space: 'demo', factId: f, confirmation: { ...conv, channel: 'cli' } }),
+    call(2, 'decide', { space: 'demo', factId: f, confirmation: { ...conv, quote: '' } }),
+    call(3, 'decide', { space: 'demo', factId: f, confirmation: conv }),
+    call(4, 'reject', { space: 'demo', factId: g, confirmation: conv }),
+    call(5, 'list_review', { space: 'demo' }),
+    call(6, 'list_review', { space: 'demo', audiences: ['public'] }),
+    call(7, 'reopen', { space: 'demo', factId: f }),
+  ]) input.write(JSON.stringify(l) + '\n');
+  input.end();
+  await done;
+  const res = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const text = (x) => x.result.content[0].text;
+  assert.equal(res[0].result.isError, true);
+  assert.equal(res[1].result.isError, true);
+  assert.deepEqual(JSON.parse(text(res[2])), { ok: true });
+  assert.deepEqual(JSON.parse(text(res[3])), { ok: true });
+  assert.equal(res[4].result.isError, true);
+  const review = JSON.parse(text(res[5]));
+  assert.deepEqual(review.relayed.map((x) => x.id), [f]);
+  assert.ok(!text(res[5]).includes(g));
+  assert.equal(res[6].result.isError, true);
+  assert.match(text(res[6]), /找不到工具/);
+  assert.equal(st.db.prepare('SELECT canon FROM facts WHERE id = ?').get(f).canon, 'decided');
+  assert.equal(st.db.prepare('SELECT status FROM facts WHERE id = ?').get(g).status, 'rejected');
   st.close();
 });

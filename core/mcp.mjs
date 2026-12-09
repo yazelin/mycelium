@@ -18,6 +18,9 @@ const S = { type: 'string' };
 const space = { type: 'string', description: '空間 id（必填）' };
 const audiences = { type: 'array', items: S, description: AUD_READ };
 const obj = (properties, required) => ({ type: 'object', properties, required });
+// Task 10：定案、退回的確認來源。MCP 只收對話來源。
+const CONFIRMATION = { type: 'object', description: '確認來源：{ channel: "conversation", ref: 對話識別, by: 誰說的, at: 時間, quote: 作者的原話（必填） }',
+  properties: { channel: { type: 'string', enum: ['conversation'] }, ref: S, by: S, at: S, quote: S }, required: ['channel', 'ref', 'quote'] };
 
 export const TOOLS = [
   {
@@ -121,6 +124,26 @@ export const TOOLS = [
       + `每筆回 { factId, state, path, line }：match 原處還在、moved 搬到別行或別的檔（帶新位置）、rewritten 原處被改寫、missing 找不到（path 是原本記的檔案）。只回看得到的事實。${AUD_READ}`,
     inputSchema: obj({ space, root: { ...S, description: '設定文件所在的資料夾（絕對路徑）' }, audiences }, ['space', 'root', 'audiences']),
     run: (st, a) => checkSources(st, a.space, { root: a.root, audiences: a.audiences }),
+  },
+  {
+    name: 'decide',
+    description: '定案一條事實（只用在小說空間）。只有作者在對話裡明確說了「這條就這樣定」才可以用：confirmation 的 channel 一定是 conversation，'
+      + 'quote 填作者的原話（逐字），ref 填這段對話的識別。轉述的定案會列在 list_review 的 relayed 讓作者覆核。已被退回的要作者在本機先重開。',
+    inputSchema: obj({ space, factId: S, confirmation: CONFIRMATION }, ['space', 'factId', 'confirmation']),
+    run: (st, a) => { st.decide(a.space, a.factId, a.confirmation, { via: 'mcp' }); return { ok: true }; },
+  },
+  {
+    name: 'reject',
+    description: '退回一條事實（只用在小說空間）：作者在對話裡明確說這條不要。之後任何查詢都不回傳它。confirmation 規則同 decide。已定案的要作者在本機先重開。',
+    inputSchema: obj({ space, factId: S, confirmation: CONFIRMATION }, ['space', 'factId', 'confirmation']),
+    run: (st, a) => { st.reject(a.space, a.factId, a.confirmation, { via: 'mcp' }); return { ok: true }; },
+  },
+  {
+    name: 'list_review',
+    description: '審閱清單（只用在小說空間）：relayed 對話轉述的定案、proposedEndsHigher 由 proposed 結束了 source 或 decided 的事件、'
+      + `unrated 等級是 proposed 的事實、pendingConflicts 待決衝突數、repairs 待修復數。只回看得到的。${AUD_READ}`,
+    inputSchema: obj({ space, audiences }, ['space', 'audiences']),
+    run: (st, a) => st.listReview(a.space, { audiences: a.audiences }),
   },
   {
     name: 'list_events',
