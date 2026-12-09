@@ -843,6 +843,12 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
 4. **`checkSourceRef`**：多擋不認得的欄位，`path` 要是 `/` 分隔的相對路徑、不能往上一層（`check_sources` 只讀 `root` 底下列出的檔）。
 5. **`checkSources`**：多一個 `audiences`（給了只回看得到的事實；MCP 的 `list_repairs`、`check_sources` 必帶）；`missing` 的 `path` 是原本記的檔案；`root` 不存在丟錯。`listRepairs(space, { audiences })` 同樣可過濾。
 6. **既有測試**：`source`、`derived` 等級的事實補上共用的合法出處 `tests/core/helpers/ref.mjs`。`REPLAY_REV` 升到 19。
+7. **第二輪（審查 review1，取代第 5 點的「可選 audiences」）**：
+   - C1：`listRepairs`、`findBySource`、`checkSources` 的資料都走 `query.mjs` 的 `docFacts`，沿用查詢的引用可見範圍——事實生效、看得到，客體鏈逐層看得到（引用看不到的事實就整筆不列）；輸出照 `cleanFact` 清掉看不到的 `source_episode`、`object_fact`／`object_ref`、`superseded_by`，`corrected_by` 指向看不到、不生效的新事實時清成 null（只撤回的更正跟著對象事實，同 `listEvents`）。不看作品範圍、不排除被更正的事實（文件還寫著舊句子，照樣要修）。
+   - I1：三個介面一律必帶 `audiences`，`findBySource(space, path, quoteHash, { audiences })` 加這個參數。作者本機的全量檢查另開入口 `checkSourcesAsAuthor(store, space, { root })`（Store 的 `authorSourceFacts`，只看生效），命令列 `check-sources` 用它，不接 MCP；不用省略 `audiences` 代表全部。
+   - I2：`audiences` 要是非空陣列、每個都是合法的可見範圍標籤，以集合完全相等比對；字串、空陣列、類陣列物件拒絕。MCP 照 `inputSchema` 驗頂層參數的 `string` 與字串陣列型別。
+   - I3：`checkSources`、`checkSourcesAsAuthor` 讀資料走 Store 的受保護入口 `sourceFacts`、`authorSourceFacts`（庫比程式新、遇過看不懂的操作都丟錯），命令列與 MCP 共用。
+   - M1：`makeSourceRef` 去掉路徑的 `.` 片段（`./a.md` 存成 `a.md`）；直接給的 `sourceRef` 含 `.` 片段拒絕（同一個檔只有一種寫法，不在比對時才正規化）。
 
 **Files:**
 - Create: `core/sources.mjs`
@@ -860,7 +866,7 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
   - `export function makeSourceRef({ path, locator, fileText, quote, commit }): SourceRef`（`quote` 不在 `fileText` 裡丟錯）
   - `export function checkSourceRef(ref): void`（形狀不對丟錯；兩個雜湊都要符合 `/^sha256:[0-9a-f]{64}$/`）
   - `export function locate(ref, readFile: (path: string) => string | null, listFiles: () => string[]): { state: 'match' | 'moved' | 'rewritten' | 'missing', path?: string, line?: number }`
-  - `export function checkSources(store, space, { root }): Array<{ factId, state, path?, line? }>`（`root` 底下的 `.md` 檔，略過 `.git` 與 `node_modules`）
+  - `export function checkSources(store, space, { root }): Array<{ factId, state, path?, line? }>`（`root` 底下的 `.md` 檔，略過 `.git` 與 `node_modules`）（第二輪改成必帶 `audiences`；作者全量用 `checkSourcesAsAuthor`，見實作紀錄第 7 點）
 - `locate` 的判定順序（照這裡做）：
   1. `ref.path` 的檔案存在，裡面有一段長度 `quote_len`、雜湊等於 `quote_hash` 的文字。`locator` 是行號形式而且那段文字從該行開始，回 `match`；是行號形式但不在該行，回 `moved` 加新行號；是自由文字而且那一處的前後文指紋兩半都相符，回 `match`；其餘回 `moved`。
   2. 其他檔案裡找到雜湊相同的一段：`moved` 加檔案與行號。

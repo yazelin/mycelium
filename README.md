@@ -94,7 +94,7 @@ claude mcp add mycelium -- npx -y github:yazelin/mycelium mcp
 | `export --space <id>` | 把該空間的操作以 JSONL 印出 |
 | `sync` | 與 git 遠端同步操作紀錄 |
 | `rebuild` | 從操作紀錄重建 SQLite 資料庫 |
-| `check-sources --space <id> --root <目錄>` | 檢查小說空間裡帶出處的事實，原文還在不在 `<目錄>` 底下的 `.md` 檔：每筆一行 `<state>\t<factId>\t<path>:<line>`，有任何一筆不是 `match` 就以狀態碼 1 結束 |
+| `check-sources --space <id> --root <目錄>` | 作者本機的全量檢查（不分可見範圍）：小說空間裡帶出處的事實，原文還在不在 `<目錄>` 底下的 `.md` 檔。每筆一行 `<state>\t<factId>\t<path>:<line>`（`missing` 只印原本的檔案），有任何一筆不是 `match` 就以狀態碼 1 結束 |
 
 `sync` 預設只推到 private repo：遠端不是 private 就拒絕推送，因為操作紀錄裡可能有私下得知的事。這個檢查只認得 GitHub 遠端，要先用 `gh auth login` 登入；其他主機一律拒絕。確定要推到公開 repo 或非 GitHub 主機時，加 `--allow-public`。
 
@@ -163,6 +163,8 @@ npx github:yazelin/mycelium sync
 
 - 等級 `source`、`derived` 的事實一定要帶出處位置 `sourceRef`：`{ path, locator, quote_len, quote_hash, context_hash, commit? }`。`path` 是文件資料夾底下用 `/` 分隔的相對路徑；`locator` 寫 `L` 加行號（例 `L42`）才能驗位置，其他寫法當自由文字。引用文字先正規化（NFKC、去掉所有空白）：`quote_len` 是正規化後的字數，`quote_hash` 是 `sha256:` 加正規化後引用文字的 SHA-256，`context_hash` 是 `sha256:` 加引用前 16 字與後 16 字各自 SHA-256 的前 32 個十六進位字元。用 `core/sources.mjs` 的 `makeSourceRef({ path, locator, fileText, quote })` 產生。
 - `check_sources`（命令列 `check-sources`）把每條帶出處的事實分成四種：`match` 原處還在、`moved` 搬到別行或別的檔（附新位置）、`rewritten` 原處被改寫（前後文還在、中間換了）、`missing` 找不到。
+- `list_repairs`、`check_sources`（程式裡是 `listRepairs`、`findBySource`、`checkSources`）一律要帶 `audiences`：非空的可見範圍標籤陣列，逐字相同才算看得到。規則跟其他查詢一樣：引用看不到的事實的整筆不列，看不到的來源紀錄、更正事件等欄位清成 `null`。作者在本機要不分可見範圍全部檢查，用命令列 `check-sources`（程式裡是 `checkSourcesAsAuthor`）。
+- `makeSourceRef` 會把路徑裡的 `./` 去掉；直接寫的 `sourceRef` 路徑不能有 `.` 片段。
 - 事實改了、設定文件還沒跟著改時，寫入帶 `docSync: 'pending'`，那條事實就出現在 `list_repairs`；文件改好後用 `mark_doc_synced` 清掉，文件改過、引用位置變了就一併給新的 `sourceRef`。
 
 ### 網路：記自己做過、答應過的事
