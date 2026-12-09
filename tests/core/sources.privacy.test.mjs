@@ -140,8 +140,11 @@ test('I2：MCP check_sources、list_repairs 的 audiences 給字串回錯誤、�
     assert.equal(r.isError, true, r.content[0].text);
     assert.ok(!r.content[0].text.includes(x.secret));
   }
-  assert.match(replies[0].content[0].text, /audiences/);
-  assert.match(replies[3].content[0].text, /root/);
+  // MCP 自己那一層照 schema 擋（不靠 Store 的檢查）
+  assert.match(replies[0].content[0].text, /參數 audiences 要是字串陣列/);
+  assert.match(replies[1].content[0].text, /參數 audiences 要是字串陣列/);
+  assert.match(replies[2].content[0].text, /參數 audiences 要是字串陣列/);
+  assert.match(replies[3].content[0].text, /參數 root 要是字串/);
   x.s.close();
 });
 
