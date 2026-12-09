@@ -117,3 +117,25 @@ test('第四輪 I2：上一版讓被拒絕的 create_space 清單復活的庫，
   assert.deepEqual(d.episodes, []);
   assert.deepEqual(JSON.parse(d.spaces.find((x) => x.id === 's1').chapters_json), Array.from({ length: 11 }, (_, i) => `t${i}`));
 });
+
+// 第五輪 I1、I2：REPLAY_REV 25。上一版（24）沒有 held_points，被擱置的清單不登記清單裡的點；版本 1 的紀錄引用有擱置寫入的點也直接生效。
+// 上一版留下的庫：清單擱置、紀錄 p 寫在另一台的 y 上、held_points 是空的。升級後要照新規則把 p 擱置。
+test('第五輪：上一版讓版本 1 紀錄接到被擱置清單的同名點的庫，升級重開＝全新重建＝再次重開', () => {
+  const remoteY = mkOp('insert_time_point', { id: 'y', label: 'A 的 y', after: 't0' }, 10, { v: 2 });
+  const b1 = batch([{ type: 'set_chapters', v: 2, data: { chapters: [...Array.from({ length: 11 }, (_, i) => `t${i}`), 'y'] } }], 20, 'B');
+  const ep = mkOp('log_episode', { episodeId: 'p', at: 'y', source: 's', audience: 'public', body: '丙到了' }, 21, { dev: 'B' });
+  const cfg = cfgWith([...baseOps(), remoteY, b1]);
+  openStore(cfg).close();
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(ep) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare('DELETE FROM held_points').run();
+  raw.prepare(`INSERT INTO episodes(id, space, at, source, audience, body, entity_ids_json, hlc, created_op)
+    VALUES ('p', 's1', 'y', 's', 'public', '丙到了', '[]', ?, ?)`).run(ep.hlc, ep.id);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(ep.id, ep.hlc);
+  raw.prepare("UPDATE meta SET value = '24' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes, []);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.kind]), [['op-B-0020:0', 'time_list_overwrite'], [ep.id, 'time_point_ref_held']]);
+  assert.deepEqual(d.held_points.map((h) => h.id), ['y']);
+});
