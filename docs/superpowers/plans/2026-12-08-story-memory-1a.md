@@ -926,8 +926,9 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
 7. **`listReview(space, { audiences })`（待主線確認）**：下文寫 `listReview(space)`；照 Task 9 第二輪 I2 的預設拒絕規則改成必帶 `audiences`（非空、合法標籤）。`relayed`、`unrated` 走 `docFacts`（引用看不到的事實的整筆不列）；`proposedEndsHigher` 的舊事實、新事實都要看得到才列；`pendingConflicts` 數 `listConflicts` 在這組可見範圍下列得出的待決衝突，`repairs` 數 `listRepairs`。
 8. **命令列**：`mycelium decide` 在開資料庫之前判斷終端機，沒有就什麼都不開不寫。
 9. **MCP**：`confirmation` 的 schema 把 `channel` 限成 `conversation`、`quote` 必填（Store 以 `via: 'mcp'` 再驗一次）。
-10. **待主線確認：退回一條取代或結束了別條事實的事實**。被退回的新事實不生效，但舊事實的 `valid_to`、`superseded_by`（事件仍是 `active`）不會跟著還原，舊事實照樣在那個時間點結束。這次不做還原；建議之後二選一：退回時把它帶來的取代、失效事件改成 `ignored` 並重算快取，或 Store 拒絕退回這種事實、要作者先處理事件。
-11. **待主線確認：退回已被更正的事實**。目前允許（Store 與套用層都不擋）；更正的新事實照舊生效。
+10. **退回一條取代或結束了別條事實的事實（第二輪裁定：不准退回）**：這條事實是某個生效的取代、結束事件的 `by_fact` 時，Store 的 `reject` 拒絕，說明要先處理哪些取代、結束——被結束的舊事實是公開或跟這條事實同一個可見範圍才列事件與舊事實的 id，其餘只說「另有 n 筆看不到的取代或結束」；套用層同條件的 `reject` 丟錯，重播略過並警告。新操作、沒有舊資料，`REPLAY_REV` 不升，三向測試確認重開等於重建。更正（`correct` 事件）的新事實不在此限。
+11. **退回已被更正的事實（第二輪裁定：維持）**：允許，更正的新事實照常生效。
+12. **第二輪裁定**：版本 4、`listReview` 必帶 `audiences`、`decision_op` 欄都同意。
 
 
 **Files:**

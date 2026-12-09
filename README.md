@@ -173,7 +173,7 @@ npx github:yazelin/mycelium sync
 - 作者拍板的等級 `decided` 只能用定案寫出，一般寫入與匯入寫不出來。定案一定要帶確認來源 `{ channel, ref, by, at, quote? }`，`channel` 是四種之一：`review_page`（本機審閱頁）、`cli`（命令列 `decide` 的終端機確認）、`commit`（設定文件裡標「作者定」的提交）、`conversation`（作者在對話裡說了算，由 agent 轉述；`quote` 必填，是作者的原話）。
 - MCP 的 `decide`、`reject` 只收 `conversation`。轉述的定案另外標成「轉述」，列在 `list_review` 的 `relayed` 給作者事後覆核；作者用命令列再定案一次就不再列。
 - `commit` 來源要給設定文件所在的 git repo：提交要存在、事實要有出處位置，那個提交裡出處檔案找得到引用文字，而且引用文字所在的那一段（前後以空行為界）含「作者定」。
-- `reject`：作者說這條不要。之後任何查詢都不回傳它，引用它的事實也整筆不呈現。
+- `reject`：作者說這條不要。之後任何查詢都不回傳它，引用它的事實也整筆不呈現。取代或結束了別條事實的事實不能退回（退回不會還原被它取代、結束的事實），會被拒絕並列出要先處理的取代、結束。
 - 定案過的要先重開才能退回，退回的要先重開才能定案。重開（程式裡是 `reopen`）回到定案前的等級，只給作者本機用，MCP 沒有這個工具。
 - 兩台裝置一台定案、一台更正同一條事實時，後到者擱置成待決衝突：更正等級低於定案是 `canon_downgrade`，定案碰上已生效的更正是 `decide_on_corrected`；一台定案、一台退回是 `decide_reject`。
 - `list_review`（要帶 `audiences`）：`relayed` 轉述的定案、`proposedEndsHigher` 由 `proposed` 結束了 `source` 或 `decided` 的事件（新事實是 `proposed`，或失效沒有給 `by`）、`unrated` 等級是 `proposed` 的事實、`pendingConflicts` 待決衝突數、`repairs` 待修復數。只列看得到的。
