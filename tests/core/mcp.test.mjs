@@ -44,8 +44,8 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'affected_facts', 'correct', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_spaces',
-    'list_time_points', 'list_units', 'log_episode', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
+  assert.deepEqual(names, ['add_alias', 'affected_facts', 'check_sources', 'correct', 'create_unit', 'get_entity', 'get_unit', 'insert_time_point', 'invalidate', 'list_conflicts', 'list_events', 'list_merges', 'list_repairs', 'list_spaces',
+    'list_time_points', 'list_units', 'log_episode', 'mark_doc_synced', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'recall', 'remember', 'remove_time_point',
     'resolve_conflict', 'resolve_merge', 'search', 'set_chapters', 'supersede', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
@@ -78,7 +78,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 32);
+  assert.equal(out[1].result.tools.length, 35);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -396,5 +396,56 @@ test('correct 與 affected_facts：更正回傳受影響的事實；affected_fac
   assert.match(text(res[7]), /定案要用 decide/);
   assert.equal(res[8].result.isError, true);
   assert.match(text(res[8]), /缺少必填參數：reason/);
+  st.close();
+});
+
+// ---- Task 9：mark_doc_synced、list_repairs、check_sources；remember 的 docSync ----
+import { makeSourceRef } from '../../core/sources.mjs';
+
+test('待修復紀錄與出處檢查的工具：list_repairs、check_sources 要帶 audiences 且只回看得到的；mark_doc_synced 清掉待修復', async () => {
+  const r = mkTmp('mcp-');
+  const st = openStore({ dbPath: path.join(r, 'm.db'), opsDir: path.join(r, 'ops') });
+  st.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
+  const a = st.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const DOC = '# 人物\n\n甲住在城裡，每天清晨到河邊打水。\n';
+  fs.mkdirSync(path.join(r, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(r, 'docs', '人物.md'), DOC);
+  const ref = makeSourceRef({ path: '人物.md', locator: 'L3', fileText: DOC, quote: '甲住在城裡，每天清晨到河邊打水。' });
+  const rpc = async (lines) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let buf = '';
+    output.on('data', (d) => { buf += d; });
+    const done = runMcp(st, { input, output });
+    for (const l of lines) input.write(JSON.stringify(l) + '\n');
+    input.end();
+    await done;
+    return buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  };
+  const text = (x) => x.result.content[0].text;
+  const [r0, r1] = await rpc([
+    call(1, 'remember', { space: 'demo', subjectId: a, predicate: '住在', objectText: '城裡', validFrom: '一', audience: 'public', author: 't', canon: 'source', sourceRef: ref, docSync: 'pending' }),
+    call(2, 'remember', { space: 'demo', subjectId: a, predicate: '住在', objectText: '村裡', validFrom: '一', audience: 'person:p1', author: 't', canon: 'source', sourceRef: ref, docSync: 'pending' }),
+  ]);
+  const f = JSON.parse(text(r0)).factId;
+  const p = JSON.parse(text(r1)).factId;
+  const res = await rpc([
+    call(1, 'list_repairs', { space: 'demo' }),
+    call(2, 'list_repairs', { space: 'demo', audiences: ['public'] }),
+    call(3, 'check_sources', { space: 'demo', root: path.join(r, 'docs') }),
+    call(4, 'check_sources', { space: 'demo', root: path.join(r, 'docs'), audiences: ['public'] }),
+    call(5, 'mark_doc_synced', { space: 'demo', factId: f }),
+    call(6, 'list_repairs', { space: 'demo', audiences: ['public', 'person:p1'] }),
+    call(7, 'mark_doc_synced', { space: 'demo', factId: p, sourceRef: { ...ref, quote_len: 0 } }),
+  ]);
+  assert.equal(res[0].result.isError, true);
+  assert.deepEqual(JSON.parse(text(res[1])).map((x) => x.id), [f]);
+  assert.ok(!text(res[1]).includes('村裡'));
+  assert.equal(res[2].result.isError, true);
+  assert.deepEqual(JSON.parse(text(res[3])), [{ factId: f, state: 'match', path: '人物.md', line: 3 }]);
+  assert.deepEqual(JSON.parse(text(res[4])), { ok: true });
+  assert.deepEqual(JSON.parse(text(res[5])).map((x) => x.id), [p]);
+  assert.equal(res[6].result.isError, true);
+  assert.match(text(res[6]), /sourceRef/);
   st.close();
 });

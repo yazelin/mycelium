@@ -1,5 +1,6 @@
 // MCP server：stdio、換行分隔的 JSON-RPC 2.0。stdout 只寫 JSON-RPC 行，日誌一律走 stderr。
 import readline from 'node:readline';
+import { checkSources } from './sources.mjs';
 
 const VERSION = '0.1.2';
 const AUD_READ = "audiences 必填。公開場合只給 ['public']；跟某人私下對話時給 ['public','person:<對方 id>']。";
@@ -10,6 +11,8 @@ const CANON = "canon 是出處等級（只用在小說空間；社交空間給�
 const WORK_W = '作品範圍：作品的單位 id（可省；省略表示各作品共用）。只屬於某部作品（例如續作）的設定才給。';
 const WORK_R = '作品的單位 id（可省）：給了只回這部作品（含它的前作鏈）範圍內的事實，續作的更正會蓋過原作的說法。';
 const SOURCE_REF = { type: 'object', description: '出處位置：{ path, locator, quote_len, quote_hash, context_hash, commit? }。canon 是 source 或 derived 時必填，proposed 可省。path 是文件資料夾底下 / 分隔的相對路徑；locator 寫 L 加行號（例 L42）才能驗位置；quote_len 是引用文字正規化（NFKC、去掉所有空白）後的字數；quote_hash 是 sha256: 加正規化後引用文字的 sha256 十六進位；context_hash 是 sha256: 加前 16 字與後 16 字各自 sha256 的前 32 個十六進位字元。' };
+
+const DOC_SYNC = { type: 'string', enum: ['pending'], description: "待修復紀錄（只用在小說空間）：給 'pending' 表示事實改了、設定文件還沒跟著改，會出現在 list_repairs；文件改好後用 mark_doc_synced 清掉。" };
 
 const S = { type: 'string' };
 const space = { type: 'string', description: '空間 id（必填）' };
@@ -49,7 +52,7 @@ export const TOOLS = [
       object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
       validFrom: { ...S, description: '從什麼時候起成立（必填；主詞是敘事單位時可省）' }, validTo: S,
       audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S },
-      canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF },
+      canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
     ['space', 'predicate', 'audience', 'author']),
     run: (st, a) => {
       // 主詞與 validFrom 的必填規則跟以前相同；只有主詞是敘事單位時 validFrom 可省（「某一章揭露某事」沒有故事時間）
@@ -76,7 +79,7 @@ export const TOOLS = [
       subject: { type: 'object', description: '新事實的主詞引用（跟 subjectId 擇一，可省）' },
       objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
       validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S,
-      canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF },
+      canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
     ['space', 'oldFactId', 'at', 'audience', 'author']),
     run: (st, a) => st.supersede(a.space, a.oldFactId, a),
   },
@@ -87,7 +90,7 @@ export const TOOLS = [
       + `work 給了表示只在那部作品（例如續作）的範圍內更正，原作照舊。小說空間裡這次的等級不能低於舊事實（例如 proposed 不能更正 source），會被拒絕並附上舊事實；舊事實不在這次根據的可見範圍裡時不比等級，照寫並回 notice，是否生效由作者確認。`
       + `回傳 affected：客體鏈（三層內）引用到舊事實、在這次範圍裡的事實，之後在這個範圍查詢時會標 needs_review，請逐條確認。新事實的作品要等於 work（省略 work 時等於舊事實的作品）；同一範圍已經被更正就會被拒絕（改更正那筆更正的新事實）；範圍不同的更正（不分作品與續作、原作與續作）可以同時生效，帶作品查詢時作品鏈上最具體的那筆勝出。${CANON}${NARROW}`,
     inputSchema: obj({ space, oldFactId: S, reason: { ...S, description: '為什麼更正（必填）' },
-      fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
+      fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, docSync?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
       work: { ...S, description: '這次更正的作品範圍（可省；省略表示不分作品）' },
       canon: { ...S, description: `只撤回（不給 fact）時這次的等級。${CANON}` },
       audience: { ...S, description: `這次根據的資訊來自哪個可見範圍（必填）。${AUD_WRITE}新事實沒給可見範圍時沿用舊事實的；新事實沒給而沿用舊事實的主詞、謂詞或受詞時不能比舊事實寬（明寫的不算沿用）。` } },
@@ -99,6 +102,25 @@ export const TOOLS = [
     description: `列出目前待審閱的事實 id：它們的受詞（三層內）引用了已被更正的事實。${AUD_READ}`,
     inputSchema: obj({ space, work: { ...S, description: WORK_R }, audiences }, ['space', 'audiences']),
     run: (st, a) => st.affectedFacts(a.space, a),
+  },
+  {
+    name: 'mark_doc_synced',
+    description: '設定文件已經跟著事實改好：清掉這條事實的待修復紀錄。文件改過、引用的位置也變了時，一併給新的 sourceRef。只用在小說空間。',
+    inputSchema: obj({ space, factId: S, sourceRef: SOURCE_REF }, ['space', 'factId']),
+    run: (st, a) => { st.markDocSynced(a.space, a.factId, { sourceRef: a.sourceRef }); return { ok: true }; },
+  },
+  {
+    name: 'list_repairs',
+    description: `列出待修復的事實（docSync 標了 pending、文件還沒跟著改的），只回看得到的。${AUD_READ}`,
+    inputSchema: obj({ space, audiences }, ['space', 'audiences']),
+    run: (st, a) => st.listRepairs(a.space, { audiences: a.audiences }),
+  },
+  {
+    name: 'check_sources',
+    description: '檢查帶出處的事實，原文還在不在設定文件裡。root 是文件資料夾（只讀它底下的 .md，略過 .git 與 node_modules）。'
+      + `每筆回 { factId, state, path, line }：match 原處還在、moved 搬到別行或別的檔（帶新位置）、rewritten 原處被改寫、missing 找不到（path 是原本記的檔案）。只回看得到的事實。${AUD_READ}`,
+    inputSchema: obj({ space, root: { ...S, description: '設定文件所在的資料夾（絕對路徑）' }, audiences }, ['space', 'root', 'audiences']),
+    run: (st, a) => checkSources(st, a.space, { root: a.root, audiences: a.audiences }),
   },
   {
     name: 'list_events',

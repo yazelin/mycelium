@@ -242,7 +242,7 @@ export const INVENTORY = {
   },
   // Task 9：文件已經跟著事實改好（清掉待修復、可換出處）。只用在小說空間；一律版本 4。
   mark_doc_synced: {
-    writers: ['markDocSynced'], tools: [],
+    writers: ['markDocSynced'], tools: ['mark_doc_synced'],
     v: { story: 4 },
     creates: {},
     refs: {
@@ -320,6 +320,7 @@ export const TOOL_OPS = {
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],
   list_units: [], get_unit: [], recall: [], get_entity: [], search: [], timeline: [], neighbors: [], list_spaces: [],
+  mark_doc_synced: ['mark_doc_synced'], list_repairs: [], check_sources: [],
 };
 
 // 盤點表攤成 Markdown（報告用）。
