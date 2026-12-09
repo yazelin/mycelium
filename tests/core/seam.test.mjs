@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { openDb } from '../../core/sqlite.mjs';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
 import { mkOp, baseOps, assertThreeWay, assertEveryArrival, assertFtsConsistent } from './helpers/threeway.mjs';
@@ -774,7 +775,7 @@ test('Store 入口拒絕：before 指向的同 id 插入已被決定保留先到
 
 test('連鎖擱置類衝突（*_ref_held、cross_space_ref）都有分上游狀態的入口指引', async () => {
   const { HELD_ADVICE } = await import('../../core/store.mjs');
-  const dir = path.join(path.dirname(new URL(import.meta.url).pathname), '../../core');
+  const dir = fileURLToPath(new URL('../../core/', import.meta.url));
   const kinds = new Set();
   for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.mjs'))) {
     for (const m of fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/'([a-z_]+_ref_held|cross_space_ref)'/g)) kinds.add(m[1]);
