@@ -19,7 +19,11 @@ export const PROSE_MIN = 80;
 export const EXCERPT_MAX = 20;
 const PROSE_DIRS = ['core/', 'scripts/', 'tests/', 'bin/'];
 const PROSE_EXEMPT = ['tests/core/fixtures/'];
-const CJK = '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3000-\\u303F\\uFF00-\\uFFEF';
+// 文字用 Script_Extensions，才含日文長音符「ー」這類共用字元。
+const CJK_LETTERS = '\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}';
+// 全形標點：中日韓符號與標點，加上全形區塊裡英數以外的符號。
+const CJK_PUNCT = '\\u3000-\\u303F\\uFF01-\\uFF0F\\uFF1A-\\uFF20\\uFF3B-\\uFF40\\uFF5B-\\uFF65\\uFFE0-\\uFFE6';
+const CJK = CJK_LETTERS + CJK_PUNCT;
 const PROSE_RE = new RegExp(`[${CJK}]{${PROSE_MIN},}`, 'u');
 
 export function lineKey(file, line) {

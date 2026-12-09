@@ -34,6 +34,22 @@ test('長段敘述：79 個放行、80 個擋下；全形標點算在內，半�
   assert.deepEqual(scanFiles([{ path: 'core/a.mjs', text: broken }]), []);
 });
 
+test('日文長音符「ー」算在連續字數內：79 個放行、80 個擋下', () => {
+  const s80 = 'カレー'.repeat(26) + 'カレ';
+  const s79 = 'カレー'.repeat(26) + 'カ';
+  assert.equal([...s80].length, 80);
+  assert.equal(scanFiles([{ path: 'core/a.mjs', text: s80 }]).length, 1);
+  assert.deepEqual(scanFiles([{ path: 'core/a.mjs', text: s79 }]), []);
+});
+
+test('全形英數不算全形標點：不計入、會打斷連續字數', () => {
+  for (const s of ['Ａ'.repeat(80), '１'.repeat(80), 'ａ'.repeat(80), '甲'.repeat(40) + 'Ａ'.repeat(40), '甲'.repeat(40) + '１' + '乙'.repeat(40)]) {
+    assert.deepEqual(scanFiles([{ path: 'core/a.mjs', text: s }]), [], s.slice(0, 3));
+  }
+  const punct = '甲'.repeat(40) + '！？（）：；～' + '乙'.repeat(33);
+  assert.equal(scanFiles([{ path: 'core/a.mjs', text: punct }]).length, 1);
+});
+
 test('回報行號、摘錄最多 20 個字', () => {
   const text = ['第一行', `// ${'甲'.repeat(90)}`, '第三行'].join('\n');
   const [hit] = scanFiles([{ path: 'core/a.mjs', text }]);
