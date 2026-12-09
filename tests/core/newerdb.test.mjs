@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -310,7 +311,7 @@ test('真正的兩個程序：甲開著，乙（本程序）把版本改新，�
   const script = path.join(x.root, 'a.mjs');
   fs.writeFileSync(script, `
     import readline from 'node:readline';
-    import { openStore } from ${JSON.stringify(path.resolve('core/store.mjs'))};
+    import { openStore } from ${JSON.stringify(pathToFileURL(path.resolve('core/store.mjs')).href)};
     const s = openStore({ dbPath: process.argv[2], opsDir: process.argv[3], autoCommit: false });
     const rl = readline.createInterface({ input: process.stdin });
     console.log('READY');
@@ -322,9 +323,14 @@ test('真正的兩個程序：甲開著，乙（本程序）把版本改新，�
   `);
   const child = spawn(process.execPath, [script, x.dbPath, x.opsDir, x.ids.a], { stdio: ['pipe', 'pipe', 'inherit'] });
   let out = ''; child.stdout.on('data', (d) => { out += d; });
-  const closed = new Promise((res) => child.on('close', res));
+  let exit = null;
+  const closed = new Promise((res) => child.on('close', (code) => { exit = code; res(code); }));
   const until = (re) => new Promise((res, rej) => {
-    const t = setInterval(() => { if (re.test(out)) { clearInterval(t); clearTimeout(k); res(); } }, 20);
+    const t = setInterval(() => {
+      if (re.test(out)) { clearInterval(t); clearTimeout(k); res(); }
+      // 甲提早結束（例如匯入失敗）就立刻報錯，不要等到逾時才看出來
+      else if (exit !== null) { clearInterval(t); clearTimeout(k); rej(new Error(`甲提早結束（結束碼 ${exit}）：` + out)); }
+    }, 20);
     const k = setTimeout(() => { clearInterval(t); rej(new Error('逾時：' + out)); }, 8000);
   });
   await until(/READY/);
