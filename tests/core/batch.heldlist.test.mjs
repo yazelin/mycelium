@@ -91,3 +91,24 @@ test('I2：清單被擱置、新增的 y 不存在時，下一批版本 1 的紀
   assert.deepEqual(kinds(d), [['op-B-0020:0', 'time_list_overwrite'], ['op-B-0021:0', 'time_point_ref_held']]);
   assert.deepEqual(d.episodes, []);
 });
+
+test('I1：清單的衝突改採後到者（已解決、不是保留先到者）之後，登記的點不再擋後續引用', () => {
+  const up = mkOp('set_chapters', { chapters: [...T, 'y'] }, 20, { dev: 'B', v: 2 });
+  // A 之後移除自己的 y，B 的清單改採後到者就能生效（清單衝突在重試仍違規時會維持待決）
+  const rmY = mkOp('remove_time_point', { id: 'y', fromNode: `${remoteY().id}:0` }, 25, { v: 2 });
+  const tl = mkOp('resolve_conflict', { conflictId: up.id, choice: 'take_second' }, 30, { v: 2 });
+  const ins = mkOp('insert_time_point', { id: 'z', label: 'z', after: 'y' }, 31, { dev: 'B', v: 2 });
+  const d = assertThreeWay([...baseOps(), remoteY(), up, rmY, tl, ins]);
+  assert.deepEqual(chapters(d), [...T, 'y', 'z']);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.status, c.resolution]), [[up.id, 'resolved', 'take_second']]);
+  assert.ok(d.time_points.some((p) => p.id === 'z' && !p.vacated));
+});
+
+test('I2：版本 1 的紀錄被擱置後，作者改採後到者：照寫', () => {
+  const insY = mkOp('insert_time_point', { id: 'y', label: 'B 的 y', after: 't10' }, 20, { dev: 'B', v: 2 });
+  const ep = mkOp('log_episode', { episodeId: 'p', at: 'y', source: 's', audience: 'public', body: '丙到了' }, 21, { dev: 'B' });
+  const tl = mkOp('resolve_conflict', { conflictId: ep.id, choice: 'take_second' }, 30, { v: 2 });
+  const d = assertThreeWay([...baseOps(), remoteY(), insY, ep, tl]);
+  assert.deepEqual(d.conflicts.map((c) => [c.id, c.status]), [[insY.id, 'pending'], [ep.id, 'resolved']]);
+  assert.deepEqual(d.episodes.map((e) => [e.id, e.at]), [['p', 'y']]);
+});
