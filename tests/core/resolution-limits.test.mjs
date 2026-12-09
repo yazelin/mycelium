@@ -192,8 +192,8 @@ const CASES = [];
     (db) => assert.deepEqual([fact(db, 'd0').canon, fact(db, 'd0').status, fact(db, 'd0').prior_canon], ['decided', 'active', 'proposed'])]);
 }
 
-test('只有 double_supersede、double_correct、canon_downgrade、corrected_target、decide_on_corrected、decide_reject 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
-  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'corrected_target', 'decide_on_corrected', 'decide_reject', 'double_correct', 'double_supersede']);
+test('只有 double_supersede、double_correct、canon_downgrade、corrected_target、decide_on_corrected、decide_reject、batch_dependent 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['batch_dependent', 'canon_downgrade', 'corrected_target', 'decide_on_corrected', 'decide_reject', 'double_correct', 'double_supersede']);
 });
 
 for (const [kind, ops, heldId, want, check] of CASES) {

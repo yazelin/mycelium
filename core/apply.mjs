@@ -36,6 +36,7 @@ import { ROUTE_CLOSED } from './units.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 import { decideHandlers } from './decide.mjs';
+import { producedIds, referencedIds } from './oprefs.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -824,6 +825,84 @@ export const HANDLERS = {
   resolve_conflict: resolveConflict,
   mark_doc_synced: markDocSynced,
   ...decideHandlers, // Task 10：decide、reject、reopen（decide.mjs）
+  batch: applyBatch, // Task 11：批次操作（設計 5.11）
+};
+
+// ---- 批次操作（Task 11，設計 5.11） ----
+// data = { label, ops: [{ type, space?, data, v? }] }。整批在 applyOp 的 SAVEPOINT 內依陣列順序套用。
+// 子操作 i 的 id 是「批次 id:i」，hlc 是「批次 hlc#六位序號」：排在批次之後、同批內依序號（欄位時間戳靠它分先後，見 Review Focus 5），
+// 比任何更晚的操作都早（更晚的操作 hlc 的毫秒或計數比較大）。applied 只記批次本身。
+export const BATCH_FORBIDDEN = new Set(['batch', 'resolve_conflict']);
+export function expandSub(op, sub, i) {
+  const out = { id: `${op.id}:${i}`, dev: op.dev, hlc: `${op.hlc}#${String(i).padStart(6, '0')}`, type: sub.type,
+    space: sub.space ?? op.space, data: sub.data, batch: op.id };
+  if (sub.v !== undefined) out.v = sub.v;
+  return out;
+}
+const isSub = (s) => s !== null && typeof s === 'object' && !Array.isArray(s);
+
+// 只看操作本身：批次裡每筆子操作的格式（給 assertSupported 與套用共用）。資料有誤丟一般 Error（重播略過整批）。
+export function batchSubs(op) {
+  const subs = op.data?.ops;
+  if (!Array.isArray(subs) || subs.length === 0) throw new Error('批次的 ops 要是非空陣列');
+  return subs.map((s, i) => {
+    if (!isSub(s) || typeof s.type !== 'string') throw new Error(`第 ${i + 1} 筆：子操作要是有 type 的物件`);
+    if (BATCH_FORBIDDEN.has(s.type)) throw new Error(`第 ${i + 1} 筆：批次裡不能有 ${s.type}`);
+    if (s.data !== undefined && !isSub(s.data)) throw new Error(`第 ${i + 1} 筆：子操作的 data 要是物件`);
+    return expandSub(op, s, i);
+  });
+}
+
+// 重播時三種情況：子操作看不懂（assertSupported 先整批檢查過）→ 整批停下；資料有誤 → 整批回滾並略過（訊息帶第幾筆）；
+// 因並行被擱置 → 只擱置那一筆，引用到它建立的紀錄的後續子操作一併擱置（batch_dependent），其餘照常。
+function applyBatch(db, op, opts = {}) {
+  const subs = batchSubs(op);
+  const held = new Map(); // 'kind:id' → 擱置它的子操作 id
+  subs.forEach((sub, i) => {
+    const dep = referencedIds(sub).find((r) => held.has(r));
+    let r;
+    if (dep) {
+      r = holdOp(db, sub, 'batch_dependent', held.get(dep), '這筆引用了同一批前面被擱置的子操作建立的紀錄；那一筆生效之後才能改採這筆');
+    } else {
+      const handler = HANDLERS[sub.type];
+      try {
+        r = opts.declined?.has(sub.id) ? applyDeclined(db, sub, handler, opts) : handler(db, sub, opts);
+      } catch (e) {
+        if (e instanceof UnsupportedOpError || e instanceof NewerDbError || e.infra) throw e;
+        e.message = `第 ${i + 1} 筆（${sub.type}）：${e.message}`;
+        throw e;
+      }
+    }
+    if (r === 'held') for (const p of producedIds(sub)) if (!held.has(p)) held.set(p, sub.id);
+  });
+}
+
+// batch_dependent 的決議：上游（against）還在待決、或被保留先到者（不採用）時，改採後到者維持待決；
+// 上游已經生效就在 SAVEPOINT 裡照一般寫入重套（所有檢查照查），又被擱置或資料有誤就退回、維持待決並寫下理由。
+RESOLVERS.batch_dependent = (db, row, choice) => {
+  if (choice !== 'take_second') return false;
+  const up = db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(row.against);
+  const note = (msg) => { db.prepare('UPDATE conflicts SET detail = ? WHERE id = ?').run(msg, row.id); return false; };
+  if (up && (up.status !== 'resolved' || up.resolution === 'keep_first')) return note('上游的子操作還沒生效（待決或不採用），這次選擇不生效（維持待決）');
+  const held = JSON.parse(row.held_json);
+  db.exec('SAVEPOINT bd_resolve');
+  db.prepare("UPDATE conflicts SET kind = '_retry' WHERE id = ?").run(row.id);
+  let r;
+  try {
+    r = HANDLERS[held.type](db, held, {});
+  } catch (e) {
+    db.exec('ROLLBACK TO bd_resolve');
+    db.exec('RELEASE bd_resolve');
+    return note(`重查時發現資料有誤（${e.message}），這次選擇不生效（維持待決）`);
+  }
+  if (r === 'held') {
+    db.exec('ROLLBACK TO bd_resolve');
+    db.exec('RELEASE bd_resolve');
+    return note('重查時又會被擱置，這次選擇不生效（維持待決）');
+  }
+  db.prepare('UPDATE conflicts SET kind = ? WHERE id = ?').run(row.kind, row.id);
+  db.exec('RELEASE bd_resolve');
+  return true;
 };
 
 // corrected_target 的決議（Task 8 第二輪 C1；決議限制表）：keep_both 不適用。take_second 在 SAVEPOINT 裡把整筆操作重新套一次
@@ -891,6 +970,10 @@ export function assertSupported(op, where) {
     throw new UnsupportedOpError(op, `操作格式版本 ${JSON.stringify(v)} 不在支援的範圍（1 到 ${OP_VERSION} 的整數）`, where);
   }
   if (!Object.hasOwn(HANDLERS, op.type)) throw new UnsupportedOpError(op, `未知的操作類型：${op.type}`, where);
+  // 批次：子操作看不懂，整批停下（開啟、補套、重建前的整體檢查也會擋到）。子操作格式有誤不在這裡處理（套用時當資料有誤略過）。
+  if (op.type === 'batch' && Array.isArray(op.data?.ops)) {
+    op.data.ops.forEach((s, i) => { if (isSub(s) && typeof s.type === 'string') assertSupported(expandSub(op, s, i), where); });
+  }
 }
 
 // ---- 保留先到者是永久的決議 ----
@@ -901,7 +984,14 @@ export function assertSupported(op, where) {
 // create_space、resolve_conflict 不會被擱置，不在此列。
 export function declinedOps(ops) {
   const byId = new Map();
-  for (const op of ops) if (op && typeof op.id === 'string') byId.set(op.id, op);
+  for (const op of ops) {
+    if (!op || typeof op.id !== 'string') continue;
+    byId.set(op.id, op);
+    // 批次的子操作也可能被擱置、被決定不採用（衝突 id 是子操作 id）
+    if (op.type === 'batch' && Array.isArray(op.data?.ops)) {
+      op.data.ops.forEach((s, i) => { if (isSub(s) && typeof s.type === 'string') byId.set(`${op.id}:${i}`, expandSub(op, s, i)); });
+    }
+  }
   const out = new Set();
   for (const r of ops) {
     if (r?.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;

@@ -24,7 +24,10 @@ export const V3_FIELDS = {};
 // 版本 2、3 的 remember 照套、把這幾個欄位當沒看見（等於靜默丟掉等級與作品範圍），所以寫成版本 4 讓它停下。
 // V4_FIELDS：鍵是操作類型，值是欄位名陣列；V4_WHEN：鍵是操作類型，值是 (data) => boolean（巢狀的欄位，例如 supersede 的新事實）。
 export const V4_FIELDS = {};
-export const V4_WHEN = {};
+export const V4_WHEN = {
+  // Task 11：批次操作一律版本 4（跟 Task 8 到 10 的新操作同一版發布；只懂到版本 3 的程式遇到整批停下，不會只看懂一半）
+  batch: () => true,
+};
 
 const has = (data, fields) => !!(fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined));
 export function opVersion(type, data) {
