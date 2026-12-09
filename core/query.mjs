@@ -204,6 +204,14 @@ function renderObject(store, f, isVisible, depth = 1) {
   return { ok: true, text: f.object_text ?? '' };
 }
 
+// 最終審查 I2：寫入端（remember 回傳的同類候選）共用查詢的客體鏈檢查。audiences 是這次看得到的可見範圍，
+// sc 是作品範圍（{ chain }）。客體鏈任一層看不到、不生效（退回、擱置）、在作品範圍外，就回 false，呼叫者整條排除。
+export function objectChainSeen(store, f, audiences, sc = { chain: null }) {
+  if (!f.object_fact) return true;
+  const allowed = new Set(audiences);
+  return renderObject(store, f, scoped((row) => allowed.has(row.audience), sc)).ok;
+}
+
 // 輸出前把指向看不到的紀錄的欄位清成 null（只改輸出的副本，不動資料庫）。
 function cleanFact(store, f, isVisible) {
   const out = { ...f };
