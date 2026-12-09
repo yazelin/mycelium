@@ -144,3 +144,30 @@ test('I2：MCP check_sources、list_repairs 的 audiences 給字串回錯誤、�
   assert.match(replies[3].content[0].text, /root/);
   x.s.close();
 });
+
+// ---- I3：check_sources 走 Store 受保護的入口（庫比程式新、遇過看不懂的操作都要停）----
+import { NewerDbError } from '../../core/sqlite.mjs';
+import { UnsupportedOpError } from '../../core/apply.mjs';
+
+async function stopsEverywhere(x, isErr) {
+  assert.throws(() => checkSources(x.s, 's1', { root: x.docs, audiences: ['public'] }), isErr);
+  assert.throws(() => checkSourcesAsAuthor(x.s, 's1', { root: x.docs }), isErr);
+  const replies = await mcp(x.s, [['list_repairs', { space: 's1', audiences: ['public'] }], ['check_sources', { space: 's1', root: x.docs, audiences: ['public'] }]]);
+  for (const r of replies) assert.equal(r.isError, true, r.content[0].text);
+  assert.equal(replies[1].content[0].text, replies[0].content[0].text, 'check_sources 跟 list_repairs 回同一個停用錯誤');
+}
+
+test('I3：庫被較新版升級後 checkSources、checkSourcesAsAuthor、MCP check_sources 都拒絕（source-newerdb）', async () => {
+  const x = leakyStory();
+  assert.ok(checkSources(x.s, 's1', { root: x.docs, audiences: ['public'] }).length > 0);
+  x.s.db.exec('PRAGMA user_version = 999');
+  await stopsEverywhere(x, NewerDbError);
+  x.s.close();
+});
+
+test('I3：遇過看不懂的操作（黏著停用）後 checkSources、checkSourcesAsAuthor、MCP check_sources 都拒絕（source-guard）', async () => {
+  const x = leakyStory();
+  x.s.markUnsupported(new UnsupportedOpError({ id: 'future-op', type: 'remember', v: 5 }, 'future format'));
+  await stopsEverywhere(x, UnsupportedOpError);
+  x.s.close();
+});

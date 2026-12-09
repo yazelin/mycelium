@@ -237,7 +237,7 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 

@@ -78,6 +78,8 @@ const READ_CALLS = (i) => ({
   affectedFacts: (s) => s.affectedFacts('demo', { audiences: ['public'] }),
   listRepairs: (s) => s.listRepairs('demo', { audiences: ['public'] }),
   findBySource: (s) => s.findBySource('demo', '設定/人物.md', `sha256:${'a'.repeat(64)}`, { audiences: ['public'] }),
+  sourceFacts: (s) => s.sourceFacts('demo', { audiences: ['public'] }),
+  authorSourceFacts: (s) => s.authorSourceFacts('demo'),
   listTimePoints: (s) => s.listTimePoints('demo'),
   listUnits: (s) => s.listUnits('demo'),
   getUnit: (s) => s.getUnit('demo', '作品', {}),

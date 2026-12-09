@@ -13,7 +13,6 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sourceFacts, authorSourceFacts } from './query.mjs';
 
 const CONTEXT = 16;
 const HASH_RE = /^sha256:[0-9a-f]{64}$/;
@@ -159,17 +158,19 @@ function mdFiles(root) {
   return out.sort();
 }
 
+// 讀資料一律走 Store 的受保護入口（sourceFacts、authorSourceFacts：庫比程式新、遇過看不懂的操作都會丟錯；第二輪 I3），
+// 命令列與 MCP 共用。
 // 這個空間每條生效、帶出處位置、看得到的事實，回 [{ factId, state, path?, line? }]（依事實 id 排序）。
 // missing 的 path 是原本記的檔案（沒有行號），方便找。audiences 必填，可見範圍規則同 listRepairs（第二輪 C1、I1）。
 export function checkSources(store, space, { root, audiences } = {}) {
   const files = docFiles(root);
-  return runChecks(files, sourceFacts(store, space, { audiences }), root);
+  return runChecks(files, store.sourceFacts(space, { audiences }), root);
 }
 
 // 作者本機的全量檢查（命令列 check-sources 用）：不分可見範圍，列出每條生效、帶出處的事實。不接 MCP。
 export function checkSourcesAsAuthor(store, space, { root } = {}) {
   const files = docFiles(root);
-  return runChecks(files, authorSourceFacts(store, space), root);
+  return runChecks(files, store.authorSourceFacts(space), root);
 }
 
 function docFiles(root) {

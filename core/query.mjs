@@ -679,5 +679,7 @@ export function attachQueries(store) {
   store.affectedFacts = (space, opts) => affectedFacts(memoized(store), space, opts);
   store.listRepairs = (space, opts) => listRepairs(memoized(store), space, opts);
   store.findBySource = (space, file, quoteHash, opts) => findBySource(memoized(store), space, file, quoteHash, opts);
+  store.sourceFacts = (space, opts) => sourceFacts(memoized(store), space, opts);
+  store.authorSourceFacts = (space) => authorSourceFacts(memoized(store), space);
   return store;
 }
