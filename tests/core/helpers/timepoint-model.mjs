@@ -109,7 +109,7 @@ function invertedBy(st, space, ids, pid) {
 
 function hold(st, op, kind, against = null) {
   if (!st.conflicts.has(op.id)) {
-    // 第五輪 I1（Task 11）：被擱置的整份清單登記清單裡現在不存在、或前後相鄰點都跟現在不同的點
+    // 第五輪 I1、第六輪（Task 11）：被擱置的整份清單登記清單裡現在不存在、相鄰點任一邊變了、或先後跟現在相反的點
     const points = ['create_space', 'set_chapters'].includes(op.type) ? listHeldPoints(st, op) : [];
     st.conflicts.set(op.id, { kind, status: 'pending', against, op, space: op.space ?? null, points });
   }
@@ -123,11 +123,12 @@ function listHeldPoints(st, op) {
   const sp = st.spaces.get(op.space ?? null);
   const cur = sp?.axis === 'chapter' ? order(sp) : [];
   const ids = [...new Set(points.map((p) => p.id).filter((id) => typeof id === 'string' && id !== ''))];
-  // 不存在，或前一個點、後一個點都跟現在不同
+  // 第六輪：不存在；或前一個、後一個點任一邊跟現在不同；或跟清單裡任何一點的先後跟現在相反（直白的兩兩比較）
   return ids.filter((id, i) => {
     const j = cur.indexOf(id);
     if (j < 0) return true;
-    return (cur[j - 1] ?? null) !== (ids[i - 1] ?? null) && (cur[j + 1] ?? null) !== (ids[i + 1] ?? null);
+    if ((cur[j - 1] ?? null) !== (ids[i - 1] ?? null) || (cur[j + 1] ?? null) !== (ids[i + 1] ?? null)) return true;
+    return ids.some((o, k) => { const m = cur.indexOf(o); return m >= 0 && k !== i && (k < i) !== (m < j); });
   });
 }
 
