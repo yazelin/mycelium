@@ -142,8 +142,10 @@ export function heldWrite(db, space, kind, id, { any = false } = {}) {
 
 // 一筆建立操作的內容指紋：空間、格式版本、data（鍵排序後）的雜湊。同一個 id 被寫入兩次時，用來分辨是不是同一筆內容。
 // 存雜湊不存原文：這一欄會跟著資料列出現在查詢結果裡，原文會把來源紀錄、被取代事實的 id 帶出可見範圍。
+// 最終審查 I1：只取操作檔實際保存的 JSON 形狀（先來回一次 JSON）。寫入端的 data 可能留著值為 undefined 的鍵，
+// 操作檔裡沒有這些鍵；不先來回的話寫入端與接收端算出的指紋不同，同步後兩台結果不一致。
 export function contentSig(op) {
-  const d = op.data ?? {};
+  const d = JSON.parse(JSON.stringify(op.data ?? {}));
   return createHash('sha256').update(JSON.stringify([nul(op.space), op.v ?? 1, Object.keys(d).sort().map((k) => [k, d[k]])])).digest('hex').slice(0, 32);
 }
 
