@@ -86,18 +86,24 @@ export function corrected(db, f, sc) {
 // 第四輪 K1：沿著更正鏈一路往上（f → 它更正的事實 → 那條更正的事實 …），鏈上每一層都比：任何一層走的那筆更正
 // 在那一層有更具體的兄弟更正，整支都被蓋過。舊事實本身已經被那筆較具體的更正濾掉。不帶 work 的查詢不做這一步。
 function overridden(db, f, sc) {
+  return overrideOf(db, sc, f.id, null) !== null;
+}
+// 沿更正、取代兩種連結往上找蓋過 cur 的那條：回 { by }（蓋過它的那筆更正的新事實，只撤回時是 null）或 null。
+// edge：cur 還沒寫入時，它跟上一層的更正連結 { fact_id, work }（第五輪 I-1：Store 寫入前判斷）。
+function overrideOf(db, sc, cur, edge) {
   const order = [...sc.chain];
   const rank = (w) => (w == null ? order.length : order.indexOf(w));
   const seen = new Set();
-  let cur = f.id;
   const scopedCors = (id) => db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
     .all(id).map((o) => ({ ...o, r: order.indexOf(o.work) })).filter((o) => o.r >= 0);
   while (cur != null && !seen.has(cur)) {
     seen.add(cur);
-    const e = db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1").get(cur);
+    const e = edge ?? db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1").get(cur);
+    edge = null;
     if (e) {
       const mine = rank(e.work ?? null);
-      if (mine >= 0 && scopedCors(e.fact_id).some((o) => o.r < mine)) return true;
+      const narrower = mine >= 0 ? scopedCors(e.fact_id).filter((o) => o.r < mine).sort((x, y) => x.r - y.r)[0] : undefined;
+      if (narrower) return { by: narrower.by_fact ?? null };
       cur = e.fact_id;
       continue;
     }
@@ -105,13 +111,19 @@ function overridden(db, f, sc) {
     // 不沿用 p 的終止，events.mjs 的 inheritedTerm）：p 往下的取代在這個範圍整支不呈現。
     const s = db.prepare(`SELECT fact_id FROM fact_events WHERE by_fact = ? AND kind = 'supersede' AND status = 'active' AND (route IS NULL OR route = '')
       ORDER BY hlc, id LIMIT 1`).get(cur);
-    if (!s) return false;
+    if (!s) return null;
     const best = scopedCors(s.fact_id).sort((a, b) => a.r - b.r)[0];
     if (best?.by_fact != null && db.prepare(`SELECT 1 FROM fact_events WHERE fact_id = ? AND kind = 'supersede' AND status = 'active'
-      AND (route IS NULL OR route = '') LIMIT 1`).get(best.by_fact)) return true;
+      AND (route IS NULL OR route = '') LIMIT 1`).get(best.by_fact)) return { by: best.by_fact };
     cur = s.fact_id;
   }
-  return false;
+  return null;
+}
+// 第五輪 I-1：對 oldFactId 做範圍 scopeWork 的更正，新事實（作品 newWork）在 newWork 的查詢裡會不會被蓋過。
+// 回 { by } 或 null；新事實不分作品（到處都看得到）時不判斷，回 null。
+export function correctionOverride(db, oldFactId, scopeWork, newWork) {
+  if (newWork == null || newWork === '') return null;
+  return overrideOf(db, { chain: new Set(workChain(db, newWork)) }, `(新事實)`, { fact_id: oldFactId, work: scopeWork ?? null });
 }
 // 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
 function shown(store, f, isVisible) {

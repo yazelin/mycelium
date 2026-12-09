@@ -6,7 +6,7 @@ import { Hlc, ulid } from './ids.mjs';
 import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps } from './apply.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
-import { attachQueries, outOfScope, corrected } from './query.mjs';
+import { attachQueries, outOfScope, corrected, correctionOverride } from './query.mjs';
 import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
@@ -1184,6 +1184,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
           throw new Error(`新事實的作品（${fWork}）要等於這次更正的範圍（${want ?? '不分作品'}）：不然某部作品會查到兩種說法，或設定整條消失`);
         }
         Object.assign(nf, canonArgs(sp, { canon: fCanon, work: fWork ?? work ?? (story ? old.work ?? undefined : undefined), sourceRef }));
+        // 第五輪 I-1：新事實在它自己的作品查詢裡會被較具體的更正蓋過（任何帶作品的查詢都看不到）：拒絕，指引改更正蓋過它的那條。
+        // 套用層並行到達時照現有規則（每個時間點一種說法），不在這裡擋。
+        const ov = story ? correctionOverride(db, old.id, work ?? null, nf.work ?? null) : null;
+        if (ov) {
+          const byRow = ov.by ? get('SELECT audience FROM facts WHERE id = ?', ov.by) : null;
+          const seenBy = byRow && (byRow.audience === 'public' || byRow.audience === audience);
+          throw new Error(`這筆更正的新事實在作品 ${nf.work} 會被較具體的更正蓋過，任何帶作品的查詢都看不到；`
+            + (seenBy ? `請改更正蓋過它的那條 ${ov.by}` : '請改更正在那部作品生效的那條（用 list_events 查這條事實的更正）'));
+        }
         data.fact = nf;
       } else {
         Object.assign(data, story ? { canon: canon ?? 'proposed' } : {});

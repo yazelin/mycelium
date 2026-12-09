@@ -76,3 +76,33 @@ test('C-1：套用層對明寫較窄作品的 supersede、remember.supersedes �
   assert.ok(warns.some((w) => /要等於舊事實的作品/.test(w)));
 });
 
+// ---- I-1：Store.correct 寫入前判斷新事實會不會在自己的範圍被蓋過 ----
+
+test('I-1（審查 q3 的 Xg2）：對勘誤後的新事實做續作範圍的更正，若續作已被較具體的更正蓋過就拒絕，指引改更正蓋過它的那條', () => {
+  const { s, 甲, W1, W2, W3 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  const xw2 = s.correct('s1', x, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '續作', audience: 'public' }).factId;
+  const xg = s.correct('s1', x, { fact: { objectText: '堂裡', canon: 'source' }, reason: '勘誤', audience: 'public' }).factId;
+  const n = s.oplog.readAll().length;
+  assert.throws(() => s.correct('s1', xg, { work: W2, fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' }),
+    new RegExp(`會被.*蓋過.*${xw2}`));
+  assert.throws(() => s.correct('s1', xg, { work: W3, fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' }), /會被.*蓋過/);
+  assert.equal(s.oplog.readAll().length, n);
+  // 照指引改更正 Xw2：續作、三部都看得到
+  s.correct('s1', xw2, { fact: { objectText: '巷裡', canon: 'source' }, reason: '再改', audience: 'public' });
+  assert.deepEqual([ask(s, W1, 't3'), ask(s, W2, 't3'), ask(s, W3, 't3')], [['堂裡'], ['巷裡'], ['巷裡']]);
+  // 不會被蓋過的照常可以（對 Xw2 的新事實再做三部範圍的更正）
+  assert.ok(s.correct('s1', xw2, { work: W3, fact: { objectText: '谷裡', canon: 'source' }, reason: '三部', audience: 'public' }).factId);
+  assert.deepEqual([ask(s, W2, 't3'), ask(s, W3, 't3')], [['巷裡'], ['谷裡']]);
+  s.close();
+});
+
+test('I-1：對被蓋過的事實做不分作品的更正（新事實不分作品）不做這項判斷', () => {
+  const { s, 甲, W1, W2 } = story();
+  const x = s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2', canon: 'source', work: W1, audience: 'public', author: 't' }).factId;
+  s.correct('s1', x, { work: W2, fact: { objectText: '村裡', canon: 'source' }, reason: '續作', audience: 'public' });
+  const xg = s.correct('s1', x, { fact: { objectText: '堂裡', canon: 'source' }, reason: '勘誤', audience: 'public' }).factId;
+  assert.ok(s.correct('s1', xg, { fact: { objectText: '巷裡', canon: 'source' }, reason: '再勘誤', audience: 'public' }).factId);
+  assert.deepEqual([ask(s, W1, 't3'), ask(s, W2, 't3')], [['巷裡'], ['村裡']]);
+  s.close();
+});
