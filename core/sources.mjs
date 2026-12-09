@@ -56,6 +56,10 @@ function occurrences(cps, len, hash) {
   return out;
 }
 
+// 第二輪 M1：建立 sourceRef 時去掉路徑裡的 . 片段（./a.md、設定/./a.md），存下來的 path 跟 check_sources 列出的檔名寫法一致。
+// 直接給的 sourceRef（Store、重播）含 . 片段一律拒絕，不在比對時才正規化：同一個檔只有一種寫法。
+const cleanPath = (p) => (typeof p === 'string' ? p.split('/').filter((seg) => seg !== '.').join('/') : p);
+
 export function makeSourceRef({ path: p, locator, fileText, quote, commit }) {
   const q = normalizeQuote(quote ?? '');
   if (q === '') throw new Error('引用的文字是空的（正規化後沒有任何字）');
@@ -67,7 +71,7 @@ export function makeSourceRef({ path: p, locator, fileText, quote, commit }) {
   // 同一段文字出現好幾次：前後文取行號那一處（沒有就取第一處）
   const want = lineOfLocator(locator);
   const at = hits.find((i) => lines[i] === want) ?? hits[0];
-  const ref = { path: p, locator, quote_len: len, quote_hash: hash, context_hash: contextOf(cps, at, len) };
+  const ref = { path: cleanPath(p), locator, quote_len: len, quote_hash: hash, context_hash: contextOf(cps, at, len) };
   if (commit != null) ref.commit = commit;
   checkSourceRef(ref);
   return ref;
@@ -82,6 +86,7 @@ export function checkSourceRef(ref) {
   if (ref.path.includes('\\') || ref.path.startsWith('/') || /^[A-Za-z]:/u.test(ref.path) || ref.path.split('/').some((s) => s === '..' || s === '')) {
     bad('的 path 要是 / 分隔的相對路徑，不能往上一層');
   }
+  if (ref.path.split('/').some((seg) => seg === '.')) bad('的 path 不能有 . 片段（makeSourceRef 會自動去掉）');
   if (typeof ref.locator !== 'string') bad('的 locator 要是字串');
   if (!Number.isInteger(ref.quote_len) || ref.quote_len < 1) bad('的 quote_len 要是正整數');
   if (typeof ref.quote_hash !== 'string' || !HASH_RE.test(ref.quote_hash)) bad('的 quote_hash 要是 sha256: 加 64 個小寫十六進位字元');

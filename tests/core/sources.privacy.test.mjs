@@ -171,3 +171,21 @@ test('I3：遇過看不懂的操作（黏著停用）後 checkSources、checkSou
   await stopsEverywhere(x, UnsupportedOpError);
   x.s.close();
 });
+
+// ---- M1：出處路徑的 . 片段（path-alias）----
+import { checkSourceRef, locate } from '../../core/sources.mjs';
+
+test('M1：makeSourceRef 去掉路徑裡的 . 片段，沒動的檔判 match；直接給含 . 片段的 sourceRef 拒絕', () => {
+  const r = makeSourceRef({ path: './a.md', locator: 'L1', fileText: '原文', quote: '原文' });
+  assert.equal(r.path, 'a.md');
+  assert.deepEqual(locate(r, (p) => (p === 'a.md' ? '原文' : null), () => ['a.md']), { state: 'match', path: 'a.md', line: 1 });
+  assert.equal(makeSourceRef({ path: '設定/./人物/./a.md', locator: 'L1', fileText: '原文', quote: '原文' }).path, '設定/人物/a.md');
+  for (const p of ['./a.md', '設定/./a.md', 'a.md/.', '.']) {
+    assert.throws(() => checkSourceRef({ ...r, path: p }), /\. 片段/, p);
+  }
+  assert.throws(() => makeSourceRef({ path: './', locator: 'L1', fileText: '原文', quote: '原文' }), /path/);
+  const x = leakyStory();
+  const 甲 = x.s.db.prepare('SELECT subject_id FROM facts WHERE id = ?').get(x.pub).subject_id;
+  assert.throws(() => x.s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: '城裡', canon: 'source', sourceRef: { ...r, path: './a.md' }, audience: 'public' }), /\. 片段/);
+  x.s.close();
+});
