@@ -15,6 +15,7 @@
 //   確認來源不合格：丟錯，重播略過並警告（等級不變、不產生衝突）。
 //   decide 的對象有生效的更正：擱置成 decide_on_corrected（against 是那筆更正事件）。
 //   decide 的對象已被退回、reject 的對象已定案（中間沒有 reopen）：擱置成 decide_reject（against 是先到的那筆操作）。
+//   reject 的對象取代或結束了別條事實（有生效的 end、supersede 事件以它為 by_fact）：丟錯，重播略過並警告（第二輪裁定 4）。
 // 處理函式不讀系統時間、亂數、檔案系統；verifyCommit 只給 Store 寫入前用，不在套用路徑上。
 import { execFileSync } from 'node:child_process';
 import { nul, V4_WHEN, RESOLVERS, addRelatedFacts } from './registry.mjs';
@@ -81,6 +82,11 @@ function decide(db, op) {
   return undefined;
 }
 
+// 第二輪（裁定 4）：這條事實帶來的生效取代、結束（事件的 by_fact 是它）。有的話不准退回：
+// 退回只讓它自己不生效，被它取代、結束的舊事實不會跟著還原。要作者先處理那些取代、結束。
+export const endsByFact = (db, factId) => db.prepare(`SELECT * FROM fact_events WHERE by_fact = ? AND status = 'active' AND kind IN ('end', 'supersede')
+  ORDER BY hlc, id`).all(nul(factId));
+
 function reject(db, op) {
   const d = op.data ?? {};
   const sp = storySpace(db, op, '退回（reject）');
@@ -88,6 +94,10 @@ function reject(db, op) {
   const t = targetOf(db, sp, d, '退回（reject）');
   if (t.why) return hold(db, op, ...t.why);
   const f = t.f;
+  const ends = endsByFact(db, f.id);
+  if (ends.length) {
+    throw new Error(`事實 ${f.id} 取代、結束了別條事實（事件 ${ends.map((e) => e.id).join('、')}），不能退回：退回不會還原被它取代、結束的事實`);
+  }
   if (f.canon === 'decided') {
     return hold(db, op, 'decide_reject', f.decision_op ?? null, `事實 ${f.id} 已經定案（操作 ${f.decision_op ?? '不明'}），中間沒有重開；這次退回擱置。改採後到者會先重開再退回`);
   }

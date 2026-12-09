@@ -370,3 +370,40 @@ test('commit 來源：「作者定」在同一段的別行也算；在別段不�
   assert.throws(() => s.decide('s1', other, conf, { repoDir: repo }), /作者定/);
   s.close();
 });
+
+// ---- 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回 ----
+test('Store：退回一條取代或結束了別條事實的事實被拒絕，列出看得到的事件與舊事實；看不到的用固定文字', () => {
+  const { s, 甲, f } = storyWithFact();
+  const g = s.supersede('s1', f, { at: 't3', objectText: '鄉下', audience: 'public', author: 't' }).factId;
+  assert.throws(() => s.reject('s1', g, cli), (e) => e.message.includes(f) && /取代、結束/.test(e.message) && !/看不到/.test(e.message));
+  // 私下的舊事實被公開的事實結束：不帶它的 id
+  const p = s.remember('s1', { subjectId: 甲, predicate: '欠', objectText: '債', validFrom: 't0', audience: 'person:p1', author: 't' }).factId;
+  const ender = s.remember('s1', { subjectId: 甲, predicate: '還清', objectText: '債', validFrom: 't2', audience: 'person:p1', author: 't' }).factId;
+  s.invalidate('s1', p, 't2', ender, 'person:p1');
+  const h = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'public', author: 't' }).factId;
+  const hid = s.remember('s1', { subjectId: 甲, predicate: '秘密', objectText: '無', validFrom: 't0', audience: 'person:p1', author: 't' }).factId;
+  s.invalidate('s1', hid, 't2', h, 'person:p1');
+  assert.throws(() => s.reject('s1', h, cli), (e) => !e.message.includes(hid) && /另有 1 筆看不到/.test(e.message));
+  assert.equal(s.oplog.readAll().filter((o) => o.type === 'reject').length, 0);
+  // 事件撤掉之後（例如這條新事實本身不帶任何取代）照常可以退回
+  s.reject('s1', s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '酒', validFrom: 't0', audience: 'public', author: 't' }).factId, cli);
+  s.close();
+});
+
+test('重播：同條件的 reject 略過並警告；重開＝重建（三向相同）', (t) => {
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const sup = mkOp('remember', { factId: 'fs', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '山上' }, validFrom: 't3', validFromGen: seedNode('t3'),
+    supersedes: ['f0'], supersedesGen: [F0.id], audience: 'public', canon: 'proposed' }, 20, { v: 4 });
+  const r = mkOp('reject', { factId: 'fs', factGen: sup.id, confirmation: cli }, 21, { v: 4 });
+  const d = assertThreeWay([...baseOps(), F0, sup, r]);
+  assert.deepEqual([fx(d, 'fs').status, fx(d, 'fs').decision_json], ['active', null]);
+  assert.deepEqual(d.conflicts, []);
+  assert.ok(warns.some((m) => m.includes('取代、結束')));
+  // 結束（invalidate 帶 by）也一樣
+  const fe = mkOp('remember', { factId: 'fe', subjectId: 'e1', predicate: '搬走', object: { kind: 'text', text: '城外' }, validFrom: 't4', validFromGen: seedNode('t4'), audience: 'public', canon: 'proposed' }, 20, { v: 4 });
+  const iv = mkOp('invalidate', { factId: 'f0', factGen: F0.id, at: 't4', atGen: seedNode('t4'), by: 'fe', byGen: fe.id }, 21, { v: 4 });
+  const r2 = mkOp('reject', { factId: 'fe', factGen: fe.id, confirmation: cli }, 22, { v: 4 });
+  const d2 = assertThreeWay([...baseOps(), F0, fe, iv, r2]);
+  assert.equal(fx(d2, 'fe').status, 'active');
+});

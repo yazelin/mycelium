@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkConfirmation, verifyCommit, activeCorrections } from './decide.mjs';
+import { checkConfirmation, verifyCommit, activeCorrections, endsByFact } from './decide.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
@@ -1072,6 +1072,16 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkConfirmation(confirmation, { via });
       if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回`);
       if (f.canon === 'decided') throw new Error(`事實 ${factId} 已經定案；要退回請先 reopen`);
+      // 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回。被結束的舊事實跟這條事實同一個可見範圍或公開才列 id，其餘只說數量。
+      const ends = endsByFact(db, f.id);
+      if (ends.length) {
+        const seen = (id) => { const o = get('SELECT audience FROM facts WHERE id = ?', id); return o && (o.audience === 'public' || o.audience === f.audience); };
+        const shown = ends.filter((e) => seen(e.fact_id));
+        const hidden = ends.length - shown.length;
+        throw new Error(`事實 ${factId} 取代、結束了別條事實，不能退回（退回不會還原被它取代、結束的事實）。請先處理這些取代、結束`
+          + (shown.length ? `：${shown.map((e) => `事件 ${e.id}（${e.kind === 'supersede' ? '取代' : '結束'}事實 ${e.fact_id}）`).join('、')}` : '')
+          + (hidden ? `${shown.length ? '；' : '：'}另有 ${hidden} 筆看不到的取代或結束` : ''));
+      }
       if (confirmation.channel === 'commit') verifyCommit({ repoDir, ref: confirmation.ref, sourceRefJson: f.source_ref_json });
       emit('reject', space, { factId, factGen: f.created_op, confirmation: confirmationOf(confirmation) }, { strict: true });
     },
