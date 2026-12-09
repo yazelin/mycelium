@@ -170,3 +170,24 @@ test('R4-M2 性質測試找到：被取代的事實往下第二層才是作品�
   assert.deepEqual([ask(s, W1, 't2'), ask(s, W1, 't5'), ask(s, W2, 't5'), ask(s, W2, 't9')], [['村裡'], ['海邊'], ['山上'], ['王城']]);
   s.close();
 });
+
+test('R4-M1：往下追時範圍在新事實作品鏈上最具體的優先；途中是撤回就不帶 id', () => {
+  const { s, 甲, W1, W2, W3 } = story();
+  const R = (text) => s.remember('s1', { subjectId: 甲, predicate: '住在', objectText: text, validFrom: 't2', canon: 'source', sourceRef: REF, work: W1, audience: 'public', author: 't' }).factId;
+  const C = (id, work, text) => s.correct('s1', id, { ...(work ? { work } : {}), fact: { objectText: text, canon: 'source', sourceRef: REF }, reason: '改', audience: 'public' }).factId;
+  const msgOf = (fn) => { try { fn(); } catch (e) { return e.message; } return ''; };
+  const y = R('城裡');
+  const y2 = C(y, W2, '村裡');
+  C(y2, W2, '堂裡');
+  const y3 = C(y2, W3, '巷裡');
+  const yg = C(y, null, '谷裡');
+  assert.match(msgOf(() => C(yg, W3, '山上')), new RegExp(`蓋過它的那條 ${y3}`));
+  const z = R('海邊');
+  const z2 = C(z, W2, '王城');
+  const ev = s.correct('s1', z2, { canon: 'source', reason: '撤回', audience: 'public' }).eventId;
+  const zg = C(z, null, '谷裡');
+  const m = msgOf(() => C(zg, W2, '山上'));
+  assert.match(m, /會被.*蓋過/);
+  assert.ok(!m.includes(z2) && !m.includes(ev), m);
+  s.close();
+});
