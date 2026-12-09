@@ -22,6 +22,8 @@ import { HANDLERS, expandSub } from './apply.mjs';
 import { REF_KINDS } from './refs.mjs';
 import { opVersion } from './registry.mjs';
 import { keyBetween, isOrdKey } from './ordkey.mjs';
+import { workMismatchWhy } from './canon.mjs';
+import { workChain } from './units.mjs';
 
 export const IMPORT_TYPES = ['insert_time_point', 'update_time_point', 'create_unit', 'update_unit', 'create_entity', 'add_alias',
   'log_episode', 'remember', 'supersede', 'correct', 'invalidate'];
@@ -36,6 +38,8 @@ const DECIDED = '匯入不能直接定案，請標 authorDecided';
 const NOT_OWN = '從 MCP 匯入只能取代、更正、失效同一份檔案裡新建的事實；既有的事實請用 supersede、correct、invalidate 工具（會檢查可見範圍），'
   + '或由作者在本機用命令列 mycelium import 匯入';
 
+// 取代的作品跟舊事實不同時的指引（跟 store.mjs 的 WORK_ADVICE 同一句）
+const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實';
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isCode = (v) => typeof v === 'string' && v.startsWith('@');
 const filled = (v) => v != null && v !== '';
@@ -203,23 +207,7 @@ export function importStory(store, space, text, { label, author = false } = {}) 
     }
     if (errors.length) throw lineErrors(errors);
 
-    // 2. 預設（MCP）只能改同一份檔案裡新建的事實
-    const made = new Set(subs.map((s) => {
-      const [hk, dk] = DEF[s.type] ?? [null, null];
-      const h = dk == null ? null : hk == null ? s.data : s.data[hk];
-      return isObj(h) ? h[dk] : undefined;
-    }).filter(filled));
-    if (!author) {
-      for (const s of subs) {
-        const d = s.data;
-        const targets = s.type === 'invalidate' ? [d.factId] : s.type === 'supersede' || s.type === 'correct' ? [d.oldFactId]
-          : s.type === 'remember' && Array.isArray(d.supersedes) ? d.supersedes : [];
-        if (targets.some((id) => !made.has(id))) errors.push({ line: s.line, message: NOT_OWN });
-      }
-      if (errors.length) throw lineErrors(errors);
-    }
-
-    // 3. 重複：帶出處的 remember，同一個可見範圍裡已有出處、主體、謂語、客體都相同的事實就略過，代號對應到既有的事實
+    // 2. 重複：帶出處的 remember，同一個可見範圍裡已有出處、主體、謂語、客體都相同的事實就略過，代號對應到既有的事實
     const remap = new Map();
     const kept = [];
     let skipped = 0;
@@ -241,16 +229,30 @@ export function importStory(store, space, text, { label, author = false } = {}) 
       }
       kept.push(s);
     }
+    // 3. 預設（MCP）只能改這一批真正新建的事實：只算建立事實的行（remember、帶 fact 的 supersede／correct），
+    //    而且在重複判斷之後算（略過的那行的代號已經對到既有事實，不算新建）。第二輪 M1、M2。
+    if (!author) {
+      const madeFacts = new Set(kept.map((s) => (s.type === 'remember' ? s.data.factId
+        : (s.type === 'supersede' || s.type === 'correct') && isObj(s.data.fact) ? s.data.fact.factId : null)).filter(filled));
+      for (const s of kept) {
+        const d = s.data;
+        const targets = s.type === 'invalidate' ? [d.factId] : s.type === 'supersede' || s.type === 'correct' ? [d.oldFactId]
+          : s.type === 'remember' && Array.isArray(d.supersedes) ? d.supersedes : [];
+        if (targets.some((id) => !madeFacts.has(id))) errors.push({ line: s.line, message: NOT_OWN });
+      }
+      if (errors.length) throw lineErrors(errors);
+    }
     let pendingDecide = parsed.decide.map((id) => remap.get(id) ?? id);
     pendingDecide = pendingDecide.filter((id) => db.prepare('SELECT canon FROM facts WHERE id = ?').get(id)?.canon !== 'decided');
     if (!kept.length) return { batchId: null, written: 0, skipped, pendingDecide };
 
+    const madeUnits = new Set(kept.filter((s) => s.type === 'create_unit').map((s) => s.data.unitId).filter(filled));
     // 4. 敘事單位的排序鍵：沒給就排在同一層最後（既有的單位＋檔案裡前面的單位）
     const last = new Map();
     const lastOf = (parent) => {
       if (!last.has(parent)) {
         let sibs = [];
-        if (parent === null || !made.has(parent)) {
+        if (parent === null || !madeUnits.has(parent)) {
           try { sibs = store.listUnits(space, { parent }); } catch { sibs = []; } // 上層不存在：交給 emitBatch 報錯
         }
         last.set(parent, sibs.length ? sibs[sibs.length - 1].ord : null);
@@ -277,7 +279,12 @@ export function importStory(store, space, text, { label, author = false } = {}) 
 
     // 6. 建立身分：依序模擬套用（跟 emitBatch 的試跑同一套處理函式、同一個批次 id），每筆取寫入當下看到的身分
     const batchId = ulid();
-    fillGens(store, sp, kept, batchId);
+    const bad = fillGens(store, sp, kept, batchId);
+    if (bad) {
+      let msg = bad.message;
+      for (const [code, id] of parsed.codes) msg = msg.split(id).join(code);
+      throw lineErrors([{ line: kept[bad.index].line, message: msg }]);
+    }
 
     try {
       store.emitBatch(space, kept.map(({ type, data }) => ({ type, data })), { label: label ?? '匯入', id: batchId });
@@ -294,6 +301,10 @@ export function importStory(store, space, text, { label, author = false } = {}) 
 
 // 依序模擬套用 subs（SAVEPOINT 內，最後一律回滾），每筆套用前補上 Store 單筆寫入會帶的建立身分欄位，
 // 以及取代、更正的新事實沿用的作品。某筆套用失敗就停（emitBatch 試跑會在同一筆或更前面報錯）。
+// 第二輪：套用前也做 Store 單筆寫入才做、套用層不做的檢查與沿用（看的是寫入當下的狀態，含同批前面的行）：
+//   remember.supersedes 沒給作品時沿用舊事實的作品，並檢查作品一致（store.mjs remember）；
+//   來源紀錄要在這個空間；correct 的新事實沿用舊事實的主詞、謂詞、客體、可見範圍，做變寬檢查與範圍檢查（store.mjs correct）。
+// 不通過回 { index, message }（呼叫端換成行號），通過回 null。
 function fillGens(store, sp, subs, batchId) {
   const db = store.db;
   const space = sp.id;
@@ -315,6 +326,58 @@ function fillGens(store, sp, subs, batchId) {
     set(f, 'validToGen', tp(f.validTo));
     set(f, 'sourceEpisodeGen', gen('episode', f.sourceEpisode));
     if (story) set(f, 'workGen', gen('unit', f.work));
+  };
+  const checkEp = (f) => {
+    if (!isObj(f) || !filled(f.sourceEpisode)) return;
+    const ok = typeof f.sourceEpisode === 'string' && db.prepare('SELECT 1 AS x FROM episodes WHERE id = ? AND space IS ?').get(f.sourceEpisode, space);
+    if (!ok) throw new LineError(`找不到來源紀錄，或它不在這個空間：${f.sourceEpisode}`);
+  };
+  // 根據的資訊範圍不能比要改的事實更私下（跟 store.mjs 的 checkWidthOf 同樣的規則與文字）
+  const checkWidth = (aud, old) => {
+    if (!old || typeof aud !== 'string' || aud === 'public' || aud === old.audience) return;
+    if (aud.startsWith('person:') && old.audience.startsWith('person:')) throw new LineError(`不能用另一人的私下資訊改動這條事實：${old.id}（${old.audience}）`);
+    throw new LineError(`不能用較私下的資訊改動較公開的事實：${old.id}（${old.audience}）`);
+  };
+  const check = ({ type, data: d }) => {
+    if (type === 'remember') {
+      checkEp(d);
+      if (story && Array.isArray(d.supersedes) && d.supersedes.length) {
+        const olds = d.supersedes.map(oldFact).filter(Boolean);
+        if (d.work == null) {
+          const ws = [...new Set(olds.map((o) => o.work ?? null))];
+          if (ws.length === 1 && filled(ws[0])) d.work = ws[0];
+        }
+        for (const o of olds) {
+          const ww = workMismatchWhy(o.work, d.work ?? null);
+          if (ww) throw new LineError(`${ww}：${WORK_ADVICE}`);
+        }
+      }
+    } else if (type === 'supersede') {
+      checkEp(d.fact);
+    } else if (type === 'correct') {
+      const old = oldFact(d.oldFactId);
+      checkWidth(d.audience, old);
+      if (story && old && filled(old.work) && d.work != null && !workChain(db, d.work).includes(old.work)) {
+        throw new LineError(`更正的範圍（作品 ${d.work}）要是舊事實的作品或以它為本的作品：不然新事實會出現在舊事實本來看不到的作品`);
+      }
+      const f = d.fact;
+      if (isObj(f) && old) {
+        const inherited = [...(f.subjectId == null ? ['subject'] : []), ...(f.predicate == null ? ['predicate'] : []), ...(f.object == null ? ['object'] : [])];
+        if (f.subjectId == null) {
+          f.subjectId = old.subject_id;
+          if (old.subject_kind != null && old.subject_kind !== 'entity') f.subjectKind = old.subject_kind;
+        }
+        f.predicate ??= old.predicate;
+        if (f.object == null && old.object_kind != null) {
+          f.object = old.object_kind === 'text' ? { kind: 'text', text: old.object_text } : { kind: old.object_kind, id: old.object_ref };
+        }
+        f.audience ??= old.audience;
+        if (old.audience !== 'public' && f.audience !== old.audience && inherited.length) {
+          throw new LineError(`新事實的可見範圍（${f.audience}）比要改的事實 ${old.id} 寬：新事實沿用了它的主詞、謂詞或受詞，可見範圍要跟它相同`);
+        }
+      }
+      checkEp(f);
+    }
   };
   const fill = ({ type, data: d }) => {
     switch (type) {
@@ -369,6 +432,12 @@ function fillGens(store, sp, subs, batchId) {
   db.exec('SAVEPOINT import_gens');
   try {
     for (let i = 0; i < subs.length; i++) {
+      try {
+        check(subs[i]);
+      } catch (e) {
+        if (!(e instanceof LineError)) throw e;
+        return { index: i, message: e.message };
+      }
       fill(subs[i]);
       const v = opVersion(subs[i].type, subs[i].data);
       try {
@@ -377,6 +446,7 @@ function fillGens(store, sp, subs, batchId) {
         break;
       }
     }
+    return null;
   } finally {
     db.exec('ROLLBACK TO import_gens');
     db.exec('RELEASE import_gens');
