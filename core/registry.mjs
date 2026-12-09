@@ -84,6 +84,8 @@ export function relatedFacts(db, op, against) {
   } else if (op.type === 'invalidate') {
     add(d.factId);
     add(d.by);
+  } else if (op.type === 'mark_doc_synced') {
+    add(d.factId);
   } else if (op.type === 'correct') {
     add(d.oldFactId);
     add(objFact(d.fact));

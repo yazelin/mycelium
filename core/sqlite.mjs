@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS aliases(
 -- created_op 是建立身分：讓這條事實生效的那筆 remember 的操作 id。
 -- created_sig 是那筆寫入的內容指紋（registry.mjs 的 contentSig）：同一個 id 再被寫入時用來判斷是不是同一筆內容。
 -- Task 8：canon 出處等級（空值是未分級）、work 作品範圍（空值是各作品共用）、corrected_by 不帶作品範圍的生效更正（事件 id，主線快取）、
--- source_ref_json 出處位置（原樣存；Task 9 驗證）。見 canon.mjs。
+-- source_ref_json 出處位置（Task 9 驗證形狀，見 sources.mjs）。見 canon.mjs。
+-- Task 9：doc_state 待修復紀錄：'pending' 是事實改了、文件還沒跟著改（docSync），mark_doc_synced 清空。
 CREATE TABLE IF NOT EXISTS facts(
   id TEXT PRIMARY KEY, space TEXT, subject_id TEXT, predicate TEXT,
   object_entity TEXT, object_text TEXT, object_fact TEXT,
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS facts(
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
   subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT,
   status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT, created_v INTEGER,
-  canon TEXT, work TEXT, corrected_by TEXT, source_ref_json TEXT);
+  canon TEXT, work TEXT, corrected_by TEXT, source_ref_json TEXT, doc_state TEXT);
 -- 事實的失效、取代、更正（Task 7b，設計 5.8）：一筆一列，facts.valid_to、superseded_by 是由這張表算出的主線快取。
 -- status：active 生效、ignored 照舊程式的語意沒有效果、held 被擱置。src：寫這筆事件的操作是 'v1'（舊格式）或 'v2'（版本 2 以上）。見 events.mjs。
 CREATE TABLE IF NOT EXISTS fact_events(

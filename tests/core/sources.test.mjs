@@ -146,3 +146,81 @@ test('source 等級沒有 sourceRef：Store 丟錯；重播同樣的操作被略
   assert.deepEqual([d.facts.find((x) => x.id === 'f1').valid_to, d.conflicts], [null, []]);
   assert.ok(warns.filter((w) => /sourceRef/.test(w)).length >= 4);
 });
+
+// ---- 待修復紀錄（docSync、doc_state、mark_doc_synced）----
+import { assertEveryArrival } from './helpers/threeway.mjs';
+import { opVersion } from '../../core/registry.mjs';
+
+test('docSync pending 出現在 listRepairs；markDocSynced 之後消失；三向相同', (t) => {
+  const { s, 甲 } = story();
+  const base = { subjectId: 甲, predicate: '住在', validFrom: 't2', audience: 'public', author: 't' };
+  const a = s.remember('s1', { ...base, objectText: '城裡', canon: 'proposed', docSync: 'pending' }).factId;
+  const b = s.remember('s1', { ...base, objectText: '村裡', canon: 'source', sourceRef: ref }).factId;
+  const p = s.remember('s1', { ...base, objectText: '谷裡', canon: 'proposed', docSync: 'pending', audience: 'person:p1' }).factId;
+  assert.equal(s.oplog.readAll().find((o) => o.data?.factId === a).data.docSync, 'pending');
+  assert.equal(opVersion('remember', { docSync: 'pending' }), 4);
+  assert.equal(opVersion('mark_doc_synced', { factId: 'x' }), 4);
+  assert.deepEqual(s.listRepairs('s1').map((f) => f.id).sort(), [a, p].sort());
+  assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }).map((f) => f.id), [a]);
+  // supersede、correct 的新事實也能帶 docSync
+  const c = s.supersede('s1', b, { at: 't5', objectText: '山上', canon: 'proposed', docSync: 'pending', audience: 'public', author: 't' }).factId;
+  const d = s.correct('s1', a, { fact: { objectText: '堂裡', canon: 'proposed', docSync: 'pending' }, reason: '改', audience: 'public' }).factId;
+  assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }).map((f) => f.id).sort(), [a, c, d].sort());
+  // 給錯的值、社交空間都拒絕
+  assert.throws(() => s.remember('s1', { ...base, objectText: '巷裡', docSync: 'done' }), /docSync/);
+  s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
+  const 乙 = s.upsertEntity('soc', { type: 'person', name: '乙某' }).entityId;
+  assert.throws(() => s.remember('soc', { subjectId: 乙, predicate: '住在', objectText: '城裡', audience: 'public', docSync: 'pending' }), /docSync/);
+  // markDocSynced：清掉待修復；有給 sourceRef 就更新出處
+  const n = s.oplog.readAll().length;
+  s.markDocSynced('s1', a);
+  const ref2 = makeSourceRef({ path: '設定/角色.md', locator: 'L1', fileText: '甲住在山上。', quote: '甲住在山上。' });
+  s.markDocSynced('s1', c, { sourceRef: ref2 });
+  assert.equal(s.oplog.readAll().length, n + 2);
+  assert.deepEqual(s.listRepairs('s1', { audiences: ['public'] }).map((f) => f.id), [d]);
+  assert.deepEqual(JSON.parse(s.db.prepare('SELECT source_ref_json FROM facts WHERE id = ?').get(c).source_ref_json), ref2);
+  assert.throws(() => s.markDocSynced('s1', d, { sourceRef: { ...ref2, quote_len: 0 } }), /sourceRef/);
+  assert.throws(() => s.markDocSynced('s1', 'f-沒有這條'), /找不到事實/);
+  assert.throws(() => s.markDocSynced('soc', a), /找不到事實|小說空間/);
+  // findBySource：出處的檔案與引用雜湊相同的生效事實
+  assert.deepEqual(s.findBySource('s1', ref.path, ref.quote_hash).map((f) => f.id), [b]);
+  assert.deepEqual(s.findBySource('s1', ref2.path, ref2.quote_hash).map((f) => f.id), [c]);
+  assert.deepEqual(s.findBySource('s1', ref.path, ref2.quote_hash), []);
+  s.close();
+
+  // 重播：版本 4 的 remember 帶 docSync、mark_doc_synced；三向相同
+  const warns = [];
+  t.mock.method(console, 'warn', (m) => warns.push(String(m)));
+  const fact = (id, extra) => ({ factId: id, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', validFrom: 't2', validFromGen: seedNode('t2'), ...extra });
+  const r1 = mkOp('remember', fact('f1', { canon: 'proposed', docSync: 'pending' }), 10, { v: 4 });
+  const r2 = mkOp('remember', fact('f2', { canon: 'proposed', docSync: 'pending' }), 11, { v: 4 });
+  const bad = mkOp('remember', fact('f3', { canon: 'proposed', docSync: 'yes' }), 12, { v: 4 });
+  const m1 = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1.id }, 20, { v: 4 });
+  const m2 = mkOp('mark_doc_synced', { factId: 'f2', factGen: 'op-Z-9999' }, 21, { v: 4 }); // 身分對不上：擱置
+  const m3 = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1.id, sourceRef: { ...ref, quote_len: 0 } }, 22, { v: 4 }); // 格式錯：略過
+  const dd = assertThreeWay([...baseOps(), r1, r2, bad, m1, m2, m3]);
+  const row = (id) => dd.facts.find((f) => f.id === id);
+  assert.deepEqual([row('f1').doc_state, row('f2').doc_state, row('f3'), row('f1').source_ref_json], [null, 'pending', undefined, null]);
+  assert.deepEqual(dd.conflicts.map((x) => [x.id, x.status]), [[m2.id, 'pending']]);
+  assert.ok(warns.some((w) => /docSync/.test(w)) && warns.some((w) => /sourceRef/.test(w)));
+});
+
+test('mark_doc_synced：兩台各自更新出處，依 hlc 後寫者為準；每種到達順序相同；事實被擱置時連鎖擱置', () => {
+  const fact = (id, extra) => ({ factId: id, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', validFrom: 't2', validFromGen: seedNode('t2'), ...extra });
+  const r1 = mkOp('remember', fact('f1', { canon: 'proposed', docSync: 'pending' }), 10, { v: 4 });
+  const refB = { ...ref, locator: 'L9' };
+  const a = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1.id, sourceRef: ref }, 20, { dev: 'A', v: 4 });
+  const b = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1.id, sourceRef: refB }, 21, { dev: 'B', v: 4 });
+  const { d } = assertEveryArrival([...baseOps(), r1], [a, b]);
+  assert.deepEqual(JSON.parse(d.facts.find((f) => f.id === 'f1').source_ref_json), refB);
+  // 只清待修復、不給出處的那筆在後：出處留著前一筆的
+  const c = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1.id }, 22, { dev: 'C', v: 4 });
+  const { d: d2 } = assertEveryArrival([...baseOps(), r1], [a, b, c]);
+  assert.deepEqual([d2.facts.find((f) => f.id === 'f1').doc_state, JSON.parse(d2.facts.find((f) => f.id === 'f1').source_ref_json)], [null, refB]);
+  // 事實的寫入被擱置（同 id 兩筆不同內容）：引用它的 mark_doc_synced 連鎖擱置
+  const r1b = mkOp('remember', fact('f1', { canon: 'proposed', object: { kind: 'text', text: '村裡' } }), 11, { dev: 'B', v: 4 });
+  const m = mkOp('mark_doc_synced', { factId: 'f1', factGen: r1b.id }, 30, { v: 4 });
+  const d3 = assertThreeWay([...baseOps(), r1, r1b, m]);
+  assert.deepEqual(d3.conflicts.map((x) => x.id).sort(), [r1b.id, m.id].sort());
+  assert.equal(d3.facts.find((f) => f.id === 'f1').doc_state, 'pending');
+});

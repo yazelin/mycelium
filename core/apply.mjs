@@ -33,7 +33,7 @@ import { unitHandlers, unitTimeProblem, hold, workChain } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
-import { checkCanon, checkSourceRef, needSourceRef, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
@@ -408,6 +408,7 @@ function factV2Check(db, sp, d, opts) {
   checkCanon(sp, d.canon);
   checkSourceRef(sp, d.sourceRef);
   needSourceRef(sp, d.canon, d.sourceRef); // Task 9
+  checkDocSync(sp, d.docSync);
 
   let why = checkRef(db, sp, subjectKind, d.subjectId, d.subjectGen, '主體', opts);
   if (obj && obj.kind !== 'text') {
@@ -449,12 +450,13 @@ function insertFactV2(db, sp, d, op, { obj, subjectKind }, { status = 'active', 
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by, created_v, canon, work, source_ref_json)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by, created_v, canon, work, source_ref_json, doc_state)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
       d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo),
-      status, nul(heldBy), Math.max(2, Number(op.v) || 2), nul(d.canon), nul(d.work), d.sourceRef == null ? null : JSON.stringify(d.sourceRef));
+      status, nul(heldBy), Math.max(2, Number(op.v) || 2), nul(d.canon), nul(d.work), d.sourceRef == null ? null : JSON.stringify(d.sourceRef),
+      d.docSync === 'pending' ? 'pending' : null);
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
 }
 
@@ -682,6 +684,24 @@ function invalidateV2(db, op, opts) {
   return undefined;
 }
 
+// ---- 待修復紀錄（Task 9）----
+// mark_doc_synced：文件已經跟著事實改好。清掉 doc_state；有給 sourceRef 就換成新的出處（文件改過，引用的位置也變了）。
+// 事實帶建立身分（factGen），用 refFact 核對：對不上、沒帶、它的寫入被擱置就擱置；從來不存在或在別的空間丟錯（略過）。
+// 兩台各自標記同一條：依 (hlc, dev, id) 排序重播，後寫的出處為準；不給 sourceRef 的那筆不動出處。
+function markDocSynced(db, op) {
+  const d = op.data ?? {};
+  const sp = db.prepare('SELECT * FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  if (!canonRulesOn(sp)) throw new Error('只有小說空間的事實有待修復紀錄（mark_doc_synced）');
+  if (typeof d.factId !== 'string' || d.factId === '') throw new Error(`mark_doc_synced 的 factId 要是非空字串：${JSON.stringify(d.factId)}`);
+  if (d.sourceRef != null) checkSourceRef(sp, d.sourceRef);
+  const t = refFact(db, sp, d.factId, d.factGen, '待修復的事實');
+  if (t.why) return hold(db, op, ...t.why);
+  db.prepare('UPDATE facts SET doc_state = NULL, source_ref_json = COALESCE(?, source_ref_json) WHERE id = ?')
+    .run(d.sourceRef == null ? null : JSON.stringify(d.sourceRef), t.f.id);
+  return undefined;
+}
+
 // ---- 合併 ----
 // 某個 from 的合併狀態重算：只有一筆 active 才生效；多個不同對象 → 全部 pending 且不指向任何人。
 function recomputeMerge(db, fromId) {
@@ -801,6 +821,7 @@ export const HANDLERS = {
   unmerge,
   resolve_merge: resolveMerge,
   resolve_conflict: resolveConflict,
+  mark_doc_synced: markDocSynced,
 };
 
 // corrected_target 的決議（Task 8 第二輪 C1；決議限制表）：keep_both 不適用。take_second 在 SAVEPOINT 裡把整筆操作重新套一次

@@ -91,6 +91,9 @@ function exercise() {
     sourceEpisode: ep }, work: w2, reason: '續作改寫', audience: 'public' });
   const f8 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '有', objectText: '刀' }).factId;
   call('correct', 'st', f8, { reason: '寫錯了', canon: 'derived', audience: 'public' });
+  // Task 9：待修復紀錄
+  const f9 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '住在', objectText: '城裡', docSync: 'pending' }).factId;
+  call('markDocSynced', 'st', f9, { sourceRef: REF });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);

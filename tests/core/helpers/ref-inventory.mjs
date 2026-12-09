@@ -175,7 +175,7 @@ export const INVENTORY = {
     // Task 8：小說空間一律帶 canon（缺省 proposed），一律寫版本 4；社交空間不能帶 v4Fields（Store 丟錯）
     v: { story: 4, social: 'refs' },
     v2Fields: ['subjectKind', 'object'],
-    v4Fields: ['canon', 'work', 'workGen', 'sourceRef'],
+    v4Fields: ['canon', 'work', 'workGen', 'sourceRef', 'docSync'],
     creates: { factId: '同 id 再寫：版本 2 一律擱置成 fact_clash；版本 1 內容相同視為同一筆、不同就擱置成 fact_clash。全文索引維持先到者' },
     refs: {
       subjectId: { to: 'entity｜unit', gen: 'subjectGen', check: '版本 2：實體要在這個空間，單位用 refUnit；版本 1 不核對', held: '單位：連鎖擱置成 fact_ref_held', gone: '同 id 另一次建立的單位：fact_ref_held',
@@ -197,7 +197,7 @@ export const INVENTORY = {
       work: { to: 'unit', gen: 'workGen', check: 'canon.mjs 的 workWhy：REF_KINDS.unit.check 核對建立身分；指到的不是作品、不存在、或在社交空間就丟錯', held: '連鎖擱置成 fact_ref_held',
         gone: '單位沒有刪除；同 id 另一次建立：fact_ref_held' },
     },
-    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'canon', 'sourceRef'],
+    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'canon', 'sourceRef', 'docSync'],
   },
   invalidate: {
     writers: ['invalidate'], tools: ['invalidate'],
@@ -239,6 +239,17 @@ export const INVENTORY = {
       work: { to: 'unit', gen: 'workGen', check: 'canon.mjs 的 workWhy', held: '連鎖擱置成 fact_ref_held', gone: '單位沒有刪除；同 id 另一次建立：fact_ref_held' },
     },
     plain: ['reason', 'audience', 'canon'],
+  },
+  // Task 9：文件已經跟著事實改好（清掉待修復、可換出處）。只用在小說空間；一律版本 4。
+  mark_doc_synced: {
+    writers: ['markDocSynced'], tools: [],
+    v: { story: 4 },
+    creates: {},
+    refs: {
+      factId: { to: 'fact', gen: 'factGen', check: 'refFact：核對建立身分、status = held 也擋', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間、社交空間：略過並警告' },
+    },
+    plain: ['sourceRef'],
   },
   merge: {
     writers: ['mergeEntities'], tools: ['merge_entities'],

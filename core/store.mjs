@@ -12,7 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
-import { checkCanon, checkSourceRef, needSourceRef, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
 
@@ -234,10 +234,10 @@ function checkChaptersKept(db, space, chapters) {
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict'];
+  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -570,14 +570,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     return { work, workGen: u.created_op };
   };
   // 小說空間：等級缺省 proposed；社交空間給等級、作品範圍、出處都丟錯（canon_rules 關閉）。回要寫進操作的欄位。
-  const canonArgs = (sp, { canon, work, sourceRef }) => {
+  const canonArgs = (sp, { canon, work, sourceRef, docSync }) => {
     const story = sp?.kind === 'story';
     if (!story && work != null) throw new Error(`社交空間沒有作品範圍（work），不能給：${JSON.stringify(work)}`);
     checkCanon(sp, canon);
     checkSourceRef(sp, sourceRef);
     needSourceRef(sp, canon ?? (story ? 'proposed' : null), sourceRef); // Task 9
+    checkDocSync(sp, docSync);
     if (!story) return {};
-    return { canon: canon ?? 'proposed', ...workArg(sp.id, work), ...(sourceRef != null ? { sourceRef } : {}) };
+    return { canon: canon ?? 'proposed', ...workArg(sp.id, work), ...(sourceRef != null ? { sourceRef } : {}), ...(docSync != null ? { docSync } : {}) };
   };
 
   const store = {
@@ -869,7 +870,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // Task 8：canon（小說空間缺省 proposed，社交空間不能給）、work（作品範圍：這個空間的作品）、sourceRef（出處位置）。
     // 小說空間的 remember 一律帶 canon，所以一律寫版本 4（舊程式遇到停下，不會丟掉等級與作品範圍）。
     remember(space, { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo,
-      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef }) {
+      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef, docSync }) {
       checkAudience(audience);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       if (object != null && [objectEntity, objectText, objectFact].some((v) => v != null)) {
@@ -889,7 +890,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         const ws = [...new Set(supersedes.map((id) => get('SELECT work FROM facts WHERE id = ? AND space = ?', id, space)?.work ?? null))];
         if (ws.length === 1 && ws[0] != null && ws[0] !== '') work = ws[0];
       }
-      const extra = canonArgs(sp, { canon, work, sourceRef });
+      const extra = canonArgs(sp, { canon, work, sourceRef, docSync });
       // 來源紀錄要在這個空間（所有空間都查；以前不查，facts 會留下指向不存在紀錄的值）
       const srcEp = filled(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space ?? null) : null;
       if (filled(sourceEpisode) && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
@@ -1025,13 +1026,38 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       emit('invalidate', space, data, { strict: true });
     },
 
+    // ---- 待修復紀錄（Task 9）----
+    // 文件已經跟著事實改好：清掉 doc_state，有給 sourceRef 就換成新的出處。只用在小說空間；事實要在這個空間。
+    markDocSynced(space, factId, { sourceRef } = {}) {
+      const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+      const f = get('SELECT * FROM facts WHERE id = ? AND space = ?', factId ?? null, space ?? null);
+      if (!f) throw new Error(`找不到事實：${factId}`);
+      if (sp?.kind !== 'story') throw new Error('只有小說空間的事實有待修復紀錄（mark_doc_synced）');
+      if (sourceRef != null) checkSourceRef(sp, sourceRef);
+      emit('mark_doc_synced', space, { factId, factGen: f.created_op, ...(sourceRef != null ? { sourceRef } : {}) }, { strict: true });
+    },
+    // 待修復的事實（doc_state = 'pending'、生效）。audiences 給了就只回看得到的（可見範圍逐字比對）。依 id 排序。
+    listRepairs(space, { audiences } = {}) {
+      const rows = db.prepare("SELECT * FROM facts WHERE space = ? AND doc_state = 'pending' AND status = 'active' ORDER BY id").all(space ?? null);
+      if (audiences == null) return rows;
+      if (!Array.isArray(audiences) || audiences.length === 0) throw new Error('audiences 要是非空陣列');
+      for (const a of audiences) checkAudience(a);
+      return rows.filter((r) => audiences.includes(r.audience));
+    },
+    // 出處的檔案與引用雜湊相同的生效事實（Task 12 匯入判重複用）。依 id 排序。
+    findBySource(space, path, quoteHash) {
+      return db.prepare(`SELECT * FROM facts WHERE space = ? AND status = 'active' AND source_ref_json IS NOT NULL
+        AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`)
+        .all(space ?? null, path ?? null, quoteHash ?? null);
+    },
+
     // 版本 2 的取代（Task 7b）：舊事實從 at 起由新事實取代。新事實沒給的主體、謂語沿用舊事實；其餘欄位同 remember
     // （客體擇一：objectEntity、objectText、objectFact、object；validTo、sourceEpisode、confidence、author）。
     // 寫入前拒絕：可見範圍較私下（同 remember 的 supersedes）、at 跟舊事實的開始相同（請用 correct）、at 不晚於舊事實的開始、
     // 舊事實已被取代（請改取代取代它的那條）、舊事實在 at 已經不成立、route 非空。操作帶舊事實的建立身分與 at 的節點（套用層核對）。
     // Task 8：小說空間的新事實帶 canon（缺省 proposed）與作品範圍（缺省沿用舊事實的作品），寫版本 4；社交空間給這些丟錯。
     supersede(space, oldFactId, { at, audience, predicate, subjectId, subject, objectEntity, objectText, objectFact, object,
-      validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef } = {}) {
+      validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef, docSync } = {}) {
       checkAudience(audience);
       if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
@@ -1093,7 +1119,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         const ww = workMismatchWhy(old.work, work); // 第五輪 C-1（主控裁定）：明寫的作品要等於舊事實的作品
         if (ww) throw new Error(`${ww}：${WORK_ADVICE}`);
       }
-      Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef }));
+      Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef, docSync }));
       const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };
       const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;
       if (node != null) data.atGen = node;
@@ -1139,7 +1165,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       let factId = null;
       if (f) {
         const { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo, sourceEpisode, confidence, author,
-          audience: fAud, canon: fCanon, work: fWork, sourceRef } = f;
+          audience: fAud, canon: fCanon, work: fWork, sourceRef, docSync } = f;
         if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
         const sub = subject != null ? refArgIn(space, subject, 'subject')
           : subjectId != null ? { kind: 'entity', id: subjectId } : { kind: old.subject_kind ?? 'entity', id: old.subject_id };
@@ -1189,7 +1215,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         if (story && (fWork ?? want) !== want) {
           throw new Error(`新事實的作品（${fWork}）要等於這次更正的範圍（${want ?? '不分作品'}）：不然某部作品會查到兩種說法，或設定整條消失`);
         }
-        Object.assign(nf, canonArgs(sp, { canon: fCanon, work: fWork ?? work ?? (story ? old.work ?? undefined : undefined), sourceRef }));
+        Object.assign(nf, canonArgs(sp, { canon: fCanon, work: fWork ?? work ?? (story ? old.work ?? undefined : undefined), sourceRef, docSync }));
         // 第五輪 I-1：新事實在它自己的作品查詢裡會被較具體的更正蓋過（任何帶作品的查詢都看不到）：拒絕，指引改更正蓋過它的那條。
         // 套用層並行到達時照現有規則（每個時間點一種說法），不在這裡擋。
         const ov = story ? correctionOverride(db, old.id, work ?? null, nf.work ?? null) : null;

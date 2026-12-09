@@ -41,6 +41,12 @@ export function checkSourceRef(spaceRow, ref) {
   if (!canonRulesOn(spaceRow)) throw new Error('社交空間的事實沒有出處位置（sourceRef），不能給');
   checkRefShape(ref);
 }
+// Task 9：待修復紀錄。docSync 只接受 'pending'（事實改了、文件還沒跟著改），只用在小說空間。
+export function checkDocSync(spaceRow, v) {
+  if (v === undefined || v === null) return;
+  if (!canonRulesOn(spaceRow)) throw new Error('社交空間的事實沒有待修復紀錄（docSync），不能給');
+  if (v !== 'pending') throw new Error(`docSync 只能是 'pending'：${JSON.stringify(v)}`);
+}
 // Task 9：等級是 source（原作明文）或 derived（從明文推算）的事實一定要帶出處位置。Store 與套用層（remember、supersede 與 correct 的新事實）共用。
 export function needSourceRef(spaceRow, canon, ref) {
   if (canonRulesOn(spaceRow) && (canon === 'source' || canon === 'derived') && ref == null) {
@@ -61,8 +67,10 @@ export function workWhy(db, sp, work, gen, what = '作品範圍') {
 }
 
 // 版本 4 的欄位登記（registry.mjs 的說明）：remember 直接帶；supersede、correct 的新事實（data.fact）帶了也算；correct 一律版本 4。
-V4_FIELDS.remember = ['canon', 'work', 'workGen', 'sourceRef'];
-const NEW_FACT_V4 = ['canon', 'work', 'workGen', 'sourceRef'];
+V4_FIELDS.remember = ['canon', 'work', 'workGen', 'sourceRef', 'docSync'];
+const NEW_FACT_V4 = ['canon', 'work', 'workGen', 'sourceRef', 'docSync'];
+// Task 9：mark_doc_synced 是小說空間才有的新操作，跟版本 4 一起（只懂到版本 3 的程式本來就看不懂這個類型）
+V4_WHEN.mark_doc_synced = () => true;
 V4_WHEN.supersede = (d) => !!(d?.fact && typeof d.fact === 'object' && NEW_FACT_V4.some((f) => d.fact[f] !== undefined));
 V4_WHEN.correct = () => true;
 

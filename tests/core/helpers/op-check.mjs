@@ -59,7 +59,7 @@ export function checkOp(op, kind, axis = 'chapter') {
 // 7b：supersede 的新事實（data.fact）是 remember 形狀的巢狀物件，盤點表的欄位核對看不到裡面。這裡逐項核對：
 // 欄位只能是版本 2 remember 的欄位（不能另給 validFrom、supersedes）；指向單位、時間點、事實、紀錄的引用一定帶身分。
 const SUP_FACT_FIELDS = new Set(['factId', 'subjectId', 'subjectKind', 'subjectGen', 'predicate', 'object', 'objectGen', 'validTo', 'validToGen',
-  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef']);
+  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef', 'docSync']);
 // Task 8：correct 的新事實（可省略）多了 validFrom（明給時；沒給沿用舊事實的開始），不能帶 supersedes。
 const COR_FACT_FIELDS = new Set([...SUP_FACT_FIELDS, 'validFrom', 'validFromGen']);
 function checkSupersedeFact(op, axis, fields = SUP_FACT_FIELDS) {
