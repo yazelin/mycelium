@@ -407,3 +407,12 @@ test('重播：同條件的 reject 略過並警告；重開＝重建（三向相
   const d2 = assertThreeWay([...baseOps(), F0, fe, iv, r2]);
   assert.equal(fx(d2, 'fe').status, 'active');
 });
+
+test('第二輪：取代事件沒有生效（ignored）時照常可以退回', () => {
+  const v1 = (factId, from, k) => mkOp('remember', { factId, subjectId: 'e1', predicate: '住在', objectText: factId, validFrom: from, audience: 'public', supersedes: ['f0'] }, k, { dev: 'B' });
+  const a = v1('fa', 't2', 20); const b = v1('fb', 't3', 21);
+  const r = mkOp('reject', { factId: 'fb', factGen: b.id, confirmation: cli }, 22, { v: 4 });
+  const d = assertThreeWay([...baseOps(), F0, a, b, r]);
+  assert.deepEqual(d.fact_events.filter((e) => e.by_fact === 'fb').map((e) => e.status), ['ignored']);
+  assert.equal(fx(d, 'fb').status, 'rejected');
+});
