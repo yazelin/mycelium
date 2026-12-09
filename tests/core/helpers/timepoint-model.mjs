@@ -49,7 +49,7 @@ export function declined(ops) {
   for (const r of ops) {
     if (r.type !== 'resolve_conflict' || r.data?.choice !== 'keep_first') continue;
     const x = byId.get(r.data.conflictId);
-    if (!x || ['create_space', 'resolve_conflict'].includes(x.type)) continue;
+    if (!x || x.type === 'resolve_conflict') continue; // 第四輪 I2 起 create_space 也能不採用（只撤清單）
     if ((x.space ?? null) === (r.space ?? null) && sortOps([r, x])[0] === x && x !== r) out.add(x.id);
   }
   return out;
@@ -292,12 +292,12 @@ function v1TimeHeld(st, op, retry, pointIds) {
 }
 
 // 把 n 移到 after 之後；回傳 'held' 或 undefined。
-function relocate(st, op, sp, n, after) {
+function relocate(st, op, sp, n, after, retry = false) {
   let parent = null;
   if (after != null) {
     const a = live(sp, after);
     if (!a) return hold(st, op, 'time_point_violation');
-    const ah = anchorHeld(st, op.space ?? null, after);
+    const ah = retry ? null : anchorHeld(st, op.space ?? null, after); // 第七輪 I1：改採後到者＝確認用目前的點
     if (ah) return hold(st, op, 'time_point_ref_held', ah);
     parent = a.node;
   }
@@ -322,7 +322,7 @@ function insert(st, op, retry) {
   const after = d.after ?? null;
   if (after === id) skip('排在自己之後');
   if (after != null) { // 錨點擱置要在「同內容視為同一筆」之前擋（第三輪 1）
-    const ah = anchorHeld(st, op.space ?? null, after);
+    const ah = retry ? null : anchorHeld(st, op.space ?? null, after); // 第七輪 I1：改採後到者＝確認用目前的點
     if (ah) return hold(st, op, 'time_point_ref_held', ah);
   }
   const cur = live(sp, id);
@@ -332,7 +332,7 @@ function insert(st, op, retry) {
       return finish(sp);
     }
     if (!retry) return hold(st, op, 'time_point_clash', cur.key[2]);
-    if (cur.afterId !== after && relocate(st, op, sp, cur, after) === 'held') return 'held';
+    if (cur.afterId !== after && relocate(st, op, sp, cur, after, retry) === 'held') return 'held';
     setLabel(st, live(sp, id), op, label);
     return finish(sp);
   }
@@ -351,7 +351,7 @@ function update(st, op, retry) {
   const sp = chapterSpace(st, op);
   const id = pid(d);
   if (typeof d.label !== 'string') skip('label 不合法');
-  const ah = anchorHeld(st, op.space ?? null, id); // 同 id 有被擱置的插入：連鎖擱置（第三輪 6）
+  const ah = retry ? null : anchorHeld(st, op.space ?? null, id); // 同 id 有被擱置的插入：連鎖擱置（第三輪 6）；第七輪 I1 改採後到者放行
   if (ah) return hold(st, op, 'time_point_ref_held', ah);
   const n = live(sp, id);
   if (!n) return hold(st, op, 'time_point_violation');
@@ -370,7 +370,7 @@ function move(st, op, retry) {
   if (!n) return hold(st, op, 'time_point_violation');
   // 寫的人看到的那次擺放，不算在目前這個位置的擺放裡：另一台動過它
   if (!retry && !n.names.has(d.fromNode)) return hold(st, op, 'time_point_moved', n.key[2]);
-  if (relocate(st, op, sp, n, after) === 'held') return 'held';
+  if (relocate(st, op, sp, n, after, retry) === 'held') return 'held';
   return finish(sp);
 }
 
@@ -388,7 +388,7 @@ function remove(st, op, retry) {
   return finish(sp);
 }
 
-function createSpace(st, op, retry) {
+function createSpace(st, op, retry, declineList = false) {
   const d = op.data ?? {};
   const space = op.space ?? null;
   const before = st.spaces.get(space);
@@ -398,7 +398,7 @@ function createSpace(st, op, retry) {
     Object.assign(sp, { name: d.name ?? null, kind: d.kind ?? null, axis: d.timeAxis ?? null });
     st.spaces.set(space, sp);
   }
-  if (d.chapters == null) return 'applied';
+  if (d.chapters == null || declineList) return 'applied';
   try {
     return applyList(st, op, d.chapters);
   } catch (e) {
@@ -487,7 +487,12 @@ export function apply(st, op) {
       // 被決定不採用：自己會被擱置就照原本的種類擱置；會生效就退回，改用通用種類擱置
       const saved = snapshot(st);
       r = run(st, op);
-      if (r !== 'held') { restore(st, saved); r = hold(st, op, 'declined'); }
+      if (r !== 'held') {
+        restore(st, saved);
+        // 第四輪 I2：create_space 不採用的只有清單，名稱、種類照寫、空間照樣存在（實作 applyDeclined 的 declineList）
+        if (op.type === 'create_space') createSpace(st, op, false, true);
+        r = hold(st, op, 'declined');
+      }
     } else r = run(st, op);
     if (r === 'held') return { result: 'held', kind: st.conflicts.get(op.id)?.kind };
     return { result: 'applied' };
