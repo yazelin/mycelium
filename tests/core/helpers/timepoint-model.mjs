@@ -108,8 +108,35 @@ function invertedBy(st, space, ids, pid) {
 }
 
 function hold(st, op, kind, against = null) {
-  if (!st.conflicts.has(op.id)) st.conflicts.set(op.id, { kind, status: 'pending', against, op, space: op.space ?? null });
+  if (!st.conflicts.has(op.id)) {
+    // 第五輪 I1（Task 11）：被擱置的整份清單登記清單裡現在不存在、或不在「跟現在順序一致的最長子序列」裡的點
+    const points = ['create_space', 'set_chapters'].includes(op.type) ? listHeldPoints(st, op) : [];
+    st.conflicts.set(op.id, { kind, status: 'pending', against, op, space: op.space ?? null, points });
+  }
   return 'held';
+}
+function listHeldPoints(st, op) {
+  const items = op.data?.chapters;
+  if (!Array.isArray(items)) return [];
+  let points;
+  try { ({ points } = normalize(items, op.v >= 2)); } catch { return []; }
+  const sp = st.spaces.get(op.space ?? null);
+  const cur = sp?.axis === 'chapter' ? order(sp) : [];
+  const ids = [...new Set(points.map((p) => p.id).filter((id) => typeof id === 'string' && id !== ''))];
+  // 最長遞增子序列：跟實作同一種 tails 演算法（平手時選同一條），只是逐個往後找位置、不用二分搜尋（模型不求快）。
+  const at = new Map(cur.map((id, i) => [id, i]));
+  const tails = [];
+  const prev = new Array(ids.length).fill(-1);
+  ids.forEach((id, i) => {
+    if (!at.has(id)) return;
+    let lo = 0;
+    while (lo < tails.length && at.get(ids[tails[lo]]) < at.get(id)) lo++;
+    prev[i] = lo > 0 ? tails[lo - 1] : -1;
+    tails[lo] = i;
+  });
+  const keep = new Set();
+  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) keep.add(ids[i]);
+  return ids.filter((id) => !keep.has(id));
 }
 
 function addNode(sp, op, idx, { id, label, labelHlc, parent, afterId }, via = 'list') {
@@ -253,8 +280,23 @@ function finish(sp) { sp.raw = order(sp); sp.inc = true; return 'applied'; }
 
 // 錨點 id 有一筆插入被擱置（還在待決定，或作者選了保留先到者）：依賴它的插入、移動跟著擱置（Task 7 前置）。
 // 回那筆衝突的 id（有好幾筆時取 id 最小的，跟實作的 ORDER BY id 一致）或 null。
-const anchorHeld = (st, space, id) => [...st.conflicts.entries()].filter(([, c]) => c.space === space && c.op.type === 'insert_time_point'
-  && c.op.data?.id === id && (c.status === 'pending' || c.resolution === 'keep_first')).map(([k]) => k).sort()[0] ?? null;
+// 第五輪 I1：同 id 的插入沒有時，再看被擱置清單登記的點（實作的 heldWrite 先查衝突列、再查 held_points）。
+const liveConflict = (c) => c.status === 'pending' || c.resolution === 'keep_first';
+const anchorHeld = (st, space, id) => ([...st.conflicts.entries()].filter(([, c]) => c.space === space && c.op.type === 'insert_time_point'
+  && c.op.data?.id === id && liveConflict(c)).map(([k]) => k).sort()[0]
+  ?? [...st.conflicts.entries()].filter(([, c]) => c.space === space && c.points?.includes(id) && liveConflict(c)).map(([k]) => k).sort()[0]) ?? null;
+// 第五輪 I2：版本 1 的時間引用，每個點先看有沒有擱置寫入，再看移除重插
+function v1TimeHeld(st, op, retry, pointIds) {
+  const sp = st.spaces.get(op.space ?? null);
+  for (const t of pointIds) {
+    if (sp?.axis === 'chapter' && !retry && t != null && t !== '') {
+      const h = anchorHeld(st, op.space ?? null, t);
+      if (h) return hold(st, op, 'time_point_ref_held', h);
+    }
+    if (reinsertHeld(st, op, retry, t)) return 'held';
+  }
+  return null;
+}
 
 // 把 n 移到 after 之後；回傳 'held' 或 undefined。
 function relocate(st, op, sp, n, after) {
@@ -386,7 +428,7 @@ function run(st, op, retry = false) {
       if (!(op.v >= 2)) {
         for (const t of [d.objectFact, ...(d.supersedes ?? [])]) { const c = heldFact(st, op.space ?? null, t); if (c) return hold(st, op, 'fact_ref_held', c); }
       }
-      if (!(op.v >= 2) && (reinsertHeld(st, op, retry, d.validFrom) || reinsertHeld(st, op, retry, d.validTo))) return 'held';
+      if (!(op.v >= 2) && v1TimeHeld(st, op, retry, [d.validFrom, d.validTo])) return 'held';
       if (!st.facts.has(d.factId)) st.facts.set(d.factId, { space: op.space ?? null, from: d.validFrom ?? null, to: d.validTo ?? null });
       // 被取代的舊事實：還沒有失效點的，失效點設成新事實的生效點
       for (const old of d.supersedes ?? []) {
@@ -400,7 +442,7 @@ function run(st, op, retry = false) {
       // 章節軸比先後要兩個點都在清單裡，不在就是資料有誤（整筆略過）。
       const f = st.facts.get(d.factId);
       if (!f) return 'applied';
-      if (!(op.v >= 2) && reinsertHeld(st, op, retry, d.at)) return 'held';
+      if (!(op.v >= 2) && v1TimeHeld(st, op, retry, [d.at])) return 'held';
       if (f.to != null && f.to !== '') {
         const sp = st.spaces.get(f.space);
         let a = f.to;
@@ -418,7 +460,7 @@ function run(st, op, retry = false) {
       return 'applied';
     }
     case 'log_episode':
-      if (!(op.v >= 2) && !st.episodes.has(d.episodeId) && reinsertHeld(st, op, retry, d.at)) return 'held';
+      if (!(op.v >= 2) && !st.episodes.has(d.episodeId) && v1TimeHeld(st, op, retry, [d.at])) return 'held';
       if (!st.episodes.has(d.episodeId)) st.episodes.set(d.episodeId, { space: op.space ?? null, at: d.at ?? null });
       return 'applied';
     case 'resolve_conflict': {
