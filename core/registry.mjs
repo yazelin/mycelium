@@ -44,6 +44,14 @@ export function opVersion(type, data) {
 // 衝突紀錄另外記下被擱置的操作原本要建立的對象（ref_kind、ref_id），有索引：查「這個 id 有沒有寫入沒生效」不必逐筆解析 held_json。
 export function holdOp(db, op, kind, against = null, detail = null) {
   const [refKind, refId] = HELD_TARGET[op.type]?.(op.data ?? {}) ?? [null, null];
+  const fresh = !db.prepare('SELECT 1 AS x FROM conflicts WHERE id = ?').get(op.id);
+  if (fresh) {
+    // 一筆操作會建立多個時間點（create_space、set_chapters 的清單）：每個都登記進 held_points（Task 11 第五輪 I1），
+    // 一列只放得下一組 ref_kind/ref_id，不夠涵蓋整份清單。要在寫入衝突前算：算的是被擱置當下的清單。
+    for (const id of HELD_POINTS[op.type]?.(db, op) ?? []) {
+      db.prepare('INSERT OR IGNORE INTO held_points(space, id, conflict) VALUES (?,?,?)').run(nul(op.space), id, op.id);
+    }
+  }
   db.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, resolution, hlc, ref_kind, ref_id, facts_json)
     VALUES (?,?,?,?,?,?,?,'pending',NULL,?,?,?,?)`)
     .run(op.id, nul(op.space), kind, op.id, JSON.stringify(op), nul(against), nul(detail), nul(op.hlc),
@@ -108,6 +116,10 @@ export const HELD_TARGET = {
   add_alias: (d) => ['alias', d.aliasId],
 };
 
+// 會建立多個時間點的操作類型：type → (db, op) => 時間點 id 的陣列（被擱置時登記進 held_points，heldWrite 查 time_point 時一併查）。
+// 由 timepoints.mjs 載入時填入（它要用清單的換算函式，直接 import 會循環）。
+export const HELD_POINTS = {};
+
 // 這個 id 的對象有沒有一筆寫入正被擱置（還在待決定），或已經被決定不採用（保留先到者）。有就回那筆衝突的 id，沒有回 null。
 // 改採後到者而生效的不算。any：不看狀態，只要有過被擱置的寫入就算（對象不存在時用來分辨「從來沒有」與「被擱置」）。
 // 成本：一次索引查找，跟衝突總數、同 id 已累積的衝突數、已解決的紀錄數都無關（tests 有量測腳本，見 7a 報告）。
@@ -119,7 +131,13 @@ export function heldWrite(db, space, kind, id, { any = false } = {}) {
   const live = any ? '' : "AND (status = 'pending' OR resolution = 'keep_first')";
   const sql = `SELECT id FROM conflicts WHERE ref_kind = ? AND ref_id = ? AND ${sp} ${live} ORDER BY id LIMIT 1`;
   const row = (space == null ? db.prepare(sql).get(kind, id) : db.prepare(sql).get(kind, id, space));
-  return row ? row.id : null;
+  if (row || kind !== 'time_point') return row ? row.id : null;
+  // 清單（create_space、set_chapters）裡的時間點：登記在 held_points（第五輪 I1）
+  const live2 = any ? '' : "AND (c.status = 'pending' OR c.resolution = 'keep_first')";
+  const sp2 = space == null ? 'h.space IS NULL' : 'h.space = ?';
+  const sql2 = `SELECT h.conflict AS id FROM held_points h JOIN conflicts c ON c.id = h.conflict WHERE ${sp2} AND h.id = ? ${live2} ORDER BY h.conflict LIMIT 1`;
+  const r2 = space == null ? db.prepare(sql2).get(id) : db.prepare(sql2).get(space, id);
+  return r2 ? r2.id : null;
 }
 
 // 一筆建立操作的內容指紋：空間、格式版本、data（鍵排序後）的雜湊。同一個 id 被寫入兩次時，用來分辨是不是同一筆內容。
