@@ -38,7 +38,7 @@ import { pointNode } from './timepoints.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
-function checkAudience(a) {
+export function checkAudience(a) {
   if (typeof a !== 'string' || !AUDIENCE_RE.test(a)) throw new Error(`未知的可見範圍：${a}`);
   return a;
 }

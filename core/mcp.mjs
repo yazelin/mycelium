@@ -297,6 +297,19 @@ export const TOOLS = [
 const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
 const fail = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
+// 第二輪 I2：照 inputSchema 驗頂層參數的型別（string、array 與它的 items 是 string）。沒給的不驗（必填另外檢查）；
+// 其他型別交給 Store 驗。只靠 JSON Schema 描述擋不住呼叫端傳錯型別。
+function checkArgTypes(schema, args) {
+  for (const [k, sch] of Object.entries(schema.properties ?? {})) {
+    const v = args[k];
+    if (v == null) continue;
+    if (sch.type === 'string' && typeof v !== 'string') throw new Error(`參數 ${k} 要是字串`);
+    if (sch.type === 'array' && (!Array.isArray(v) || (sch.items?.type === 'string' && v.some((x) => typeof x !== 'string')))) {
+      throw new Error(`參數 ${k} 要是${sch.items?.type === 'string' ? '字串' : ''}陣列`);
+    }
+  }
+}
+
 async function handle(store, msg) {
   const { id, method, params } = msg;
   const isNote = id === undefined || id === null;
@@ -316,6 +329,7 @@ async function handle(store, msg) {
         const miss = tool.inputSchema.required.filter((k) => args[k] == null);
         if (miss.length) throw new Error(`缺少必填參數：${miss.join('、')}`);
       }
+      checkArgTypes(tool.inputSchema, args);
       const result = await tool.run(store, args);
       return ok(id, { content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }] });
     } catch (e) {

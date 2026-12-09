@@ -108,3 +108,39 @@ test('I1：checkSources 不給 audiences 丟錯；作者入口 checkSourcesAsAut
   assert.ok(author.includes(x.secret) && author.includes(x.refFact));
   x.s.close();
 });
+
+// ---- I2：audiences 要是非空字串陣列、每個標籤合法，以集合完全相等比對；MCP 驗型別 ----
+test('I2：三個介面拒絕字串、空陣列、不合法的標籤；標籤以完全相等比對', () => {
+  const x = leakyStory();
+  const calls = {
+    listRepairs: (audiences) => x.s.listRepairs('s1', { audiences }),
+    findBySource: (audiences) => x.s.findBySource('s1', ref.path, ref.quote_hash, { audiences }),
+    checkSources: (audiences) => checkSources(x.s, 's1', { root: x.docs, audiences }),
+  };
+  for (const [name, call] of Object.entries(calls)) {
+    for (const bad of ['person:secretpublic', 'public', [], [1], [null], ['公開'], ['person:'], { 0: 'public', length: 1 }]) {
+      assert.throws(() => call(bad), /可見範圍|audiences/, `${name} 要拒絕 ${JSON.stringify(bad)}`);
+    }
+    // 合法但不相等的標籤：看不到 person:secret 的事實
+    const out = JSON.stringify(call(['person:secretpublic', 'person:secre']));
+    assert.ok(!out.includes(x.secret), `${name} 以完全相等比對`);
+  }
+  x.s.close();
+});
+
+test('I2：MCP check_sources、list_repairs 的 audiences 給字串回錯誤、不帶私下事實 id', async () => {
+  const x = leakyStory();
+  const replies = await mcp(x.s, [
+    ['check_sources', { space: 's1', root: x.docs, audiences: 'person:secretpublic' }],
+    ['list_repairs', { space: 's1', audiences: 'person:secretpublic' }],
+    ['check_sources', { space: 's1', root: x.docs, audiences: ['public', 3] }],
+    ['check_sources', { space: 's1', root: 7, audiences: ['public'] }],
+  ]);
+  for (const r of replies) {
+    assert.equal(r.isError, true, r.content[0].text);
+    assert.ok(!r.content[0].text.includes(x.secret));
+  }
+  assert.match(replies[0].content[0].text, /audiences/);
+  assert.match(replies[3].content[0].text, /root/);
+  x.s.close();
+});

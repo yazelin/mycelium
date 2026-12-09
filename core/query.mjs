@@ -6,6 +6,7 @@ import { nameKey } from './names.mjs';
 import { cmpTime, activeAt, rankOf } from './time.mjs';
 import { REF_KINDS } from './refs.mjs';
 import { toUnit, workOf, workChain } from './units.mjs';
+import { checkAudience } from './apply.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
 export { REF_KINDS };
@@ -628,17 +629,25 @@ function docFacts(store, isVisible, rows) {
   });
 }
 
+// 第二輪 I2：待修復紀錄與出處的三個讀取介面驗 audiences：非空陣列、每個都是合法的可見範圍標籤（字串），
+// 以集合完全相等比對。字串、空陣列、類陣列物件一律拒絕（不會被當成子字串比對）。
+function strictVisibility(store, audiences, who) {
+  if (!Array.isArray(audiences) || audiences.length === 0) throw new Error(`${who} 的 audiences 要是非空的可見範圍陣列`);
+  for (const a of audiences) checkAudience(a);
+  return visibility(store, audiences, who);
+}
+
 // 待修復的事實（doc_state = 'pending'），依 id 排序。audiences 必填。
 export function listRepairs(store, space, { audiences } = {}) {
   spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'listRepairs');
+  const isVisible = strictVisibility(store, audiences, 'listRepairs');
   return docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND doc_state = 'pending' ORDER BY id", space));
 }
 
 // 出處的檔案與引用雜湊相同的事實（Task 12 匯入判重複用），依 id 排序。audiences 必填。
 export function findBySource(store, space, file, quoteHash, { audiences } = {}) {
   spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'findBySource');
+  const isVisible = strictVisibility(store, audiences, 'findBySource');
   return docFacts(store, isVisible, all(store, `SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL
     AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`, space, file ?? null, quoteHash ?? null));
 }
@@ -646,7 +655,7 @@ export function findBySource(store, space, file, quoteHash, { audiences } = {}) 
 // 帶出處的事實（check_sources 用），依 id 排序，回 [{ id, sourceRef }]。audiences 必填，規則同 listRepairs。
 export function sourceFacts(store, space, { audiences } = {}) {
   spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'checkSources');
+  const isVisible = strictVisibility(store, audiences, 'checkSources');
   return docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL ORDER BY id', space))
     .map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
 }
