@@ -458,3 +458,13 @@ test('走關係：事實的客體是別的空間的實體，不會被帶出來',
   assert.ok(!JSON.stringify(rc).includes('鑰匙'));
   assert.ok(!rc.entities.some((e) => e.id === other)); // recall 的 entities 只含這個空間的實體
 });
+test('recall：相關紀錄的全文查詢，排名在前的 150 筆都不可見時，後面可見的那一筆仍帶得出來', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 150; i++) s.logEpisode(SP, { at: '2026-01-01', source: 'dm', audience: `person:${ids.城主}`, body: `河邊的舊倉庫 ${i}` });
+  // 可見那筆文字較長（bm25 排在後面），也不標人物（不會由「補上標記了這些人物的紀錄」那段帶出來）
+  const pubId = s.logEpisode(SP, { at: '2026-01-02', source: 'dm', audience: 'public', body: '河邊的舊倉庫，門口堆著好幾袋受潮的米與一輛沒有輪子的推車' });
+  const order = s.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ? ORDER BY rank`).all(SP, '"河邊的"').map((r) => r.ref_id);
+  assert.ok(order.indexOf(pubId) >= 100); // 前提：不過濾時它排在前 100 筆之後
+  const r = s.recall(SP, { text: '河邊的舊倉庫', audiences: ['public'] });
+  assert.deepEqual(r.episodes.map((e) => e.id), [pubId]);
+});

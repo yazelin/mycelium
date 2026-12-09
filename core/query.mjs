@@ -475,8 +475,9 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
   for (let i = 0; i + 3 <= cs.length; i++) grams.add(cs.slice(i, i + 3).join(''));
   if (grams.size) {
     const q = [...grams].slice(0, 60).map(quoteFts).join(' OR ');
-    const rows = all(store, `SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
-      ORDER BY rank LIMIT 100`, space, q);
+    // 不先用 LIMIT 截斷再過濾（同 search）：依排名逐列讀，先過可見範圍與時間，湊滿 5 筆就停。
+    const rows = store.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
+      ORDER BY rank`).iterate(space, q);
     for (const r of rows) {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
       if (ep && isVisible(ep) && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) episodes.push(ep);
