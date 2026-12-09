@@ -207,11 +207,11 @@ npx github:yazelin/mycelium sync
 
 - **每行**：`{ "type": <操作類型>, "data": <該操作的 data>, "authorDecided"?: true }`。空行與 `#` 開頭的行略過。類型只收：`insert_time_point`、`update_time_point`、`create_unit`、`update_unit`、`create_entity`、`add_alias`、`log_episode`、`remember`、`supersede`、`correct`、`invalidate`。
 - **區域代號**：`@` 開頭的字串。寫在該行自己建立的紀錄的 id（`entityId`、`unitId`、`factId`、`aliasId`、`episodeId`，`supersede`／`correct` 的 `fact.factId`）是定義，換成新的 id；寫在其他欄位是引用，要在前面的行定義過（同一行不算）。同一個代號只能定義一次。文字欄位（`name`、`summary`、`title`、`label`、`alias`、`body`、`predicate`、`objectText`、`reason`、`quote`、`locator`、`path`、`source`、`object.text`）裡的 `@` 照原樣保存。定義欄位省略時自動給新 id。
-- **匯入器補的欄位**：建立身分（名稱以 `Gen` 結尾的欄位）跟單筆寫入一樣由匯入器補，檔案裡不能給；小說空間的等級沒給是 `proposed`；取代、更正的新事實沒給作品時沿用舊事實的；敘事單位沒給排序鍵時排在同一層最後；主詞可以寫 `subject: { kind, id }`，客體可以寫 `objectText` 等舊欄位或 `object`，匯入器換成各空間寫入時的形狀。
+- **匯入器補的欄位**：建立身分（名稱以 `Gen` 結尾的欄位）跟單筆寫入一樣由匯入器補，檔案裡不能給；小說空間的等級沒給是 `proposed`；取代、更正的新事實沒給作品時沿用舊事實的；敘事單位沒給排序鍵時排在同一層最後；主詞可以寫 `subject: { kind, id }`，客體可以寫 `objectText` 等舊欄位或 `object`，匯入器換成各空間寫入時的形狀。`remember` 帶 `supersedes` 沒給作品時沿用舊事實的作品，並跟單筆寫入一樣檢查作品一致；`correct` 的新事實沒給的主詞、謂詞、客體、可見範圍沿用舊事實，沿用時可見範圍不能比舊事實寬，這次根據的 `audience` 也不能比舊事實私下。`sourceEpisode` 要是這個空間的紀錄（同一批前面建立的也可以）。
 - **不能直接定案**：`canon: "decided"` 被拒（`匯入不能直接定案，請標 authorDecided`）。作者定的事實標 `authorDecided: true`，照它的等級（`source` 或 `proposed`）寫入，回傳的 `pendingDecide` 列出這些事實，作者再用 `decide` 定案。
 - **重複匯入**：帶 `sourceRef` 的 `remember`，空間裡已有出處的 `path`、`quote_hash` 相同，而且主體、謂語、客體、可見範圍都相同的事實，這一行略過（`skipped` 加一），後面的行引用它的代號就對到既有的那條。只比同一個可見範圍的事實。全部略過時不寫批次，`batchId` 是 `null`。
 - **作品**：小說空間裡沒有任何作品、檔案裡也沒有時，最前面自動補一部（標題取空間名稱）。社交空間不補。
-- **既有的事實**：MCP 的 `import_story` 只能取代、更正、失效同一份檔案裡新建的事實（`remember` 的 `supersedes` 也一樣），既有的事實請用 `supersede`、`correct`、`invalidate` 工具，它們寫入前會檢查可見範圍與變寬；違反的那一行回固定文字，不帶 id。作者在本機用命令列 `import` 沒有這項限制。
+- **既有的事實**：MCP 的 `import_story` 只能取代、更正、失效這一批真正新建的事實（`remember` 的 `supersedes` 也一樣；只算 `remember` 與帶 `fact` 的 `supersede`、`correct` 建立的事實，重複而略過的那行對到的既有事實不算），既有的事實請用 `supersede`、`correct`、`invalidate` 工具，它們寫入前會檢查可見範圍與變寬；違反的那一行回固定文字，不帶 id。作者在本機用命令列 `import` 沒有這項限制。
 - **限制**：重複匯入只對帶出處的 `remember` 略過；時間點、敘事單位、人物、別名、紀錄、取代、更正、失效每次都照寫（同名時間點、重複取代會被拒絕，人物會多一筆），要重匯的檔案請只放事實，其餘用 Store 或工具先建好。一批超過 50 MB 或 999999 筆會被拒絕，請分卷匯入。
 
 從作者的 Markdown 設定轉成 JSONL 由 agent 負責，核心只收 JSONL。檢查清單（設計第七節）：
