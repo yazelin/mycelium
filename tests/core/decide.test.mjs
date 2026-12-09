@@ -72,7 +72,7 @@ test('Store：MCP 只收對話來源；缺確認來源拒絕；社交空間、�
   assert.throws(() => s.decide('s1', f, cli, { via: 'mcp' }), /對話/);
   assert.throws(() => s.decide('s1', f, undefined), /確認來源/);
   assert.throws(() => s.reject('s1', f, { ...conv, quote: '' }, { via: 'mcp' }), /原話|quote/);
-  assert.throws(() => s.decide('s1', 'f-沒有', conv), /找不到事實/);
+  assert.throws(() => s.decide('s1', 'f-沒有', conv), /找不到這條事實，或你沒有權限/);
   s.createSpace({ id: 'soc', name: '社交', kind: 'social', timeAxis: 'date' });
   const 乙 = s.upsertEntity('soc', { type: 'person', name: '乙某' }).entityId;
   const g = s.remember('soc', { subjectId: 乙, predicate: '住在', objectText: '城裡', audience: 'public' }).factId;
@@ -87,10 +87,10 @@ test('退回：status = rejected，查詢都不回傳；定案過的要先 reope
   const { s, 甲, f } = storyWithFact();
   const g = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'public', author: 't' }).factId;
   s.decide('s1', f, cli);
-  assert.throws(() => s.reject('s1', f, cli), /reopen/);
+  assert.throws(() => s.reject('s1', f, cli), /要退回請先由作者重開/);
   s.reject('s1', g, cli);
   assert.equal(row(s, g).status, 'rejected');
-  assert.throws(() => s.decide('s1', g, cli), /reopen/);
+  assert.throws(() => s.decide('s1', g, cli), /要定案請先由作者重開/);
   const e = s.getEntity('s1', 甲, { audiences: ['public'] });
   assert.ok(!JSON.stringify(e).includes(g) && !JSON.stringify(e).includes('"茶"'));
   s.close();
@@ -335,7 +335,7 @@ test('decide_on_corrected 的 take_second：撤下更正後重套定案又被擋
 
 test('Store：reopen 沒定案也沒退回的事實丟錯；listReview 的 audiences 錯誤由 listReview 自己報', () => {
   const { s, f } = storyWithFact();
-  assert.throws(() => s.reopen('s1', f), /不用重開/);
+  assert.throws(() => s.reopen('s1', f), (e) => e.message === '這條事實沒有定案也沒有被退回，不用重開');
   assert.throws(() => s.listReview('s1'), /listReview/);
   assert.throws(() => s.listReview('s1', { audiences: [] }), /listReview/);
   assert.equal(s.oplog.readAll().filter((o) => o.type === 'reopen').length, 0);
@@ -384,7 +384,7 @@ test('Store：退回一條取代或結束了別條事實的事實被拒絕，訊
   assert.throws(() => s.reject('s1', h, cli), (e) => e.message === BLOCKED(1));
   assert.equal(s.oplog.readAll().filter((o) => o.type === 'reject').length, 0);
   const ev = s.db.prepare('SELECT id FROM fact_events WHERE by_fact = ?').get(h).id;
-  assert.deepEqual(s.authorBlockers('s1', h), { ends: [{ eventId: ev, kind: 'end', oldFactId: hid, at: 't2' }], corrections: [] });
+  assert.deepEqual(s.authorBlockers('s1', h), { fact: { canon: 'proposed', status: 'active' }, ends: [{ eventId: ev, kind: 'end', oldFactId: hid, at: 't2' }], corrections: [] });
   // 沒有取代、結束的照常可以退回
   s.reject('s1', s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '酒', validFrom: 't0', audience: 'public', author: 't' }).factId, cli);
   s.close();
@@ -428,5 +428,35 @@ test('第二輪：取代事件沒有生效（ignored）時照常可以退回', (
   const st = storeWithOps([...baseOps(), F0, a, b]);
   assert.deepEqual(st.authorBlockers('s1', 'fb').ends, []);
   assert.equal(st.authorBlockers('s1', 'fa').ends.length, 1);
+  st.close();
+});
+
+// ---- 第五輪（審查 rev10b M1）：reject、decide 其餘被擋分支也一律固定文字、不帶 id ----
+const NOT_FOUND = '找不到這條事實，或你沒有權限';
+test('Store：已定案要退回、已退回要定案、重複退回、找不到、被擱置，訊息都固定、不帶 id；作者入口看得到狀態', (t) => {
+  const { s, 甲, f } = storyWithFact();
+  const g = s.remember('s1', { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: 't0', audience: 'public', author: 't' }).factId;
+  s.decide('s1', f, cli);
+  s.reject('s1', g, cli);
+  const cases = [
+    [() => s.reject('s1', f, cli), '這條事實已經定案，要退回請先由作者重開'],
+    [() => s.decide('s1', g, cli), '這條事實已經被退回，要定案請先由作者重開'],
+    [() => s.reject('s1', g, cli), '這條事實已經被退回'],
+    [() => s.decide('s1', 'f-沒有', cli), NOT_FOUND],
+    [() => s.reject('s1', 'f-沒有', cli), NOT_FOUND],
+    [() => s.reopen('s1', 'f-沒有'), NOT_FOUND],
+  ];
+  for (const [fn, msg] of cases) assert.throws(fn, (e) => e.message === msg, msg);
+  assert.deepEqual(s.authorBlockers('s1', f).fact, { canon: 'decided', status: 'active' });
+  assert.deepEqual(s.authorBlockers('s1', g).fact, { canon: 'proposed', status: 'rejected' });
+  s.close();
+  // 被擱置的事實（取代競爭的後到者）：跟找不到同一句
+  t.mock.method(console, 'warn', () => {});
+  const sp = (factId, at, k, dev) => mkOp('supersede', { oldFactId: 'f0', oldFactGen: F0.id, at, atGen: seedNode(at), route: null,
+    fact: { factId, subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: factId }, audience: 'public', canon: 'proposed' } }, k, { dev, v: 4 });
+  const st = storeWithOps([...baseOps(), F0, sp('ga', 't2', 20, 'A'), sp('gb', 't4', 21, 'B')]);
+  assert.equal(st.db.prepare('SELECT status FROM facts WHERE id = ?').get('gb').status, 'held');
+  for (const fn of [() => st.decide('s1', 'gb', cli), () => st.reject('s1', 'gb', cli)]) assert.throws(fn, (e) => e.message === NOT_FOUND);
+  assert.equal(st.authorBlockers('s1', 'gb').fact.status, 'held');
   st.close();
 });

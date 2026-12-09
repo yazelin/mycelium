@@ -515,3 +515,37 @@ test('MCP reject：取代了別條事實的事實被擋，訊息固定、不帶�
   assert.ok(!res.result.content[0].text.includes(f));
   st.close();
 });
+
+// ---- Task 10 第五輪：MCP decide、reject 被擋的每一種情況，整份輸出都不含目標 id ----
+test('MCP decide、reject 被擋：已定案、已退回、重複退回、找不到，整份輸出不含任何事實 id', async () => {
+  const r = mkTmp('mcp-');
+  const st = openStore({ dbPath: path.join(r, 'm.db'), opsDir: path.join(r, 'ops') });
+  st.createSpace({ id: 'demo', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['一', '二'] });
+  const a = st.upsertEntity('demo', { type: 'person', name: '甲某' }).entityId;
+  const f = st.remember('demo', { subjectId: a, predicate: '住在', objectText: '城裡', validFrom: '一', audience: 'public', author: 't' }).factId;
+  const g = st.remember('demo', { subjectId: a, predicate: '喜歡', objectText: '茶', validFrom: '一', audience: 'public', author: 't' }).factId;
+  const cli = { channel: 'cli', ref: 'tty:x', by: '作者', at: 'd' };
+  st.decide('demo', f, cli);
+  st.reject('demo', g, cli);
+  const conv = { channel: 'conversation', ref: 'conv-01', by: '作者', at: '2026-12-08', quote: '就這樣' };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let buf = '';
+  output.on('data', (d) => { buf += d; });
+  const done = runMcp(st, { input, output });
+  for (const l of [
+    call(1, 'reject', { space: 'demo', factId: f, confirmation: conv }),
+    call(2, 'decide', { space: 'demo', factId: g, confirmation: conv }),
+    call(3, 'reject', { space: 'demo', factId: g, confirmation: conv }),
+    call(4, 'decide', { space: 'demo', factId: 'f-不存在的事實', confirmation: conv }),
+  ]) input.write(JSON.stringify(l) + '\n');
+  input.end();
+  await done;
+  const res = buf.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(res.length, 4);
+  assert.ok(res.every((x) => x.result.isError === true));
+  for (const id of [f, g, 'f-不存在的事實']) assert.ok(!buf.includes(id), `輸出含 ${id}`);
+  assert.deepEqual(res.map((x) => x.result.content[0].text.replace(/^錯誤：/, '')), ['這條事實已經定案，要退回請先由作者重開',
+    '這條事實已經被退回，要定案請先由作者重開', '這條事實已經被退回', '找不到這條事實，或你沒有權限']);
+  st.close();
+});

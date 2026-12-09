@@ -24,7 +24,7 @@ const USAGE = `用法：mycelium <指令> [選項]
                                                                           <state>\t<factId>\t<path>:<line>（state 是 match、moved、rewritten、
                                                                           missing），有任何一筆不是 match 就以狀態碼 1 結束
   decide --space <id> --fact <事實 id>                                    定案一條事實：印出事實內容，輸入 yes 才寫入（要互動式終端機）
-  review --space <id> --blocked <事實 id>                                 作者看這條事實為什麼不能退回或定案：每筆一行
+  review --space <id> --blocked <事實 id>                                 作者看這條事實為什麼不能退回或定案：第一行 fact\t<等級>\t<狀態>，其後每筆一行
                                                                           <supersede|end>\t<事件>\t<被取代、結束的事實>\t<時間點>（擋住退回）、
                                                                           correct\t<事件>\t<新事實或 ->\t<作品或 ->（擋住定案）；不分可見範圍
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
@@ -128,8 +128,8 @@ async function main() {
       // 作者本機的入口（第三輪 C1）：Store 的 reject、decide 被擋時只回固定文字，細節在這裡看。不接 MCP。
       const id = need('space', '--space');
       const factId = need('blocked', '--blocked');
-      const { ends, corrections } = store.authorBlockers(id, factId);
-      process.stdout.write(ends.map((e) => `${e.kind}\t${e.eventId}\t${e.oldFactId}\t${e.at ?? '-'}\n`).join('')
+      const { fact, ends, corrections } = store.authorBlockers(id, factId);
+      process.stdout.write(`fact\t${fact.canon ?? '-'}\t${fact.status}\n` + ends.map((e) => `${e.kind}\t${e.eventId}\t${e.oldFactId}\t${e.at ?? '-'}\n`).join('')
         + corrections.map((c) => `correct\t${c.eventId}\t${c.newFactId ?? '-'}\t${c.work ?? '-'}\n`).join(''));
     } else if (cmd === 'mcp') {
       await runMcp(store);

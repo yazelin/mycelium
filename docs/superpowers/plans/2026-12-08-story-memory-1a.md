@@ -933,6 +933,8 @@ test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束�
    - C1：Store 與 MCP 的 `reject` 被擋時只回固定文字「這條事實取代或結束了 n 筆事實，不能退回；請由作者在命令列查看細節」，`decide` 遇到更正回「這條事實已經被更正，不能定案；請由作者在命令列查看細節」，都不帶任何 id（取代第 10 點「列出看得到的 id」）。細節走作者入口 `authorBlockers(space, factId)`（Store 受保護的只讀入口）與命令列 `mycelium review --space <id> --blocked <事實 id>`，不接 MCP。
    - C2：`cleanFact` 的 `superseded_by`、`object_fact`，`docFacts` 的 `corrected_by`，`listEvents` 的 `byFact` 與對象事實，改成目標整筆看得到（`wholeSeen`：生效、可見範圍、客體引用鏈逐層看得到）才帶 id。`listReview`、`listRepairs`、`findBySource`、`listEvents` 都適用。
    - I1：`REPLAY_REV` 升到 21（第二輪的 reject 規則改了重播語意，第一輪允許的退回要略過）。`tests/core/decide.upgrade.test.mjs` 直接造 replay_rev 20 的庫，確認升級重開＝全新重建。第 10 點「`REPLAY_REV` 不升」照此改。
+   - 第四輪：`listConflicts` 給非作者的相關事實（`factSeen`）也照客體引用鏈過濾：有資料列時逐層核對，被擱置的寫入核對客體事實整筆看得到；相關事實自己的 status 不看（衝突的對象常是被擱置的事實）。
+   - 第五輪（審查 rev10b M1）：`decide`、`reject`、`reopen` 其他被擋分支也一律固定文字、不帶 id：「這條事實已經定案，要退回請先由作者重開」「這條事實已經被退回，要定案請先由作者重開」「這條事實已經被退回」「這條事實沒有定案也沒有被退回，不用重開」；不存在、在別的空間、被擱置都回「找不到這條事實，或你沒有權限」。`authorBlockers` 多回 `fact: { canon, status }`，命令列 `review --blocked` 第一行印出。
 
 
 **Files:**

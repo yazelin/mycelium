@@ -233,6 +233,8 @@ function checkChaptersKept(db, space, chapters) {
 }
 
 // Task 10：確認來源只留五個已知欄位（多的欄位不寫進操作紀錄）。
+// 第五輪：定案、退回、重開找不到對象（不存在、在別的空間、被擱置）時的固定文字。不存在與看不到用同一句。
+const NOT_FOUND_FACT = '找不到這條事實，或你沒有權限';
 const CONFIRMATION_KEYS = ['channel', 'ref', 'by', 'at', 'quote'];
 const confirmationOf = (c) => Object.fromEntries(CONFIRMATION_KEYS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]]));
 
@@ -391,8 +393,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     if (!sp) throw new Error(`找不到空間：${space}`);
     if (sp.kind !== 'story') throw new Error(`只有小說空間的事實能${what}`);
     const f = get('SELECT * FROM facts WHERE id = ? AND space = ?', factId ?? null, space);
-    if (!f) throw new Error(`找不到事實：${factId}`);
-    if (f.status != null && f.status !== 'active' && f.status !== 'rejected') throw new Error(`事實 ${factId} 目前沒有生效（${f.status}），不能${what}`);
+    // 第五輪（審查 rev10b M1）：不存在、在別的空間、被擱置都回同一句固定文字，不帶 id；細節走作者入口 authorBlockers
+    if (!f || (f.status != null && f.status !== 'active' && f.status !== 'rejected')) throw new Error(NOT_FOUND_FACT);
     return f;
   };
   const all_ = (sql, ...p) => db.prepare(sql).all(...p);
@@ -1061,7 +1063,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     decide(space, factId, confirmation, { via = 'api', repoDir } = {}) {
       const f = decisionTarget(space, factId, '定案');
       checkConfirmation(confirmation, { via });
-      if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回；要定案請先 reopen`);
+      if (f.status === 'rejected') throw new Error('這條事實已經被退回，要定案請先由作者重開');
       const cor = activeCorrections(db, f.id)[0];
       // 第三輪 C1：不帶更正事件與新事實的 id（呼叫者不一定看得到）；細節用命令列 review --blocked
       if (cor) throw new Error('這條事實已經被更正，不能定案；請由作者在命令列查看細節');
@@ -1071,8 +1073,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     reject(space, factId, confirmation, { via = 'api', repoDir } = {}) {
       const f = decisionTarget(space, factId, '退回');
       checkConfirmation(confirmation, { via });
-      if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回`);
-      if (f.canon === 'decided') throw new Error(`事實 ${factId} 已經定案；要退回請先 reopen`);
+      if (f.status === 'rejected') throw new Error('這條事實已經被退回');
+      if (f.canon === 'decided') throw new Error('這條事實已經定案，要退回請先由作者重開');
       // 第二輪（裁定 4）：取代或結束了別條事實的事實不准退回。第三輪 C1：reject 沒有呼叫者的可見範圍，
       // 訊息一律固定文字、不帶任何 id（不能從目標事實推定權限）；作者看細節用命令列 review --blocked（authorBlockers）。
       const ends = endsByFact(db, f.id);
@@ -1083,7 +1085,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // 重開：只給作者本機用（MCP 不開放）。沒有定案也沒有退回的事實不用重開。
     reopen(space, factId) {
       const f = decisionTarget(space, factId, '重開');
-      if (f.canon !== 'decided' && f.status !== 'rejected') throw new Error(`事實 ${factId} 沒有定案也沒有被退回，不用重開`);
+      if (f.canon !== 'decided' && f.status !== 'rejected') throw new Error('這條事實沒有定案也沒有被退回，不用重開');
       emit('reopen', space, { factId, factGen: f.created_op }, { strict: true });
     },
 

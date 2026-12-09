@@ -151,6 +151,6 @@ test('review --blocked 列出這條事實帶來的取代、結束與對它的更
   s.close();
   const r = run(root, 'review', '--space', 'demo', '--blocked', g);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, `supersede\t${ev}\t${f}\tt2\n`);
+  assert.equal(r.stdout, `fact\tproposed\tactive\nsupersede\t${ev}\t${f}\tt2\n`);
   assert.equal(run(root, 'review', '--space', 'demo').status, 1);
 });
