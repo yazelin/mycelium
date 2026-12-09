@@ -1,0 +1,45 @@
+# 示範故事：甲、乙、丙、丁（虛構，測試與文件用）
+# 時間點 t0 到 t10
+{"type":"insert_time_point","data":{"id":"t0","label":"序","after":null}}
+{"type":"insert_time_point","data":{"id":"t1","label":"t1","after":"t0"}}
+{"type":"insert_time_point","data":{"id":"t2","label":"t2","after":"t1"}}
+{"type":"insert_time_point","data":{"id":"t3","label":"t3","after":"t2"}}
+{"type":"insert_time_point","data":{"id":"t4","label":"t4","after":"t3"}}
+{"type":"insert_time_point","data":{"id":"t5","label":"t5","after":"t4"}}
+{"type":"insert_time_point","data":{"id":"t6","label":"t6","after":"t5"}}
+{"type":"insert_time_point","data":{"id":"t7","label":"t7","after":"t6"}}
+{"type":"insert_time_point","data":{"id":"t8","label":"t8","after":"t7"}}
+{"type":"insert_time_point","data":{"id":"t9","label":"t9","after":"t8"}}
+{"type":"insert_time_point","data":{"id":"t10","label":"t10","after":"t9"}}
+{"type":"update_time_point","data":{"id":"t10","label":"終"}}
+
+# 作品與兩章
+{"type":"create_unit","data":{"unitId":"@作品","kind":"work","title":"甲乙丙丁"}}
+{"type":"create_unit","data":{"unitId":"@第一章","parent":"@作品","kind":"chapter","title":"第一章 城裡","timeFrom":"t0","timeTo":"t4"}}
+{"type":"create_unit","data":{"unitId":"@第二章","parent":"@作品","kind":"chapter","title":"第二章 山上","timeFrom":"t5","timeTo":"t10"}}
+{"type":"update_unit","data":{"unitId":"@第二章","field":"status","value":"草稿"}}
+
+# 人物
+{"type":"create_entity","data":{"entityId":"@甲","type":"person","name":"甲"}}
+{"type":"create_entity","data":{"entityId":"@乙","type":"person","name":"乙"}}
+{"type":"create_entity","data":{"entityId":"@丙","type":"person","name":"丙"}}
+{"type":"create_entity","data":{"entityId":"@丁","type":"person","name":"丁"}}
+{"type":"add_alias","data":{"aliasId":"@阿甲","entityId":"@甲","alias":"阿甲","audience":"public"}}
+{"type":"log_episode","data":{"episodeId":"@p1","at":"t1","source":"設定/人物.md","audience":"public","body":"甲搬進城裡，開了一間打鐵鋪。","entityIds":["@甲"]}}
+
+# 事實（兩條帶出處，一條標作者定）
+{"type":"remember","data":{"factId":"@f1","subjectId":"@甲","predicate":"住在","objectText":"城裡","validFrom":"t1","audience":"public","author":"匯入","canon":"source","sourceRef":{"path":"設定/人物.md","locator":"L2","quote_len":5,"quote_hash":"sha256:027e9159d0c096c11e67a830c45810d73943f4f7a4dd99d248367b61ed090188","context_hash":"sha256:99e41474a4836c6b40e4efc07e878defff9b188abc284493e0f24785a39ac271"},"sourceEpisode":"@p1"}}
+{"type":"remember","data":{"factId":"@f2","subjectId":"@甲","predicate":"職業","objectText":"鐵匠","validFrom":"t0","audience":"public","author":"匯入","canon":"source","sourceRef":{"path":"設定/人物.md","locator":"L2","quote_len":4,"quote_hash":"sha256:5b4500df46770d20fba10bd7a9ead1120237987016ed9b7a67bc239fef04413f","context_hash":"sha256:f8ff8980059239b87dd70dbb89efca2274e6decb67133e2dc3b6afb39a8b45a4"}},"authorDecided":true}
+{"type":"remember","data":{"factId":"@f3","subjectId":"@乙","predicate":"住在","objectText":"山上","validFrom":"t0","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f4","subjectId":"@丙","predicate":"擁有","objectText":"一把舊劍","validFrom":"t2","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f5","subjectId":"@丁","predicate":"知道","object":{"kind":"fact","id":"@f4"},"validFrom":"t3","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f6","subjectId":"@乙","predicate":"鄰居是","objectEntity":"@丙","validFrom":"t0","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f7","subjectId":"@丙","predicate":"年紀","objectText":"二十","validFrom":"t0","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f8","subject":{"kind":"unit","id":"@第一章"},"predicate":"揭露","object":{"kind":"fact","id":"@f4"},"audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f9","subjectId":"@丁","predicate":"收到","objectText":"@甲的信","validFrom":"t4","audience":"public","author":"匯入"}}
+{"type":"remember","data":{"factId":"@f10","subjectId":"@甲","predicate":"喜歡","objectText":"茶","validFrom":"t3","audience":"public","author":"匯入"}}
+
+# 世界改變、設定更正、失效
+{"type":"supersede","data":{"oldFactId":"@f1","at":"t6","fact":{"factId":"@f11","subjectId":"@甲","predicate":"住在","objectText":"山上","audience":"public","author":"匯入"}}}
+{"type":"correct","data":{"oldFactId":"@f7","reason":"設定改成十九歲","audience":"public","fact":{"factId":"@f12","subjectId":"@丙","predicate":"年紀","objectText":"十九","audience":"public","author":"匯入"}}}
+{"type":"invalidate","data":{"factId":"@f10","at":"t8"}}

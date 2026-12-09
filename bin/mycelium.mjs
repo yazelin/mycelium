@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 菌絲體命令列：init、mcp、export、sync、rebuild。
+// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide、review、import。
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -8,6 +8,9 @@ import { openStore, isValidOp } from '../core/store.mjs';
 import { sync, rebuild } from '../core/sync.mjs';
 import { compareOps } from '../core/apply.mjs';
 import { runMcp } from '../core/mcp.mjs';
+import { checkSourcesAsAuthor } from '../core/sources.mjs';
+import { importStory } from '../core/import.mjs';
+import readline from 'node:readline/promises';
 
 const USAGE = `用法：mycelium <指令> [選項]
 指令：
@@ -18,6 +21,16 @@ const USAGE = `用法：mycelium <指令> [選項]
   export --space <id>                                                     把該空間的操作以 JSONL 印出
   sync                                                                    與 git 遠端同步
   rebuild                                                                 從操作紀錄重建資料庫
+  check-sources --space <id> --root <目錄>                                檢查事實的出處還在不在文件裡：每筆一行
+                                                                          <state>\t<factId>\t<path>:<line>（state 是 match、moved、rewritten、
+                                                                          missing），有任何一筆不是 match 就以狀態碼 1 結束
+  decide --space <id> --fact <事實 id>                                    定案一條事實：印出事實內容，輸入 yes 才寫入（要互動式終端機）
+  review --space <id> --blocked <事實 id>                                 作者看這條事實為什麼不能退回或定案：第一行 fact\t<等級>\t<狀態>，其後每筆一行
+                                                                          <supersede|end>\t<事件>\t<被取代、結束的事實>\t<時間點>（擋住退回）、
+                                                                          correct\t<事件>\t<新事實或 ->\t<作品或 ->（擋住定案）；不分可見範圍
+  import --space <id> --file <路徑>                                       整批匯入一份 JSONL（一筆批次，有錯整批不寫）：成功印
+                                                                          「已匯入 N 筆，略過 N 筆，待定案 N 筆」，其後每筆待定案一行「待定案：<事實 id>」；
+                                                                          失敗把逐行錯誤（第 n 行：…）寫到標準錯誤，狀態碼 1
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -30,13 +43,13 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review', 'import'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
-      chapters: { type: 'string' },
+      chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' }, blocked: { type: 'string' }, file: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -48,6 +61,11 @@ async function main() {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const need = (k, label) => { if (!values[k]) { process.stderr.write(`缺少 ${label}\n`); process.exit(1); } return values[k]; };
 
+  // 定案只接受作者在終端機親自確認：沒有互動式終端機（管線、背景程式、agent 呼叫）一律拒絕，什麼都不開、不寫。
+  if (cmd === 'decide' && !process.stdin.isTTY) {
+    process.stderr.write('定案需要互動式終端機：請作者本人在終端機執行 mycelium decide\n');
+    process.exit(1);
+  }
   const store = openStore({ dbPath, opsDir });
   try {
     if (cmd === 'init') {
@@ -85,6 +103,52 @@ async function main() {
         process.stderr.write(`同步失敗：${String(e.message).trim()}\n`);
         process.exitCode = 1;
       }
+    } else if (cmd === 'check-sources') {
+      const id = need('space', '--space');
+      const root = need('root', '--root');
+      const sp = store.listSpaces().find((s) => s.id === id);
+      if (!sp) { process.stderr.write(`找不到空間：${id}\n`); process.exit(1); }
+      // 作者本機的全量檢查：走獨立的作者入口（不分可見範圍），MCP 的 check_sources 一律要帶 audiences。
+      const rows = checkSourcesAsAuthor(store, id, { root });
+      process.stdout.write(rows.map((r) => `${r.state}\t${r.factId}\t${r.path ?? ''}${r.line != null ? `:${r.line}` : ''}\n`).join(''));
+      if (rows.some((r) => r.state !== 'match')) process.exitCode = 1;
+    } else if (cmd === 'decide') {
+      const id = need('space', '--space');
+      const factId = need('fact', '--fact');
+      const f = store.db.prepare('SELECT * FROM facts WHERE id = ? AND space = ?').get(factId, id);
+      if (!f) { process.stderr.write(`找不到事實：${factId}\n`); process.exit(1); }
+      const name = (eid) => store.db.prepare('SELECT name FROM entities WHERE id = ?').get(eid)?.name ?? eid;
+      const obj = f.object_text ?? (f.object_entity != null ? name(f.object_entity) : f.object_ref ?? f.object_fact ?? '');
+      process.stdout.write(`事實 ${f.id}（目前等級 ${f.canon ?? '未分級'}）：\n  ${name(f.subject_id)} ${f.predicate} ${obj}`
+        + `${f.valid_from ? `（從 ${f.valid_from}${f.valid_to ? ` 到 ${f.valid_to}` : ''}）` : ''}\n`);
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const ans = (await rl.question('確定把這條定案？輸入 yes 確認：')).trim();
+      rl.close();
+      if (ans !== 'yes') { process.stdout.write('沒有定案\n'); process.exitCode = 1; return; }
+      const at = new Date().toISOString();
+      store.decide(id, factId, { channel: 'cli', ref: `tty:${at}`, by: os.userInfo().username, at });
+      process.stdout.write(`已定案：${factId}\n`);
+    } else if (cmd === 'review') {
+      // 作者本機的入口（第三輪 C1）：Store 的 reject、decide 被擋時只回固定文字，細節在這裡看。不接 MCP。
+      const id = need('space', '--space');
+      const factId = need('blocked', '--blocked');
+      const { fact, ends, corrections } = store.authorBlockers(id, factId);
+      process.stdout.write(`fact\t${fact.canon ?? '-'}\t${fact.status}\n` + ends.map((e) => `${e.kind}\t${e.eventId}\t${e.oldFactId}\t${e.at ?? '-'}\n`).join('')
+        + corrections.map((c) => `correct\t${c.eventId}\t${c.newFactId ?? '-'}\t${c.work ?? '-'}\n`).join(''));
+    } else if (cmd === 'import') {
+      // 作者本機的入口：可以取代、更正、失效既有的事實（MCP 的 import_story 不行）。
+      const id = need('space', '--space');
+      const file = need('file', '--file');
+      let r;
+      try {
+        r = importStory(store, id, fs.readFileSync(file, 'utf8'), { label: `匯入 ${path.basename(file)}`, author: true });
+      } catch (e) {
+        process.stderr.write(`${e.message}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(`已匯入 ${r.written} 筆，略過 ${r.skipped} 筆，待定案 ${r.pendingDecide.length} 筆\n`
+        + r.pendingDecide.map((f) => `待定案：${f}\n`).join(''));
     } else if (cmd === 'mcp') {
       await runMcp(store);
     }

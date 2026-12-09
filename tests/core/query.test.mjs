@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore } from '../../core/store.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -13,7 +14,7 @@ process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 const SP = 'social';
 const CH = 'story';
 function fresh() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: SP, name: '社群', kind: 'social', timeAxis: 'date' });
   const ent = (name, type = 'person') => s.upsertEntity(SP, { type, name }).entityId;
@@ -97,7 +98,7 @@ test('時間：at 早於失效時間拿得到舊事實，現在拿不到', () =>
 });
 
 test('章節軸：ch01 時「林小雨 知道 某事實」尚未生效，ch02 有', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['ch01', 'ch02', 'ch03'] });
   const a = s.upsertEntity(CH, { type: 'person', name: '林小雨' }).entityId;
@@ -206,7 +207,7 @@ test('timeline 依 valid_from 排序且濾掉不可見事實', () => {
 });
 
 test('recall 的 episodes 也受 at 限制（章節軸）', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['ch01', 'ch02', 'ch05', 'ch10'] });
   const a = s.upsertEntity(CH, { type: 'person', name: '林小雨' }).entityId;
@@ -258,7 +259,7 @@ test('search 的 MATCH 路徑不回傳不可見的事實與紀錄；引用隱藏
 });
 
 test('舊資料含未知章節：recall／timeline／getEntity 不丟錯，該筆略過並 warn', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-'));
+  const root = mkTmp('query-');
   const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
   const s = openStore(cfg);
   s.createSpace({ id: CH, name: '故事', kind: 'story', timeAxis: 'chapter', chapters: ['c1', 'c2'] });
@@ -424,4 +425,46 @@ test('upsertEntity 候選帶 resolvedId，同一個 resolvedId 只列一次', ()
   s.mergeEntities(SP, ids.黑袍, ids.城主, '同一人');
   const c2 = s.upsertEntity(SP, { type: 'person', name: '夜行者' });
   assert.ok(c2.candidates.some((x) => x.entityId === ids.黑袍 && x.resolvedId === ids.城主 && x.why === 'alias'));
+});
+
+// Task 13：搜尋先過濾再截斷；走關係逐層檢查空間
+test('search：排名在前的 300 筆都不可見時，後面可見的那一筆仍找得到', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 300; i++) s.remember(SP, { subjectId: ids.城主, predicate: '密談', objectText: `河邊的舊倉庫 ${i}`, validFrom: '2026-01-01', audience: `person:${ids.城主}`, author: 't' });
+  // 計畫原本可見那筆只寫「河邊的舊倉庫」：文字最短、bm25 排第一，修正前也會通過。加長文字讓它排在 300 筆之後，才測得到截斷。
+  const pub = s.remember(SP, { subjectId: ids.小雨, predicate: '路過', objectText: '河邊的舊倉庫，門口堆著好幾袋受潮的米與一輛沒有輪子的推車', validFrom: '2026-01-02', audience: 'public', author: 't' }).factId;
+  const hits = s.search(SP, '河邊的舊倉庫', { audiences: ['public'], limit: 5 });
+  assert.deepEqual(hits.map((h) => h.id), [pub]);
+  // 前提：不過濾時它確實排在 300 筆之後（排名是 bm25，與修正無關）
+  const order = s.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank`).all(SP, '"河邊的舊倉庫"').map((r) => r.ref_id);
+  assert.ok(order.indexOf(pub) >= 300);
+});
+test('search：兩個字的查詢（LIKE 分支）前面 300 筆都不可見時，後面可見的那一筆仍找得到', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 300; i++) s.remember(SP, { subjectId: ids.城主, predicate: '密談', objectText: `倉庫 ${i}`, validFrom: '2026-01-01', audience: `person:${ids.城主}`, author: 't' });
+  const pub = s.remember(SP, { subjectId: ids.小雨, predicate: '路過', objectText: '倉庫', validFrom: '2026-01-02', audience: 'public', author: 't' }).factId;
+  assert.deepEqual(s.search(SP, '倉庫', { audiences: ['public'], limit: 5 }).map((h) => h.id), [pub]);
+});
+test('走關係：事實的客體是別的空間的實體，不會被帶出來', () => {
+  const { s, ids } = fresh();
+  s.createSpace({ id: 'st', name: '故事', kind: 'story', timeAxis: 'date' });
+  const other = s.upsertEntity('st', { type: 'person', name: '甲' }).entityId;
+  s._emit('remember', SP, { factId: 'x1', subjectId: ids.小雨, predicate: '認識', objectEntity: other, validFrom: '2026-01-01', audience: 'public' });
+  // 計畫原本用 _emit 寫 x2：小說空間的操作要帶格式版本，改走正式入口（寫入內容相同）
+  s.remember('st', { subjectId: other, predicate: '持有', objectText: '鑰匙', validFrom: '2026-01-01', audience: 'public', author: 't' });
+  const r = s.neighbors(SP, ids.小雨, { hops: 2, audiences: ['public'] });
+  assert.ok(!r.entities.some((e) => e.id === other));
+  const rc = s.recall(SP, { names: ['林小雨'], hops: 2, audiences: ['public'] });
+  assert.ok(!JSON.stringify(rc).includes('鑰匙'));
+  assert.ok(!rc.entities.some((e) => e.id === other)); // recall 的 entities 只含這個空間的實體
+});
+test('recall：相關紀錄的全文查詢，排名在前的 150 筆都不可見時，後面可見的那一筆仍帶得出來', () => {
+  const { s, ids } = fresh();
+  for (let i = 0; i < 150; i++) s.logEpisode(SP, { at: '2026-01-01', source: 'dm', audience: `person:${ids.城主}`, body: `河邊的舊倉庫 ${i}` });
+  // 可見那筆文字較長（bm25 排在後面），也不標人物（不會由「補上標記了這些人物的紀錄」那段帶出來）
+  const pubId = s.logEpisode(SP, { at: '2026-01-02', source: 'dm', audience: 'public', body: '河邊的舊倉庫，門口堆著好幾袋受潮的米與一輛沒有輪子的推車' });
+  const order = s.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ? ORDER BY rank`).all(SP, '"河邊的"').map((r) => r.ref_id);
+  assert.ok(order.indexOf(pubId) >= 100); // 前提：不過濾時它排在前 100 筆之後
+  const r = s.recall(SP, { text: '河邊的舊倉庫', audiences: ['public'] });
+  assert.deepEqual(r.episodes.map((e) => e.id), [pubId]);
 });

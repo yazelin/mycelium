@@ -6,8 +6,9 @@ import path from 'node:path';
 import { openNetwork } from '../../core/network.mjs';
 import { DatabaseSync } from '../../core/sqlite.mjs';
 import { spawnSync } from 'node:child_process';
+import { mkTmp } from './helpers/tmp.mjs';
 
-const tmpDb = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'network-')), 'net.db');
+const tmpDb = () => path.join(mkTmp('network-'), 'net.db');
 const clock = (iso) => { let t = new Date(iso).getTime(); const f = () => new Date(t); f.advance = (ms) => { t += ms; }; return f; };
 const base = { actor: '助手', task: '試玩', target: '作品甲', summary: '試玩作品甲' };
 

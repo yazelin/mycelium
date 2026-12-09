@@ -1,0 +1,6 @@
+# 公開內容檢查的白名單：一行一筆 <路徑>:<該行去掉頭尾空白後的 sha256 前 16 字>。
+# 只收程式需要的中文（錯誤訊息、工具說明），不收作品內容。該行一改就要重新確認。
+# core/mcp.mjs correct 工具說明（更正的範圍規則）
+core/mcp.mjs:f8350a8b9fe1413b
+# core/mcp.mjs get_unit 工具說明（敘事單位查詢）
+core/mcp.mjs:9c80a54ba73b8b08

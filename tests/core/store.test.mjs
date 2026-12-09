@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore, rebuildAll, catchUp } from '../../core/store.mjs';
-import { UnsupportedOpError } from '../../core/apply.mjs';
+import { UnsupportedOpError, OP_VERSION } from '../../core/apply.mjs';
 import { rebuild } from '../../core/sync.mjs';
 import { openDb } from '../../core/sqlite.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -14,7 +15,7 @@ process.env.GIT_COMMITTER_NAME = '測試';
 process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
 
 const mkdirs = () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'store-'));
+  const root = mkTmp('store-');
   return { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
 };
 const SP = 'demo';
@@ -374,7 +375,7 @@ test('舊版資料庫（user_version 1、aliases 沒有 audience）：清空重�
   db.exec('PRAGMA user_version = 1');
   db.close();
   const s2 = openStore(cfg);
-  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(s2.db.prepare('PRAGMA user_version').get().user_version, 4);
   assert.equal(s2.db.prepare('SELECT audience FROM aliases WHERE entity_id=?').get(a).audience, `person:${a}`);
   assert.ok(s2.db.prepare('SELECT 1 FROM facts WHERE id=?').get(f.factId));
   s2.close();
@@ -491,7 +492,7 @@ test('常用查詢有索引：別名、事實、紀錄依空間與主體查詢�
   s.close();
 });
 
-for (const [label, patch] of [['格式版本過高', { v: 2, type: 'create_entity' }], ['類型未知', { type: 'insert_time_point' }]]) {
+for (const [label, patch] of [['格式版本過高', { v: OP_VERSION + 1, type: 'create_entity' }], ['類型未知', { type: 'zz_unknown_type' }]]) {
   test(`看不懂的操作（${label}）：開啟失敗、沒記成已處理、拿掉後可開`, () => {
     const cfg = mkdirs();
     const s = openStore(cfg);
@@ -601,12 +602,14 @@ test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、app
     db.close();
     return r;
   };
+  let v1Count = 0;
   const build = (withV) => {
     const c = mkdirs();
     fs.mkdirSync(c.opsDir, { recursive: true });
     for (const f of src) {
       const lines = fs.readFileSync(path.join(cfg.opsDir, f), 'utf8').split('\n').filter(Boolean)
-        .map((l) => { const o = JSON.parse(l); if (withV) o.v = 1; else assert.equal('v' in o, false); return JSON.stringify(o); });
+        // 小說空間裡帶故事時間的 remember 現在由 Store 寫成版本 2（已經帶 v），不動它；其餘沒有 v 的才補上 v: 1
+        .map((l) => { const o = JSON.parse(l); if (!('v' in o)) { v1Count++; if (withV) o.v = 1; } return JSON.stringify(o); });
       fs.writeFileSync(path.join(c.opsDir, f), lines.join('\n') + '\n');
     }
     const x = openStore(c); // 沒有資料庫：整份重建
@@ -616,7 +619,7 @@ test('格式 3 的舊操作（沒有 v 欄）與每筆 v:1 的重播結果、app
   const plain = build(false);
   const withV = build(true);
   const a = dump(plain);
-  assert.ok(a.applied.length >= 4 && a.facts.length === 1);
+  assert.deepEqual([a.applied.length >= 4, a.facts.length, v1Count >= 4], [true, 1, true]); // v1Count 兩次 build 各算一次；帶清單的 create_space 現在寫版本 2（第三輪 2），每次少一筆
   assert.deepEqual(dump(withV), a);
 });
 
@@ -686,7 +689,7 @@ test('舊版略過並記成已處理的看不懂操作：開啟、補套、重�
     const s = openStore(cfg);
     seed(s);
     s.close();
-    const alien = { id: '01OLD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'insert_time_point', space: SP, data: {} };
+    const alien = { id: '01OLD', dev: 'ZZZ', hlc: '9999999999990-0000-ZZZ', type: 'zz_unknown_type', space: SP, data: {} };
     fs.writeFileSync(path.join(cfg.opsDir, 'other-ZZZ.jsonl'), JSON.stringify(alien) + '\n');
     // 模擬舊版：記成已處理（繞過檢查）
     const db = openDb(cfg.dbPath);

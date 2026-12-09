@@ -6,7 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { mkdtempSync as mkdtempRaw, mkdirSync, rmSync } from 'node:fs';
+// 暫存資料夾在程序結束時刪掉（負控制會反覆跑全套，不清會塞滿硬碟）
+const madeTmp = [];
+process.on('exit', () => { for (const d of madeTmp) { try { rmSync(d, { recursive: true, force: true }); } catch { /* 略過 */ } } });
+const mkdtempSync = (p) => { const d = mkdtempRaw(p); madeTmp.push(d); return d; };
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { splitLayers, surfaceOnly } from '../scripts/layers.mjs';

@@ -10,9 +10,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { openDb, SCHEMA_VERSION, NewerDbError, _hooks } from '../../core/sqlite.mjs';
 import { openStore, catchUp, replayOp } from '../../core/store.mjs';
 import { rebuild } from '../../core/sync.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
+import { everyone } from './helpers/everyone.mjs';
 
 const BIN = path.resolve('bin/mycelium.mjs');
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'newerdb-'));
+const tmp = () => mkTmp('newerdb-');
 const hash = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const setVer = (f, v) => { const d = new DatabaseSync(f); d.exec(`PRAGMA user_version = ${v}`); d.close(); };
 // 邏輯內容快照：user_version、所有資料表（含 applied、FTS 影子表）逐列內容、表清單。不含檔案位元組。
@@ -47,20 +49,47 @@ const open = (x) => openStore({ dbPath: x.dbPath, opsDir: x.opsDir, autoCommit: 
 const WRITE_CALLS = (i) => ({
   createSpace: (s) => s.createSpace({ id: 's2', name: '二', kind: 'story', timeAxis: 'chapter' }),
   setChapters: (s) => s.setChapters('demo', ['一', '二']),
+  insertTimePoint: (s) => s.insertTimePoint('demo', { id: '零', after: null }),
+  updateTimePoint: (s) => s.updateTimePoint('demo', '零', { label: '序' }),
+  moveTimePoint: (s) => s.moveTimePoint('demo', '零', { after: null }),
+  removeTimePoint: (s) => s.removeTimePoint('demo', '零'),
+  createUnit: (s) => s.createUnit('demo', { kind: 'work', title: '示範作品' }),
+  updateUnit: (s) => s.updateUnit('demo', '作品', { title: '改名' }),
+  moveUnit: (s) => s.moveUnit('demo', '卷', { after: null }),
   upsertEntity: (s) => s.upsertEntity('demo', { type: 'person', name: '新來的人' }),
   addAlias: (s) => s.addAlias('demo', i.a, '小雨'),
   logEpisode: (s) => s.logEpisode('demo', { at: '一', source: '測試', audience: 'public', body: '一段紀錄', entityIds: [i.a] }),
   remember: (s) => s.remember('demo', { subjectId: i.a, predicate: '喜歡', objectText: '茶', audience: 'public' }),
   invalidate: (s) => s.invalidate('demo', i.fact, '二', '測試'),
+  supersede: (s) => s.supersede('demo', i.fact, { at: '二', audience: 'public', objectText: '咖啡' }),
+  correct: (s) => s.correct('demo', i.fact, { fact: { objectText: '紅茶' }, reason: '聽錯了', audience: 'public' }),
+  markDocSynced: (s) => s.markDocSynced('demo', i.fact),
+  decide: (s) => s.decide('demo', i.fact, { channel: 'cli', ref: 'tty:測試', by: '作者', at: '一' }),
+  reject: (s) => s.reject('demo', i.fact, { channel: 'cli', ref: 'tty:測試', by: '作者', at: '一' }),
+  reopen: (s) => s.reopen('demo', i.fact),
+  emitBatch: (s) => s.emitBatch('demo', [{ type: 'create_entity', data: { entityId: 'bt', type: 'person', name: '庚某' } }]),
   mergeEntities: (s) => s.mergeEntities('demo', i.a, i.b, '再併'),
   unmerge: (s) => s.unmerge('demo', i.mergeId),
   resolveMerge: (s) => s.resolveMerge('demo', i.mergeId),
+  resolveConflict: (s) => s.resolveConflict('demo', 'none', 'keep_first'),
   _emit: (s) => s._emit('create_space', 's3', { name: '三', kind: 'story', timeAxis: 'chapter' }),
 });
 const READ_CALLS = (i) => ({
   listSpaces: (s) => s.listSpaces(),
   findByHandle: (s) => s.findByHandle('demo', null, 'x'),
   listMerges: (s) => s.listMerges('demo'),
+  listConflicts: (s) => s.listConflicts('demo', { audiences: everyone(s) }),
+  affectedFacts: (s) => s.affectedFacts('demo', { audiences: ['public'] }),
+  listRepairs: (s) => s.listRepairs('demo', { audiences: ['public'] }),
+  findBySource: (s) => s.findBySource('demo', '設定/人物.md', `sha256:${'a'.repeat(64)}`, { audiences: ['public'] }),
+  sourceFacts: (s) => s.sourceFacts('demo', { audiences: ['public'] }),
+  authorSourceFacts: (s) => s.authorSourceFacts('demo'),
+  listReview: (s) => s.listReview('demo', { audiences: ['public'] }),
+  authorBlockers: (s) => s.authorBlockers('demo', i.fact),
+  listTimePoints: (s) => s.listTimePoints('demo'),
+  listUnits: (s) => s.listUnits('demo'),
+  getUnit: (s) => s.getUnit('demo', '作品', {}),
+  listEvents: (s) => s.listEvents('demo', i.fact, { audiences: ['public'] }),
   recall: (s) => s.recall('demo', {}),
   getEntity: (s) => s.getEntity('demo', i.a, {}),
   search: (s) => s.search('demo', '林小雨', {}),

@@ -3,7 +3,13 @@
 // 這裡匯出的函式被直接呼叫時不做版本檢查。
 // 這一層不呼叫任何模型；以名字比對、事實圖走訪、全文搜尋組出給模型看的中文段落。
 import { nameKey } from './names.mjs';
-import { cmpTime, activeAt } from './time.mjs';
+import { cmpTime, activeAt, rankOf } from './time.mjs';
+import { REF_KINDS } from './refs.mjs';
+import { toUnit, workOf, workChain } from './units.mjs';
+import { checkAudience } from './apply.mjs';
+
+// 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
+export { REF_KINDS };
 
 const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const all = (store, sql, ...p) => store.db.prepare(sql).all(...p);
@@ -29,9 +35,10 @@ function visibility(store, audiences, who) {
 // 舊資料可能帶著章節清單裡沒有的章節：這種紀錄的時間無法判定，查詢時略過並 warn 一次（不讓整個查詢丟錯）。
 function timeKnown(store, sp, row, keys) {
   if (sp.time_axis !== 'chapter') return true;
+  const rank = rankOf(sp);
   for (const k of keys) {
     const v = row[k];
-    if (v == null || v === '' || sp.chapters.includes(v)) continue;
+    if (v == null || v === '' || rank.has(v)) continue;
     store._warnedChapters ??= new Set();
     const tag = `${sp.id}:${v}`;
     if (!store._warnedChapters.has(tag)) {
@@ -46,50 +53,198 @@ function timeKnown(store, sp, row, keys) {
 const quoteFts = (q) => `"${String(q).normalize('NFKC').replace(/"/g, '""')}"`;
 const chars = (s) => [...s];
 
-// 事實的賓語：實體名、文字，或另一條事實（被引用的事實不可見就整條不呈現）。
-function renderObject(store, f, isVisible) {
+// 7b：只有 status = active 的事實會被查到（supersede 被擱置的新事實、決議時被撤下的先到者是 held）。
+// 所有查詢共用：visibleFacts、search 的事實分支、renderObject（客體）、cleanFact（superseded_by）、getUnit。舊資料沒有 status 欄的值視為 active。
+const live = (f) => f != null && (f.status == null || f.status === 'active');
+
+// Task 8：作品範圍與更正濾網（計畫 Task 8「7b 之後的更新」第 6 點）。查詢給了 work = W：chain 是 W 與它的 based_on 鏈。
+//   範圍外：事實的 work 非空而且不在 chain 裡，不回傳（客體是範圍外的事實時跟看不到一樣，整條不呈現）。
+//   已被更正：corrected_by 非空（不分作品的生效更正），或給了 W 而有 work 在 chain 裡的生效更正，不回傳。
+//   第三輪：給了 W 時，更正的新事實若被鏈上範圍較具體的另一筆更正蓋過（最具體範圍勝出），也不回傳。
+// 沒給 work 不做作品過濾。範圍掛在 isVisible 函式上（isVisible.scope），跟可見範圍一起傳到每一道濾網。
+function scopeOf(store, space, work) {
+  if (work == null) return { chain: null };
+  const u = typeof work === 'string' ? get(store, 'SELECT kind FROM units WHERE id = ? AND space = ?', work, space) : null;
+  if (!u || u.kind !== 'work') throw new Error(`作品範圍（work）要是這個空間的作品：${JSON.stringify(work)}`);
+  return { chain: new Set(workChain(store.db, work)) };
+}
+function scoped(isVisible, sc) {
+  isVisible.scope = sc;
+  return isVisible;
+}
+export function outOfScope(f, sc) {
+  return sc?.chain != null && f.work != null && f.work !== '' && !sc.chain.has(f.work);
+}
+export function corrected(db, f, sc) {
+  if (f.corrected_by != null && f.corrected_by !== '') return true;
+  if (sc?.chain == null) return false;
+  if (db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+    .all(f.id).some((e) => sc.chain.has(e.work))) return true;
+  return overridden(db, f, sc);
+}
+// 第三輪（主控 12-09 裁定「最具體範圍勝出」，待亞澤確認）：f 是某筆生效更正的新事實，而被更正的那條事實在作品鏈上
+// 另有範圍較具體的生效更正（鏈上越前面越具體，不分作品最寬）：在這個範圍裡 f 被蓋過，跟已被更正一樣不呈現。
+// 第四輪 K1：沿著更正鏈一路往上（f → 它更正的事實 → 那條更正的事實 …），鏈上每一層都比：任何一層走的那筆更正
+// 在那一層有更具體的兄弟更正，整支都被蓋過。舊事實本身已經被那筆較具體的更正濾掉。不帶 work 的查詢不做這一步。
+function overridden(db, f, sc) {
+  return overrideOf(db, sc, f.id, null) !== null;
+}
+// 沿更正、取代兩種連結往上找蓋過 cur 的那條：回 { by }（蓋過它的那筆更正的新事實，只撤回時是 null）或 null。
+// edge：cur 還沒寫入時，它跟上一層的更正連結 { fact_id, work }（第五輪 I-1：Store 寫入前判斷）。
+function overrideOf(db, sc, cur, edge) {
+  const order = [...sc.chain];
+  const rank = (w) => (w == null ? order.length : order.indexOf(w));
+  const seen = new Set();
+  const scopedCors = (id) => db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
+    .all(id).map((o) => ({ ...o, r: order.indexOf(o.work) })).filter((o) => o.r >= 0);
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur);
+    const e = edge ?? db.prepare("SELECT fact_id, work FROM fact_events WHERE by_fact = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id LIMIT 1").get(cur);
+    edge = null;
+    if (e) {
+      const mine = rank(e.work ?? null);
+      const narrower = mine >= 0 ? scopedCors(e.fact_id).filter((o) => o.r < mine).sort((x, y) => x.r - y.r)[0] : undefined;
+      if (narrower) return { by: narrower.by_fact ?? null };
+      cur = e.fact_id;
+      continue;
+    }
+    // 第四輪 I-a：cur 是取代來的新事實。前一條 p 在這個範圍最具體的作品範圍更正，它的新事實自己有取代（這部作品有自己的時間線，
+    // 不沿用 p 的終止，events.mjs 的 inheritedTerm）：p 往下的取代在這個範圍整支不呈現。
+    const s = db.prepare(`SELECT fact_id FROM fact_events WHERE by_fact = ? AND kind = 'supersede' AND status = 'active' AND (route IS NULL OR route = '')
+      ORDER BY hlc, id LIMIT 1`).get(cur);
+    if (!s) return null;
+    // R4-M2 性質測試找到：p 的更正鏈往下（範圍在鏈上最具體的優先，再來是不分作品的）任何一層是作品範圍的更正、新事實自己有取代，
+    // 都是這部作品自己的時間線（那條新事實不沿用上一層的終止）。
+    const hid = ownTimelineBelow(db, order, s.fact_id);
+    if (hid != null) return { by: hid };
+    cur = s.fact_id;
+  }
+  return null;
+}
+// 從 p 沿更正往下走到查詢 order（作品鏈）呈現的那一版：每層挑範圍在鏈上最具體的更正，沒有就挑不分作品的。
+// 走到某層是作品範圍的更正、新事實自己有取代，回那條新事實；沒有回 null。
+function ownTimelineBelow(db, order, p) {
+  const seen = new Set([p]);
+  let cur = p;
+  for (;;) {
+    const cors = db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id").all(cur);
+    const scoped = cors.filter((c) => c.work != null && order.includes(c.work)).sort((a, b) => order.indexOf(a.work) - order.indexOf(b.work))[0];
+    const next = scoped ?? cors.find((c) => c.work == null);
+    if (!next || next.by_fact == null || seen.has(next.by_fact)) return null;
+    if (scoped && db.prepare(`SELECT 1 FROM fact_events WHERE fact_id = ? AND kind = 'supersede' AND status = 'active'
+      AND (route IS NULL OR route = '') LIMIT 1`).get(next.by_fact)) return next.by_fact;
+    cur = next.by_fact;
+    seen.add(cur);
+  }
+}
+// 第五輪 I-1：對 oldFactId 做範圍 scopeWork 的更正，新事實（作品 newWork）在 newWork 的查詢裡會不會被蓋過。
+// 回 { by } 或 null；新事實不分作品（到處都看得到）時不判斷，回 null。
+export function correctionOverride(db, oldFactId, scopeWork, newWork) {
+  if (newWork == null || newWork === '') return null;
+  const chain = workChain(db, newWork);
+  const ov = overrideOf(db, { chain: new Set(chain) }, `(新事實)`, { fact_id: oldFactId, work: scopeWork ?? null });
+  if (!ov || ov.by == null) return ov;
+  // 複審四 R4-M1：蓋過它的那條自己又被更正時，往下追到那部作品現行的新事實（範圍在鏈上最具體的優先，再來是不分作品的）。
+  // path 是一路經過的新事實（給 Store 逐一核對可見範圍）；途中是撤回就沒有現行的新事實，by 改成 null。
+  const path = [ov.by];
+  const seen = new Set(path);
+  let cur = ov.by;
+  for (;;) {
+    const cors = db.prepare("SELECT work, by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id").all(cur);
+    const scoped = cors.filter((c) => c.work != null && chain.includes(c.work)).sort((a, b) => chain.indexOf(a.work) - chain.indexOf(b.work))[0];
+    const next = scoped ?? cors.find((c) => c.work == null);
+    if (!next) break;
+    if (next.by_fact == null || seen.has(next.by_fact)) return { by: null, path };
+    cur = next.by_fact;
+    seen.add(cur);
+    path.push(cur);
+  }
+  return { by: cur, path };
+}
+// 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
+function shown(store, f, isVisible) {
+  return live(f) && isVisible(f) && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
+}
+// 第三輪 C2：輸出裡指向別條事實的欄位，目標要整筆看得到才帶 id：生效、可見範圍、客體引用鏈逐層看得到（同 renderObject）。
+function wholeSeen(store, g, isVisible) {
+  return live(g) && isVisible(g) && (!g.object_fact || renderObject(store, g, isVisible).ok);
+}
+// 待審閱的標記只追三層客體鏈（計畫 Task 8「7b 之後的更新」第 6 點）
+const REVIEW_DEPTH = 3;
+
+// 主體是不是實體（舊資料沒有 subject_kind，一律是實體）。主體是敘事單位的事實不進「以人物為主體」的查詢。
+const entitySubject = (f) => f.subject_kind == null || f.subject_kind === 'entity';
+
+// 主體的顯示名稱：實體用（合併後的）名稱，其他種類到登記表取（敘事單位是標題）。
+function subjectLabel(store, f) {
+  if (entitySubject(f)) return get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.subject_id))?.name ?? f.subject_id;
+  return REF_KINDS[f.subject_kind]?.label(store.db, f.subject_id, f.space) ?? f.subject_id;
+}
+
+// 事實的賓語：實體名、文字、另一條事實（被引用的事實不可見就整條不呈現），或登記表裡其他種類的顯示名稱
+// （敘事單位是標題、時間點是 label）。前兩個分支看舊欄位（實體、事實仍會回填），其餘依 object_kind 查登記表。
+// Task 8：被引用的事實在作品範圍外，跟看不到一樣整條不呈現；被引用的事實已被更正，照樣呈現（用更正前的句子），
+// 回 needsReview: true（三層客體鏈之內）。
+function renderObject(store, f, isVisible, depth = 1) {
   if (f.object_entity) {
     const e = get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.object_entity));
     return { ok: true, text: e?.name ?? f.object_entity };
   }
   if (f.object_fact) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', f.object_fact);
-    if (!g || !isVisible(g)) return { ok: false };
-    const sub = get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(g.subject_id));
-    const inner = renderObject(store, g, isVisible);
+    if (!g || !live(g) || !isVisible(g) || outOfScope(g, isVisible.scope)) return { ok: false };
+    const inner = renderObject(store, g, isVisible, depth + 1);
     if (!inner.ok) return { ok: false };
-    return { ok: true, text: `「${sub?.name ?? g.subject_id}${g.predicate}${inner.text ?? ''}」` };
+    const needsReview = (depth <= REVIEW_DEPTH && corrected(store.db, g, isVisible.scope)) || !!inner.needsReview;
+    return { ok: true, text: `「${subjectLabel(store, g)}${g.predicate}${inner.text ?? ''}」`, ...(needsReview ? { needsReview } : {}) };
+  }
+  if (f.object_ref != null && Object.hasOwn(REF_KINDS, f.object_kind ?? '')) {
+    return { ok: true, text: REF_KINDS[f.object_kind].label(store.db, f.object_ref, f.space) ?? f.object_ref };
   }
   return { ok: true, text: f.object_text ?? '' };
+}
+
+// 最終審查 I2：寫入端（remember 回傳的同類候選）共用查詢的客體鏈檢查。audiences 是這次看得到的可見範圍，
+// sc 是作品範圍（{ chain }）。客體鏈任一層看不到、不生效（退回、擱置）、在作品範圍外，就回 false，呼叫者整條排除。
+export function objectChainSeen(store, f, audiences, sc = { chain: null }) {
+  if (!f.object_fact) return true;
+  const allowed = new Set(audiences);
+  return renderObject(store, f, scoped((row) => allowed.has(row.audience), sc)).ok;
 }
 
 // 輸出前把指向看不到的紀錄的欄位清成 null（只改輸出的副本，不動資料庫）。
 function cleanFact(store, f, isVisible) {
   const out = { ...f };
   if (out.superseded_by) {
-    const g = get(store, 'SELECT audience FROM facts WHERE id = ?', out.superseded_by);
-    if (!g || !isVisible(g)) out.superseded_by = null;
+    const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.superseded_by);
+    if (!g || !shown(store, g, isVisible) || !wholeSeen(store, g, isVisible)) out.superseded_by = null;
   }
   if (out.source_episode) {
     const ep = get(store, 'SELECT audience FROM episodes WHERE id = ?', out.source_episode);
     if (!ep || !isVisible(ep)) out.source_episode = null;
   }
   if (out.object_fact) {
-    const g = get(store, 'SELECT audience FROM facts WHERE id = ?', out.object_fact);
-    if (!g || !isVisible(g)) out.object_fact = null;
+    const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.object_fact);
+    if (!g || !wholeSeen(store, g, isVisible)) {
+      out.object_fact = null;
+      if (out.object_ref === f.object_fact) out.object_ref = null;
+    }
   }
+  // Task 8：客體鏈（三層內）有被更正的事實：標待審閱（只在成立時加這個欄位）
+  if (f.object_fact && renderObject(store, f, isVisible).needsReview) out.needs_review = true;
   return out;
 }
 
 // 取出某空間所有可見的事實（並丟掉內容引用了不可見事實的那些）。
-// subjects：只要這些主體 id 的事實（走主體索引，不掃整個空間）。
+// subjects：只要這些實體當主體的事實（走主體索引，不掃整個空間）。
 function visibleFacts(store, space, isVisible, subjects) {
   const sp = spaceRow(store, space);
   const rows = subjects
-    ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
+    ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_kind = 'entity'
+        AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
     : all(store, 'SELECT * FROM facts WHERE space = ?', space);
   return rows.filter((f) => {
-    if (!isVisible(f)) return false;
+    if (!shown(store, f, isVisible)) return false;
     if (!timeKnown(store, sp, f, ['valid_from', 'valid_to'])) return false;
     if (f.object_fact && !renderObject(store, f, isVisible).ok) return false;
     return true;
@@ -120,9 +275,9 @@ function entityRow(store, id) {
   return get(store, 'SELECT id, space, type, name, summary FROM entities WHERE id = ?', id);
 }
 
-export function getEntity(store, space, id, { at, audiences } = {}) {
+export function getEntity(store, space, id, { at, audiences, work } = {}) {
   const sp = spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'getEntity');
+  const isVisible = scoped(visibility(store, audiences, 'getEntity'), scopeOf(store, space, work));
   const rid = store.resolve(id);
   const entity = entityRow(store, rid);
   if (!entity || entity.space !== space) return null;
@@ -149,14 +304,14 @@ function sortByTime(sp, facts) {
   });
 }
 
-export function timeline(store, space, { entityId, audiences } = {}) {
+export function timeline(store, space, { entityId, audiences, work } = {}) {
   const sp = spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'timeline');
+  const isVisible = scoped(visibility(store, audiences, 'timeline'), scopeOf(store, space, work));
   let facts = visibleFacts(store, space, isVisible);
   if (entityId) {
     const rid = store.resolve(entityId);
     if (entityRow(store, rid)?.space !== space) return [];
-    facts = facts.filter((f) => store.resolve(f.subject_id) === rid
+    facts = facts.filter((f) => (entitySubject(f) && store.resolve(f.subject_id) === rid)
       || (f.object_entity && store.resolve(f.object_entity) === rid));
   }
   return sortByTime(sp, facts);
@@ -165,6 +320,11 @@ export function timeline(store, space, { entityId, audiences } = {}) {
 // 從 seeds 沿事實走 hops 層；回傳碰到的實體集合與走過的（可見、當下成立的）事實。
 function walk(store, sp, space, seeds, { hops, at, isVisible }) {
   const facts = visibleFacts(store, space, isVisible).filter((f) => activeAt(sp, f, at ?? null));
+  const spaceOf = new Map();
+  const inSpace = (id) => {
+    if (!spaceOf.has(id)) spaceOf.set(id, get(store, 'SELECT space FROM entities WHERE id = ?', id)?.space ?? null);
+    return spaceOf.get(id) === space;
+  };
   const reached = new Map(); // id -> 層數
   for (const s of seeds) reached.set(s, 0);
   const used = new Map();
@@ -174,15 +334,16 @@ function walk(store, sp, space, seeds, { hops, at, isVisible }) {
   for (let layer = 1; layer <= Math.max(layers, 1); layer++) {
     const next = [];
     for (const f of facts) {
-      const sub = store.resolve(f.subject_id);
+      const sub = entitySubject(f) ? store.resolve(f.subject_id) : null; // 主體是敘事單位的事實不當成人物之間的關係
       const obj = f.object_entity ? store.resolve(f.object_entity) : null;
-      const subIn = frontier.includes(sub);
+      const subIn = sub != null && frontier.includes(sub);
       const objIn = obj != null && frontier.includes(obj);
       if (layers === 0 ? !subIn : !(subIn || objIn)) continue;
       used.set(f.id, f);
       if (layers === 0) continue;
       for (const other of [sub, obj]) {
-        if (other != null && !reached.has(other)) { reached.set(other, layer); next.push(other); }
+        // Task 13：只有這個空間的實體才算走到（別的空間的實體不進 reached、不當下一層的出發點）
+        if (other != null && !reached.has(other) && inSpace(other)) { reached.set(other, layer); next.push(other); }
       }
     }
     frontier = next;
@@ -191,9 +352,9 @@ function walk(store, sp, space, seeds, { hops, at, isVisible }) {
   return { reached, facts: [...used.values()] };
 }
 
-export function neighbors(store, space, entityId, { hops = 1, at, audiences } = {}) {
+export function neighbors(store, space, entityId, { hops = 1, at, audiences, work } = {}) {
   const sp = spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'neighbors');
+  const isVisible = scoped(visibility(store, audiences, 'neighbors'), scopeOf(store, space, work));
   const rid = store.resolve(entityId);
   if (entityRow(store, rid)?.space !== space) return { entities: [], facts: [] };
   const { reached, facts } = walk(store, sp, space, [rid], { hops, at, isVisible });
@@ -202,19 +363,21 @@ export function neighbors(store, space, entityId, { hops = 1, at, audiences } = 
   return { entities, facts };
 }
 
-export function search(store, space, query, { audiences, limit = 20 } = {}) {
+export function search(store, space, query, { audiences, limit = 20, work } = {}) {
   spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'search');
+  const isVisible = scoped(visibility(store, audiences, 'search'), scopeOf(store, space, work));
   const key = nameKey(query);
   if (!key) return [];
+  // Task 13：不先用 SQL 的 LIMIT 截斷再過濾（排名在前的全是看不到的紀錄時，後面可見的會被截掉）。
+  // 依排名逐列讀，每列先過可見範圍、狀態、更正濾網，湊滿 limit 筆就停。
   let rows;
   if (chars(key).length >= 3) {
-    rows = all(store, `SELECT kind, ref_id, text FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank LIMIT ?`,
-      space, quoteFts(query), limit * 5 + 50);
+    rows = store.db.prepare(`SELECT kind, ref_id, text FROM fts WHERE space = ? AND fts MATCH ? ORDER BY rank`)
+      .iterate(space, quoteFts(query));
   } else {
     const like = `%${String(query).normalize('NFKC').replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    rows = all(store, `SELECT kind, ref_id, text FROM fts WHERE space = ? AND text LIKE ? ESCAPE '\\' LIMIT ?`,
-      space, like, limit * 5 + 50);
+    rows = store.db.prepare(`SELECT kind, ref_id, text FROM fts WHERE space = ? AND text LIKE ? ESCAPE '\\'`)
+      .iterate(space, like);
   }
   const hits = [];
   const seen = new Set();
@@ -223,6 +386,7 @@ export function search(store, space, query, { audiences, limit = 20 } = {}) {
     if (!seen.has(k) && hits.length < limit) { seen.add(k); hits.push(h); }
   };
   for (const r of rows) {
+    if (hits.length >= limit) break;
     if (r.kind === 'entity' || r.kind === 'alias') {
       let src = r.ref_id;
       if (r.kind === 'alias') {
@@ -235,8 +399,8 @@ export function search(store, space, query, { audiences, limit = 20 } = {}) {
       if (e) push({ kind: 'entity', id: e.id, entityId: e.id, name: e.name, text: r.text });
     } else if (r.kind === 'fact') {
       const f = get(store, 'SELECT * FROM facts WHERE id = ?', r.ref_id);
-      if (f && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
-        push({ kind: 'fact', id: f.id, entityId: store.resolve(f.subject_id), text: r.text, fact: cleanFact(store, f, isVisible) });
+      if (f && shown(store, f, isVisible) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
+        push({ kind: 'fact', id: f.id, entityId: entitySubject(f) ? store.resolve(f.subject_id) : null, text: r.text, fact: cleanFact(store, f, isVisible) });
       }
     } else if (r.kind === 'episode') {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
@@ -269,6 +433,7 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
   const byId = new Map(entities.map((e) => [e.id, e]));
   const bySubject = new Map();
   for (const f of facts) {
+    if (!entitySubject(f)) continue;
     const sid = store.resolve(f.subject_id);
     if (!bySubject.has(sid)) bySubject.set(sid, []);
     bySubject.get(sid).push(f);
@@ -279,7 +444,9 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
     for (const f of fs) {
       const o = renderObject(store, f, isVisible);
       const since = f.valid_from ? `（自 ${f.valid_from}）` : '';
-      lines.push(`- ${f.predicate}：${o.text}${since}`);
+      // 第四輪 M-c：帶作品的事實標作品名（不帶 work 查詢時會列出各作品的說法，讀的人要分得出來）
+      const wt = f.work == null || f.work === '' ? null : (get(store, 'SELECT title FROM units WHERE id = ?', f.work)?.title ?? f.work);
+      lines.push(`- ${f.predicate}：${o.text}${since}${wt != null ? `（${wt}）` : ''}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
     }
   }
   if (episodes.length) {
@@ -298,9 +465,9 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
   return out.join('\n');
 }
 
-export function recall(store, space, { text, names, at, audiences, hops = 1, maxChars = 1500 } = {}) {
+export function recall(store, space, { text, names, at, audiences, hops = 1, maxChars = 1500, work } = {}) {
   const sp = spaceRow(store, space);
-  const isVisible = visibility(store, audiences, 'recall');
+  const isVisible = scoped(visibility(store, audiences, 'recall'), scopeOf(store, space, work));
   const textKey = nameKey(text);
   const exactKeys = new Set((names ?? []).map(nameKey));
   const seeds = [...scanNames(store, space, textKey, exactKeys, isVisible)];
@@ -316,8 +483,9 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
   for (let i = 0; i + 3 <= cs.length; i++) grams.add(cs.slice(i, i + 3).join(''));
   if (grams.size) {
     const q = [...grams].slice(0, 60).map(quoteFts).join(' OR ');
-    const rows = all(store, `SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
-      ORDER BY rank LIMIT 100`, space, q);
+    // 不先用 LIMIT 截斷再過濾（同 search）：依排名逐列讀，先過可見範圍與時間，湊滿 5 筆就停。
+    const rows = store.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
+      ORDER BY rank`).iterate(space, q);
     for (const r of rows) {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
       if (ep && isVisible(ep) && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) episodes.push(ep);
@@ -342,6 +510,230 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
   return { entities, facts, episodes, text: recallText(store, entities, facts, episodes, isVisible, maxChars) };
 }
 
+// 單一敘事單位：它的欄位、在場者（附名稱）、掛在它上面的事實（主體或客體是這個單位；例：揭露、埋於、收於）。
+// facts 只含可見、在 at 成立的（at 省略表示「現在」：還沒失效的），依寫入先後。客體是看不到的事實的那幾條整條不回傳。
+// work：給了就只在這個單位屬於那部作品時回傳（不屬於回 null）。找不到單位、或它在別的空間，回 null。
+// Task 8：work 要是這個空間的作品（不是就丟錯）；事實也過作品範圍與更正濾網。
+export function getUnit(store, space, unitId, { at, audiences, work } = {}) {
+  const sp = spaceRow(store, space);
+  const isVisible = scoped(visibility(store, audiences, 'getUnit'), scopeOf(store, space, work));
+  const row = typeof unitId === 'string' ? get(store, 'SELECT * FROM units WHERE id = ? AND space = ?', unitId, space) : null;
+  if (!row) return null;
+  if (work != null && workOf(store.db, row.id) !== work) return null;
+  const unit = toUnit(row);
+  const present = unit.present.map((id) => ({ id, name: entityRow(store, store.resolve(id))?.name ?? null }));
+  const facts = all(store, `SELECT * FROM facts WHERE space = ?
+      AND ((subject_kind = 'unit' AND subject_id = ?) OR (object_kind = 'unit' AND object_ref = ?)) ORDER BY hlc, id`,
+  space, row.id, row.id)
+    .filter((f) => shown(store, f, isVisible) && timeKnown(store, sp, f, ['valid_from', 'valid_to'])
+      && renderObject(store, f, isVisible).ok && activeAt(sp, f, at ?? null))
+    .map((f) => cleanFact(store, f, isVisible));
+  return { unit, present, facts };
+}
+
+// Task 8：目前帶待審閱標記的事實（客體鏈三層內有被更正的事實），只回看得到、在作品範圍內的 id（排序）。
+// audiences 必填（新的列表入口預設拒絕）。
+export function affectedFacts(store, space, { work, audiences } = {}) {
+  const isVisible = scoped(visibility(store, audiences, 'affectedFacts'), scopeOf(store, space, work));
+  spaceRow(store, space);
+  return visibleFacts(store, space, isVisible).filter((f) => f.needs_review).map((f) => f.id).sort();
+}
+
+// 一條事實的失效與取代事件（依寫入先後）。第二輪 I3：跟查事實同一套可見範圍規則——
+//   audiences 必填；對象事實不存在、不生效或看不到，整串不列（回空陣列）；
+//   事件的 byFact 指向看不到、不生效或不存在的事實時，那一欄清成 null 並標 hidden: true（不回那個 id）。
+//   事件本身沒有自己的可見範圍標籤，跟著對象事實。
+export function listEvents(store, space, factId, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'listEvents');
+  const f = typeof factId === 'string' ? get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', factId, space) : null;
+  if (!f || !wholeSeen(store, f, isVisible)) return [];
+  return all(store, 'SELECT * FROM fact_events WHERE space = ? AND fact_id = ? ORDER BY hlc, id', space, f.id).map((e) => {
+    const out = { eventId: e.id, kind: e.kind, at: e.at, byFact: e.by_fact, work: e.work, status: e.status, opId: e.op_id };
+    if (e.by_fact != null) {
+      const g = get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', e.by_fact, space);
+      if (!g || !wholeSeen(store, g, isVisible)) { out.byFact = null; out.hidden = true; }
+    }
+    return out;
+  });
+}
+
+// 一個相關事實看不看得到（第四輪 1：預設拒絕）：有資料列看它的 audience；沒有資料列、但有被擱置的操作要建立它
+// （任何空間、任何狀態的衝突），每一筆那種操作寫的 audience 都要看得到；判定不了（從來不存在的 id、操作沒寫 audience）算看不到。
+// Task 10 第四輪：客體引用鏈也要看得到（同 wholeSeen 的引用鏈規則）。有資料列時用 renderObject 逐層核對；
+// 被擱置的寫入，客體引用的事實要整筆看得到（wholeSeen）。衝突的對象本來就常是被擱置的事實，這條事實自己的 status 不看。
+function factSeen(store, isVisible, id) {
+  const f = get(store, 'SELECT * FROM facts WHERE id = ?', id);
+  if (f) return isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok);
+  const creators = all(store, "SELECT held_json FROM conflicts WHERE ref_kind = 'fact' AND ref_id = ?", id);
+  if (!creators.length) return false;
+  return creators.every((c) => {
+    let o = {};
+    try { o = JSON.parse(c.held_json ?? '{}'); } catch { return false; }
+    const d = o.type === 'supersede' || o.type === 'correct' ? o.data?.fact : o.data; // supersede、correct 的新事實
+    if (typeof d?.audience !== 'string' || !isVisible({ audience: d.audience })) return false;
+    const obj = d.object?.kind === 'fact' ? d.object.id : d.objectFact;
+    if (obj == null) return true;
+    const g = typeof obj === 'string' ? get(store, 'SELECT * FROM facts WHERE id = ?', obj) : null;
+    return !!g && wholeSeen(store, g, isVisible);
+  });
+}
+// 呼叫者是不是作者本人（全部可見範圍）：資料庫裡出現過的每一個 audience 都在 audiences 裡（第四輪 2、第五輪 1）。
+//   資料表：列舉 schema 裡每一張有 audience 欄位的表（facts、episodes、aliases……，之後新增的表自動涵蓋）；
+//   被擱置的操作：held_json 裡任何一層、名為 audience 的字串（判定不了的 held_json 算不是作者本人）。
+function audienceTables(db) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name)
+    .filter((t) => db.prepare(`PRAGMA table_info("${t.replaceAll('"', '""')}")`).all().some((c) => c.name === 'audience'));
+}
+function heldAudiences(o, out) {
+  if (Array.isArray(o)) for (const x of o) heldAudiences(x, out);
+  else if (o && typeof o === 'object') {
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'audience' && typeof v === 'string') out.add(v);
+      else heldAudiences(v, out);
+    }
+  }
+  return out;
+}
+export function fullScope(store, audiences) {
+  const allowed = new Set(audiences);
+  for (const t of audienceTables(store.db)) {
+    for (const r of all(store, `SELECT DISTINCT audience FROM "${t.replaceAll('"', '""')}"`)) if (r.audience != null && !allowed.has(r.audience)) return false;
+  }
+  for (const r of all(store, 'SELECT held_json FROM conflicts')) {
+    let o;
+    try { o = JSON.parse(r.held_json ?? '{}'); } catch { return false; }
+    for (const a of heldAudiences(o, new Set())) if (!allowed.has(a)) return false;
+  }
+  return true;
+}
+
+// 衝突清單（7b 第三輪 5、第四輪 2）：audiences 必填。
+//   作者本人（fullScope）：照舊回全部欄位（含說明自由文字、against、操作 id），facts 是全部相關事實、hiddenFacts 是 0。
+//   其他呼叫者：不回說明自由文字、against、衝突／操作／事件 id、hlc；只回種類、狀態、決議、看得到的相關事實、看不到的數量，
+//   以及由這些結構化欄位產生的固定樣板說明。至少一個相關事實看得到才列；沒有相關事實（例如時間點類）或全部看不到的不列。
+const KIND_LABEL = { double_supersede: '取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動',
+  decide_on_corrected: '定案的對象已被更正', decide_reject: '定案與退回互斥', batch_dependent: '同批依賴' };
+const REVIEW_KINDS = new Set(['double_correct', 'canon_downgrade']);
+export function listConflicts(store, space, { status, audiences } = {}) {
+  if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
+  const isVisible = visibility(store, audiences, 'listConflicts');
+  const full = fullScope(store, audiences);
+  const rows = all(store, `SELECT * FROM conflicts WHERE space = ? ${status ? 'AND status = ?' : ''} ORDER BY hlc, id`,
+    ...(status ? [space ?? null, status] : [space ?? null]));
+  const out = [];
+  for (const r of rows) {
+    let related = [];
+    try { related = JSON.parse(r.facts_json ?? '[]'); } catch { related = []; }
+    if (full) {
+      out.push({ conflictId: r.id, kind: r.kind, heldOp: r.held_op, against: r.against, detail: r.detail, status: r.status,
+        resolution: r.resolution, hlc: r.hlc, facts: related, hiddenFacts: 0 });
+      continue;
+    }
+    const visible = related.filter((id) => factSeen(store, isVisible, id));
+    if (!visible.length) continue;
+    const hidden = related.length - visible.length;
+    // Task 8 第二輪 I2：更正的兩種衝突給非作者本人時寫成同一種，不透露等級高低
+    const kind = REVIEW_KINDS.has(r.kind) ? 'correct_review' : r.kind;
+    const detail = `這筆${KIND_LABEL[kind] ?? '寫入'}衝突（${kind}）${r.status === 'pending' ? '還在待決定' : '已經決定'}；`
+      + `看得到的相關事實：${visible.join('、')}${hidden ? `；另有 ${hidden} 筆看不到的相關事實` : ''}。完整說明只有作者本人看得到`;
+    out.push({ kind, status: r.status, resolution: r.resolution, facts: visible, hiddenFacts: hidden, detail });
+  }
+  return out;
+}
+
+// ---- 待修復紀錄與出處查詢（Task 9；第二輪 C1：沿用查詢的引用可見範圍）----
+// 事實本身生效、看得到；客體鏈逐層核對（renderObject，引用看不到的事實就整筆不列）。不看作品範圍、
+// 不排除被更正的事實（文件還寫著舊句子，照樣要修）。輸出照 cleanFact 清掉看不到的引用欄位；
+// corrected_by（更正事件 id）指向的新事實看不到、不生效或不存在時也清成 null，只撤回的更正跟著對象事實（同 listEvents）。
+function docFacts(store, isVisible, rows) {
+  return rows.filter((f) => live(f) && isVisible(f) && (!f.object_fact || renderObject(store, f, isVisible).ok)).map((f) => {
+    const out = cleanFact(store, f, isVisible);
+    if (out.corrected_by != null && out.corrected_by !== '') {
+      const e = get(store, "SELECT by_fact FROM fact_events WHERE op_id = ? AND kind = 'correct' AND fact_id = ?", out.corrected_by, f.id);
+      const g = e?.by_fact != null ? get(store, 'SELECT * FROM facts WHERE id = ?', e.by_fact) : null;
+      if (!e || (e.by_fact != null && (!g || !wholeSeen(store, g, isVisible)))) out.corrected_by = null;
+    }
+    return out;
+  });
+}
+
+// 第二輪 I2：待修復紀錄與出處的三個讀取介面驗 audiences：非空陣列、每個都是合法的可見範圍標籤（字串），
+// 以集合完全相等比對。字串、空陣列、類陣列物件一律拒絕（不會被當成子字串比對）。
+function strictVisibility(store, audiences, who) {
+  if (!Array.isArray(audiences) || audiences.length === 0) throw new Error(`${who} 的 audiences 要是非空的可見範圍陣列`);
+  for (const a of audiences) checkAudience(a);
+  return visibility(store, audiences, who);
+}
+
+// 待修復的事實（doc_state = 'pending'），依 id 排序。audiences 必填。
+export function listRepairs(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = strictVisibility(store, audiences, 'listRepairs');
+  return docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND doc_state = 'pending' ORDER BY id", space));
+}
+
+// 出處的檔案與引用雜湊相同的事實（Task 12 匯入判重複用），依 id 排序。audiences 必填。
+export function findBySource(store, space, file, quoteHash, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = strictVisibility(store, audiences, 'findBySource');
+  return docFacts(store, isVisible, all(store, `SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL
+    AND json_extract(source_ref_json, '$.path') = ? AND json_extract(source_ref_json, '$.quote_hash') = ? ORDER BY id`, space, file ?? null, quoteHash ?? null));
+}
+
+// 帶出處的事實（check_sources 用），依 id 排序，回 [{ id, sourceRef }]。audiences 必填，規則同 listRepairs。
+export function sourceFacts(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = strictVisibility(store, audiences, 'checkSources');
+  return docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL ORDER BY id', space))
+    .map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
+}
+// 作者本機的全量檢查（命令列 check-sources）：不過可見範圍濾網，只看生效。只給作者自己的入口用，不接 MCP。
+export function authorSourceFacts(store, space) {
+  spaceRow(store, space);
+  return all(store, 'SELECT * FROM facts WHERE space = ? AND source_ref_json IS NOT NULL ORDER BY id', space)
+    .filter(live).map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
+}
+
+// 審閱清單（Task 10，設計 5.5）。audiences 必填（第二輪 I2 的規則：非空、每個都是合法標籤；預設拒絕）。待主線確認：計畫寫 listReview(space)。
+//   relayed：對話轉述的定案（canon = decided、relayed = 1），供作者事後覆核。
+//   proposedEndsHigher：生效的失效、取代事件，新事實是 proposed（或失效沒有 by），舊事實是 decided 或 source；依事件 hlc。
+//     舊事實、新事實（有的話）都要看得到才列（規則同 docFacts）。回 { eventId, oldFactId, newFactId }。
+//   unrated：等級是 proposed 的生效事實（依 id）。pendingConflicts：看得到的待決衝突數（同 listConflicts）。repairs：待修復紀錄數（同 listRepairs）。
+//   被退回（rejected）的事實不生效，不會出現在任何一欄。
+export function listReview(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = strictVisibility(store, audiences, 'listReview');
+  const seen = new Map();
+  const ok = (id) => {
+    if (!seen.has(id)) seen.set(id, docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE id = ?', id)).length === 1);
+    return seen.get(id);
+  };
+  const relayed = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'decided' AND relayed = 1 ORDER BY id", space));
+  const proposedEndsHigher = all(store, `SELECT e.id, e.fact_id, e.by_fact FROM fact_events e JOIN facts o ON o.id = e.fact_id LEFT JOIN facts n ON n.id = e.by_fact
+    WHERE e.space = ? AND e.status = 'active' AND e.kind IN ('end', 'supersede') AND o.canon IN ('decided', 'source')
+      AND ((e.kind = 'end' AND e.by_fact IS NULL) OR n.canon = 'proposed') ORDER BY e.hlc, e.id`, space)
+    .filter((e) => ok(e.fact_id) && (e.by_fact == null || ok(e.by_fact)))
+    .map((e) => ({ eventId: e.id, oldFactId: e.fact_id, newFactId: e.by_fact ?? null }));
+  const unrated = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'proposed' ORDER BY id", space));
+  return { relayed, proposedEndsHigher, unrated, pendingConflicts: listConflicts(store, space, { status: 'pending', audiences }).length,
+    repairs: listRepairs(store, space, { audiences }).length };
+}
+
+// 作者本機看退回、定案被擋的細節（第三輪 C1；命令列 review --blocked，不接 MCP）：不過可見範圍濾網。
+//   fact：目前的等級與狀態；ends：這條事實帶來的生效取代、結束（擋住退回），corrections：對它生效的更正（擋住定案）。依事件寫入先後。
+export function authorBlockers(store, space, factId) {
+  spaceRow(store, space);
+  const f = get(store, 'SELECT canon, status FROM facts WHERE id = ? AND space = ?', factId ?? null, space);
+  if (!f) throw new Error(`找不到事實：${factId}`);
+  const ends = all(store, `SELECT id, kind, fact_id, at FROM fact_events WHERE by_fact = ? AND status = 'active' AND kind IN ('end', 'supersede')
+    ORDER BY hlc, id`, factId).map((e) => ({ eventId: e.id, kind: e.kind, oldFactId: e.fact_id, at: e.at }));
+  const corrections = all(store, `SELECT id, by_fact, work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' ORDER BY hlc, id`, factId)
+    .map((e) => ({ eventId: e.id, newFactId: e.by_fact ?? null, work: e.work ?? null }));
+  // 第五輪：這條事實目前的等級與狀態（已定案、已退回、被擱置時 Store 只回固定文字）
+  return { fact: { canon: f.canon ?? null, status: f.status ?? 'active' }, ends, corrections };
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -349,5 +741,15 @@ export function attachQueries(store) {
   store.search = (space, q, opts) => search(memoized(store), space, q, opts);
   store.timeline = (space, opts) => timeline(memoized(store), space, opts);
   store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
+  store.getUnit = (space, id, opts) => getUnit(memoized(store), space, id, opts);
+  store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
+  store.listConflicts = (space, opts) => listConflicts(memoized(store), space, opts);
+  store.affectedFacts = (space, opts) => affectedFacts(memoized(store), space, opts);
+  store.listRepairs = (space, opts) => listRepairs(memoized(store), space, opts);
+  store.findBySource = (space, file, quoteHash, opts) => findBySource(memoized(store), space, file, quoteHash, opts);
+  store.sourceFacts = (space, opts) => sourceFacts(memoized(store), space, opts);
+  store.authorSourceFacts = (space) => authorSourceFacts(memoized(store), space);
+  store.listReview = (space, opts) => listReview(memoized(store), space, opts);
+  store.authorBlockers = (space, factId) => authorBlockers(memoized(store), space, factId);
   return store;
 }

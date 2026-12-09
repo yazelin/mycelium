@@ -24,6 +24,10 @@ jobs:
           git config --global user.name "ci"
           git config --global user.email "ci@example.com"
       # 零依賴，不需要 npm ci。用 bash 確保 Windows 上引號內的 glob 也照常運作。
+      # 擋住示範資料以外的作品內容；CI 沒有私人詞清單，只檢查長段敘述。
+      - name: 公開內容檢查
+        shell: bash
+        run: npm run check:content
       - name: 記憶核心測試
         shell: bash
         run: npm run test:core

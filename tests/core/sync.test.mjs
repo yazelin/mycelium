@@ -6,6 +6,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openStore } from '../../core/store.mjs';
 import { sync, rebuild, defaultCheckPrivate } from '../../core/sync.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
+import { dumpDb } from './helpers/threeway.mjs';
+import { importStory } from '../../core/import.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -17,7 +20,7 @@ const SP = 'demo';
 
 // 甲先建立空間並第一次 sync（推上空的遠端）；乙 clone 後開啟
 async function setup() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'remote.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openStore({ dbPath: path.join(root, 'a.db'), opsDir: path.join(root, 'a-ops') });
@@ -129,7 +132,7 @@ test('requirePrivate 預設檢查：非 GitHub 遠端拒絕', async () => {
 });
 
 test('第一次同步：遠端分支還不存在也不報錯', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openStore({ dbPath: path.join(root, 'a.db'), opsDir: path.join(root, 'ops') });
@@ -211,7 +214,7 @@ test('fetch 階段不持鎖：onFetched 回呼裡另一個 Store 可寫入', asy
 });
 
 test('遠端追蹤分支已存在但與遠端沒有共同歷史（上次第一次同步失敗）：仍能合併', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   // 乙先推上一段自己的歷史（初始化 commit 換個時間，不跟甲的撞成同一個 commit）
@@ -248,7 +251,7 @@ function openAt(root, name, date) {
 }
 
 test('第二台裝置用 init＋remote add（不是 clone）加入：第一次同步成功', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'));
+  const root = mkTmp('sync-');
   const bare = path.join(root, 'r.git');
   git(root, 'init', '--bare', '-q', bare);
   const a = openAt(root, 'a', '2020-01-01T00:00:00Z');
@@ -280,4 +283,61 @@ test('同步過後把 origin 改指無關的 repo：拒絕合併、不推送', a
   await assert.rejects(sync(a, { branch: 'main', requirePrivate: false }), /遠端的歷史跟上次同步的不一樣，可能設錯遠端，拒絕合併/);
   assert.equal(git(other, 'rev-parse', 'main').trim(), before);
   assert.ok(!a.listSpaces().some((x) => x.id === 'elsewhere'));
+});
+
+// ---- Task 15：1a 同步矩陣（經過真的 git 遠端；前面各任務的三向測試只模擬操作到達順序）。新增內容用虛構的甲、乙、丙。 ----
+const snap4 = (s) => dumpDb(s.db);
+const conv = { channel: 'conversation', ref: 'conv-t15', by: '作者', at: '2026-12-10', quote: '甲住城裡就這樣定了' };
+// 依 order 決定誰先同步，來回到兩邊都沒有新操作
+async function syncBoth(a, b, order) {
+  const [first, second] = order === 'a-first' ? [a, b] : [b, a];
+  for (let round = 0; round < 6; round++) {
+    const r1 = await sync(first, { branch: 'main', requirePrivate: false });
+    const r2 = await sync(second, { branch: 'main', requirePrivate: false });
+    if (round > 0 && r1.pulled === 0 && r2.pulled === 0) return;
+  }
+  throw new Error('同步來回六輪仍有新操作');
+}
+const IMPORT3 = [
+  { type: 'create_entity', data: { entityId: '@丙', type: 'person', name: '丙某' } },
+  { type: 'add_alias', data: { entityId: '@丙', alias: '阿丙' } },
+  { type: 'remember', data: { subjectId: '@丙', predicate: '住在', objectText: '山上', validFrom: '一', audience: 'public', author: '匯入' } },
+].map((r) => JSON.stringify(r)).join('\n');
+
+test('1a 同步矩陣：兩台離線各做一件，同步後兩台的資料表完全相同，而且與誰先同步無關', async () => {
+  for (const order of ['a-first', 'b-first']) {
+    const { a, b } = await setup();          // 既有的 setup 建的是 story 空間，章節 ['一', '二']
+    // setup 之後、離線之前：a 寫兩條 proposed 的事實 F1、F2 並同步給 b
+    const 甲 = a.upsertEntity(SP, { type: 'person', name: '甲某' }).entityId;
+    const F1 = a.remember(SP, { subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: '一', audience: 'public', author: 'a' }).factId;
+    const F2 = a.remember(SP, { subjectId: 甲, predicate: '喜歡', objectText: '茶', validFrom: '一', audience: 'public', author: 'a' }).factId;
+    assert.equal(a.db.prepare('SELECT canon FROM facts WHERE id = ?').get(F1).canon, 'proposed');
+    await syncBoth(a, b, 'a-first');
+    assert.equal(S(snap4(a)), S(snap4(b)));
+    // 離線：兩台各插一個時間點
+    a.insertTimePoint(SP, { id: 'x', label: 'x', after: '一' });
+    b.insertTimePoint(SP, { id: 'y', label: 'y', after: '一' });
+    // a 用對話來源定案 F1；b 用 proposed 更正 F1。a、b 各自 supersede F2（時間點都用「二」）。a 再匯入三行的一小批。
+    a.decide(SP, F1, conv);
+    b.correct(SP, F1, { fact: { objectText: '鄉下', canon: 'proposed' }, reason: '乙說寫錯了', audience: 'public' });
+    a.supersede(SP, F2, { at: '二', audience: 'public', objectText: '酒', author: 'a' });
+    b.supersede(SP, F2, { at: '二', audience: 'public', objectText: '水', author: 'b' });
+    const imp = importStory(a, SP, IMPORT3, { label: '三行' });
+    assert.equal(imp.written, 3);
+    await syncBoth(a, b, order);              // 依 order 決定誰先 sync，來回到兩邊都沒有新操作
+    assert.equal(S(snap4(a)), S(snap4(b)), order);   // snap4：helpers/threeway.mjs 的 dumpDb
+    assert.equal(a.listConflicts(SP, { status: 'pending', audiences: ['public'] }).length, 2, order);   // 定案對更正一筆、各自取代一筆
+    for (const s of [a, b]) {
+      assert.deepEqual(s.listConflicts(SP, { status: 'pending', audiences: ['public'] }).map((c) => c.kind).sort(), ['canon_downgrade', 'double_supersede'], order);
+    }
+    // 兩個時間點都在、匯入的事實查得到
+    assert.deepEqual(a.listTimePoints(SP).map((p) => p.id).filter((id) => ['x', 'y'].includes(id)).sort(), ['x', 'y']);
+    assert.ok(a.db.prepare("SELECT 1 FROM facts WHERE object_text = '山上'").get());
+    rebuild(a);
+    assert.equal(S(snap4(a)), S(snap4(b)), `${order}（重建後）`);
+  }
+});
+test('升級前快照：相容測試仍通過（全套裡已含，這裡只確認沒有被跳過）', () => {
+  const src = fs.readFileSync(path.resolve('tests/core/compat.test.mjs'), 'utf8');
+  assert.ok(!/\b(test|it)\.skip\(|\{\s*skip\s*:/.test(src), 'compat.test.mjs 裡不可以有略過的測試');
 });

@@ -199,7 +199,7 @@ test('負控制：少一筆 invalidate，快照就不同', () => {
   - `keep_first`：標 `resolved`。
   - 其他：有 `RESOLVERS[kind]` 就交給它；沒有的話 `take_second` 的預設做法是用 `{ retry: true }` 重新呼叫被擱置操作的處理函式，回傳不是 `'held'` 才標 `resolved`，否則維持 `pending`。`keep_both` 沒有專屬處理就維持 `pending`。
 - Produces（`core/store.mjs`）：`emit` 產生的操作在 `opVersion(type, data) === 2` 時帶 `v: 2`，否則不帶 `v`。新方法：
-  - `listConflicts(space, { status } = {}): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc }>`
+  - `listConflicts(space, { status, audiences }): Array<{ conflictId, kind, heldOp, against, detail, status, resolution, hlc, facts, hiddenFacts }>`（7b 第三輪 5：audiences 必填；衝突記結構化的相關事實 `conflicts.facts_json`，看不到的不列在 facts、說明裡換成「（看不到的事實）」，相關事實全看不到的衝突不列。第四輪 1：預設拒絕，相關事實沒有資料列時看被擱置的建立操作寫的 audience，判定不了（含從來不存在的 id）算看不到；連鎖擱置時上游那筆要建立的事實、決議時發現的依賴都寫進 facts_json。第四輪 2：audiences 沒涵蓋資料庫裡全部的 audience（不是作者本人）時，不回 detail 原文、against、衝突／操作／事件 id、hlc，只回 kind、status、resolution、facts（看得到的）、hiddenFacts 與固定樣板說明；至少一個相關事實看得到才列，沒有相關事實的衝突只對作者本人列。第五輪 1：作者本人的判定列舉 schema 裡每一張有 audience 欄位的表，加上被擱置操作 held_json 裡任何一層的 audience；靜態測試確保新增的 audience 欄位自動涵蓋。第五輪 2：`factDependents` 回 `{ kind: 'fact' | 'event', id }`，寫回相關事實時照種類轉換）
   - `resolveConflict(space, conflictId, choice): void`，找不到或不是 `pending` 丟錯。
 - Produces（`core/mcp.mjs`）：工具 `list_conflicts`、`resolve_conflict`。
 - Produces（`tests/core/helpers/threeway.mjs`）：
@@ -501,6 +501,82 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
 
 ### Task 7：事件表、主線快取、`supersede`
 
+**7a 之後的更新（2026-12-09，取代本節下文裡過時的指示；跟下文衝突時以這裡為準）**
+
+1. **版本 1 的 `remember`、`invalidate` 不再是 Task 6 時的樣子**，下文原本寫「UPDATE 一字不改」，改成「7a 之後現有的判斷、擱置與 UPDATE 都保留，不得移除或改寫」。這些判斷都排在 UPDATE 之前：
+   - 取代與失效只改同一個空間的事實。目標或 `by` 在別的空間，或別的空間有同 id 的事實被擱置，整筆擱置成 `cross_space_ref`。
+   - 目標、`by`、`sourceEpisode` 有一筆寫入被擱置，連鎖擱置成 `fact_ref_held`。
+   - 同 id 的事實已經存在：內容相同視為重送、照舊跑取代；內容不同擱置成 `fact_clash`。
+   - 時間點移除後同 id 重插過：沒帶世代資訊的 `validFrom`、`validTo`、`at` 擱置成 `time_point_reinserted`。
+
+   事件只在現有流程照舊執行到 UPDATE 之後才寫。被擱置的操作不寫事件（衝突紀錄已經留下）。下文寫的行號（「第 169–176 行」等）也已過時，改照函式名稱找（`apply.mjs` 的 `remember`、`invalidate`、`otherSpaceFact`、`crossHold`、`v1ReinsertWhy`）。
+2. **各類衝突的決議限制**。依 7a 第七輪逐種實跑（`tests/core/resolution-limits.test.mjs` 釘住，改了 retry 行為要一起改這張表）。沒有種類登記專屬的 `RESOLVERS`，`take_second` 一律帶 `retry` 重跑被擱置的操作，下表說明重跑時跳過哪些檢查。Task 7 新增的 `double_supersede` 等種類要在這張表登記，事件與快取的處理也要照這些限制：
+   - **只能保留先到者**（`take_second` 不套用，衝突維持 `pending`）：
+     - `unit_clash`、`merge_clash`、`alias_clash`、`fact_clash`、`episode_clash`：同 id 兩筆內容不同。
+     - `cross_space_ref`：版本 1 跨空間的相容例外。
+   - **改採後到者照套**（重跑時跳過造成擱置的那項比對）：
+     - `time_point_clash`、`time_point_reinserted`。
+     - 擺放比對不符的種類：`time_point_moved`（時間點的移動、移除比對 `fromNode`）、`fact_time_moved`、`episode_time_moved`（帶的節點跟現在的擺放不同）、`unit_moved`（`move_unit` 比對 `fromParent`、`fromPlaced`）。
+     - `unit_time_missing`，**只限建立單位**（`create_unit`）：重跑時照樣建立，不在清單裡的那一端時間留空（`units.mjs` 的 `createUnit`）。改單位時間（`update_unit`）造成的 `unit_time_missing` 不在此列，見下面「其他種類」。
+   - **連鎖擱置**（`time_point_ref_held`、`unit_ref_held`、`fact_ref_held`、`merge_ref_held`）：
+     - 重跑時照查上游，所以上游還在待決時 `take_second` 不套用。上游先改採後到者之後，這筆的 `take_second` 才會生效。
+     - 上游被選了保留先到者是永久的，這筆就永遠無法採用。Store 入口遇到這種情況會給改用別的對象或新 id 的做法。
+   - **其他種類**：重跑時條件照查，條件已經消失才會套用，否則維持待決。包括 `time_list_overwrite`；`unit_time_inverted`、`fact_time_inverted`；`fact_time_missing`、`episode_time_missing`、`update_unit` 造成的 `unit_time_missing`；時間點或錨點不存在、或已被引用不能移除的 `time_point_violation`。
+   - **`double_supersede`（7b，專屬的 `RESOLVERS`，不走 retry）**：擋住它的是另一筆 `active` 的取代時，`take_second` 撤下先到者（先到者的新事實沒被引用、撤下後重查仍通過才生效，否則維持待決並在 `detail` 說明）；`keep_both` 讓後到者改成取代先到者的新事實（`at` 要嚴格晚於它的開始、它在那時沒被擋住）。擋住它的是失效或事實自帶的結束時，`take_second`、`keep_both` 都維持待決，只能 `keep_first`。第二輪 I4 起，版本 2 `remember` 的 `supersedes` 遇到已有生效的取代也擱置成 `double_supersede`（`supersedes` 每一條一筆 held 事件，決議時整筆一起：被另一筆取代擋住的照上面處理，沒被擋住的照 `remember` 的 UPDATE 規則）；版本 1 維持 7a 的 `ignored`。
+   - **`double_correct`、`canon_downgrade`（Task 8，專屬的 `RESOLVERS`，不走 retry；`keep_both` 都不適用、維持待決）**：兩者都在 SAVEPOINT 裡整筆重查（舊事實還生效、同一個 `work` 值沒有別的生效更正、新事實還在），不過就維持待決並更新說明。`double_correct` 的 `take_second` 先在決議當下重新認出先到的更正（不憑 `against`），它的新事實被引用（`factDependents`，除了先到那筆事件本身都算）就維持待決、依賴寫回相關事實；撤下先到者（事件 `ignored`、新事實 `held`、`held_by` 是這筆衝突、清掉它寫的 `corrected_by`）之後再查等級，後到者低於舊事實就維持待決。`canon_downgrade` 的 `take_second` 是作者明示接受較低等級的更正，不再比等級。
+   - **`corrected_target`（Task 8 第二輪，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：被擱置的是取代、失效、`remember.supersedes`（對象不分作品已被更正，或更正它的新事實已被取代）。（第二輪曾把範圍跟現有更正互相包含的 `correct` 也擱置成這種，第三輪拿掉。）`take_second` 在 SAVEPOINT 裡把整筆操作重新套一次，所有檢查照常重查；取代、失效對不分作品已被更正的事實放行（更正的新事實沿用這次的終止），「新事實已被取代」不放行。又被擱置或資料有誤就整個退回、維持待決，說明寫重查沒過的理由。
+   - **`decide_on_corrected`、`decide_reject`（Task 10，專屬的 `RESOLVERS`；`keep_both` 不適用、維持待決）**：都在 SAVEPOINT 裡做，重套被擱置的那筆又被擱置或資料有誤就整個退回、維持待決並更新說明。`decide_on_corrected` 的 `take_second` 在決議當下重新認出對象生效的更正（不憑 `against`），逐筆撤下：更正的新事實被引用（`factDependents`）就維持待決、依賴寫回相關事實；否則事件 `ignored`、新事實 `held`（`held_by` 是這筆衝突）、清掉 `corrected_by`，再重套定案。`decide_reject` 的 `take_second` 先套一次重開的效果，再重套被擱置的定案或退回。
+   - `keep_first` 對所有種類都是永久決議，重播時照樣生效。
+3. **7b 開工前的待辦**（codex 第四、五次複審列的事件前置，7a 不實作，寫進 7b 計畫）：
+   - [ ] 定義事件引用的身分：`fact`、`by`、時間點、空間各自怎麼帶世代資訊（建立身分、節點），沒帶時怎麼核對。
+   - [ ] `supersede` 建立的新事實登記進 `HELD_TARGET`，讓它被擱置時，引用它的操作會連鎖擱置。
+   - [ ] `refFact` 要攔下「已有資料列、但 `status = held`」的事實（Task 7 會把事實改成 `held`，不再只靠衝突表）。
+   - [ ] `take_second` 撤下先到者時（例如 `double_supersede` 把先到的事件改 `ignored`、新事實改 `held`），重新檢查已經引用先到者的操作，並留下紀錄；不能讓依賴靜默失效。
+   - [ ] 驗證事件表與主線快取：補三向一致、每種到達順序、決議後重播的測試，以及負控制。
+
+**7b 設計補充（2026-12-09，7b 開工前寫；跟下文衝突時以這裡為準）**
+
+原則：寧可誤報（多一筆待決衝突），不可漏報、不可靜默丟資料；版本 1 在沒有衝突紀錄時重播結果不變；7a 的判斷、擱置與 UPDATE 全部保留，事件只加在 UPDATE 之後。
+
+1. **資料表**。`fact_events` 照下文的欄位，另加 `src`（`'v1'` 或 `'v2'`：寫這筆事件的操作是不是版本 2 以上）。`facts` 加 `status`（預設 `'active'`）、`route`、`own_valid_to`、`held_by`（事實變成 `held` 時，讓它不生效的那筆衝突 id；`refFact` 的擱置說明與 `against` 用它）。
+2. **事件引用的身分與世代核對**。事件不自己帶身分，身分由寫事件的操作帶、套用時核對；核對不過，操作整筆擱置，不寫事件。
+
+   | 引用 | `supersede`（版本 2，新操作） | `invalidate` 版本 2（7a 已有） | 版本 1（`remember.supersedes`、`invalidate`） |
+   |---|---|---|---|
+   | 對象事實 `fact_id` | `oldFactId`＋`oldFactGen`（寫入當下它的 `created_op`），`refFact` 核對。沒帶、對不上、它的寫入被擱置、資料列在但 `status = held`：`fact_ref_held`。從來不存在、在別的空間：丟錯（略過並警告） | `factId`＋`factGen`，同左 | 不帶身分。7a 的規則照舊：那個 id 有寫入沒生效（衝突表，7b 起也含 `status = held` 的資料列）就 `fact_ref_held`；在別的空間或別的空間有同 id 被擱置就 `cross_space_ref`；從來不存在照舊（`remember` 的事件記 `ignored`，`invalidate` 也記一筆 `ignored`） |
+   | `by_fact` | 這筆操作自己建立的新事實（身分就是這筆操作 id） | `by`＋`byGen`，`refFact` 核對 | `remember`：這筆自己的 `factId`；`invalidate` 的 `by`：7a 規則照舊，不帶身分 |
+   | 時間點 `at` | `at`＋`atGen`（章節軸寫入當下所在的節點），`pointWhy`：不在清單 `fact_time_missing`；被移動、移除後重插、沒帶節點 `fact_time_moved`（改採後到者放行）。新事實的 `validTo`＋`validToGen` 同一套。日期軸沒有時間點，只比字串 | `at`＋`atGen`，同左 | 不帶節點。7a 的 `v1ReinsertWhy` 照舊（移除後重插過擱置成 `time_point_reinserted`） |
+   | 空間 | 事件的 `space` 等於操作的空間；`refFact` 確認對象在同一個空間 | 同左 | 7a 的空間條件照舊 |
+   | 先後 | `at` 跟舊事實的 `valid_from` 是同一個 id：丟錯（Store 會先擋，提示改用 `correct`）；`at` 排在 `valid_from` 之前（另一台並行移動時間點造成）：擱置成 `fact_time_inverted`，不丟錯（丟錯等於靜默略過）。新事實的 `validTo` 早於 `at` 也是 `fact_time_inverted` | 7a 照舊 | 不檢查（歷史語意） |
+
+   `route` 非空：丟錯（第 2 步才開放，Store 先擋）。新事實帶 `validFrom` 或 `supersedes`：丟錯（新事實的開始就是 `at`）。新事實的客體用了不認得的引用種類：跟 `remember` 一樣擱置成 `fact_kind_unknown`（`unknownRefKind` 也看 `supersede.fact`）。新事實的 id 已經存在：`fact_clash`。
+3. **`supersede` 的套用順序**：格式丟錯 → 舊事實與新事實的引用核對（擱置）→ `fact_clash` → 其他擱置 → 建立新事實 → 判斷能不能取代（下文第 3 步，另外：舊事實的終止時間比不出先後時也算擋住）→ 擋住就新事實與事件 `held`、`held_by` 填這筆衝突，擱置成 `double_supersede`（`against` 是擋住它的事件 id；擋住它的是 `own_valid_to` 時是舊事實 id）；否則事件 `active`、`refreshCache`。被擱置在「建立新事實」之前的，不寫事實也不寫事件（跟 `remember` 相同）。
+4. **`HELD_TARGET.supersede = ['fact', fact.factId]`**：`supersede` 被擱置（任何種類），衝突表就記下它要建立的事實 id，之後只憑 id 引用它的版本 1 操作連鎖擱置；帶身分的版本 2 操作由 `refFact` 擋（見第 5 點）。
+5. **`refFact` 擋 `status = held`**：資料列在、身分也對，但 `status` 不是 `active`，回 `fact_ref_held`，`against` 是 `held_by`（沒有就用 `created_op`）。`heldFactWrite`（版本 1 只憑 id）同樣查資料列的 `status`。Store 寫入前也查，訊息說那條事實被擱置。查詢一律只回 `status = 'active'` 的事實：`visibleFacts`、`search` 的事實分支、`renderObject`（客體是不生效的事實就整條不呈現）、`cleanFact`（`superseded_by` 指向不生效的事實清成 null）、`getUnit`、`Store.remember` 的 `sameKindActive`。`listEvents`（MCP `list_events`）同一套規則（第二輪 I3）：`audiences` 必填；對象事實不存在、不生效或看不到就回空陣列；事件的 `by_fact` 看不到、不生效或不存在時，`byFact` 清成 null 並標 `hidden: true`。事件沒有自己的可見範圍標籤，跟著對象事實。
+6. **`RESOLVERS.double_supersede`**：
+   - `take_second`：只在 `against` 是一筆 `active`、`kind = supersede` 的事件時才可能生效（擋住它的是失效或舊事實自帶的結束時，維持待決，只能 `keep_first`）。依序檢查：
+     1. **依賴**：先到事件的新事實 Fa 若已被引用（`status` 為 `active` 或 `held` 的事實以它為客體；`active` 或 `held` 的事件以它為對象或 `by_fact`，先到事件本身除外），不撤下，維持待決，衝突的 `detail` 改寫成「先到的新事實 Fa 已被 X、Y 引用，改採後到者會讓這些引用失去依據；這次選擇不生效。可以改選 keep_both，或保留先到者」。這就是撤下前的重查與紀錄：依賴不會被靜默改成指向不生效的事實。之後才寫進來、引用 Fa 的操作，Fa 已經是 `held`，由第 5 點擱置成 `fact_ref_held`。
+     2. 撤下先到者（事件改 `ignored`、Fa 改 `held`、`held_by` 填這筆衝突）之後，用同一套「能不能取代」重查後到者，並重查 `at` 還嚴格晚於舊事實的 `valid_from`、新事實的區間不倒置（時間點可能被並行移動過）。仍被擋就整個退回、維持待決並更新 `detail`。
+     3. 通過就後到的事件與新事實改 `active`、`held_by` 清空，`refreshCache(舊事實)`，回 `true`。
+   - `keep_both`：後到的事件改成取代 Fa（`fact_id = Fa`）。條件：`against` 是 `active` 的 `supersede` 事件、Fa 是 `active`、後到的 `at` 嚴格晚於 Fa 的 `valid_from`、Fa 在那個時間點沒被擋住（同第 3 步的判斷）。符合就事件與新事實改 `active`、兩條舊事實都 `refreshCache`；不符合回 `false`，維持待決。Fa 不被撤下，不必查依賴。
+   - `keep_first`：照舊是永久決議；重播時 `applyDeclined` 照常試一次，仍被擋住就留原本的衝突（新事實維持 `held`）。
+   - **第三輪 2、3、6**：決議整筆一起（被擱置操作的每一條事件）：每一條都重查時間先後與目標狀態（沒被擋住的那條也要；舊事實已結束的照 UPDATE 規則記 `ignored`），任一條不過整筆不套、維持待決並在 `detail` 列原因；`take_second` 的依賴檢查不排除這筆自己的事件；啟用前核對每一筆要生效的事件的對象都還生效；`keep_both` 時同一筆的好幾條改接到同一個先到新事實，只留一筆生效、其餘記 `ignored`，不被自己剛接上的那條擋住。`cacheProblems` 也檢查生效的事件不指向不生效的事實。
+   這幾條登記進上面第 2 點的決議限制表，`tests/core/resolution-limits.test.mjs` 釘住。
+7. **主線快取與三向一致**：
+   - 版本 2 的 `supersede` 與決議處理函式改完事件就呼叫 `refreshCache`；`remember`（版本 1、2）與 `invalidate`（版本 1、2）照 7a 的 UPDATE，不呼叫 `refreshCache`。
+   - 快取一致的定義（`tests/core/helpers/events-check.mjs` 的 `cacheProblems`）：每條事實的 `valid_to` 等於「`active`、`route` 為空的 `end`、`supersede` 事件的 `at`，加上 `own_valid_to`」裡最早的一個；`superseded_by` 等於那一個的 `by_fact`（`own_valid_to` 是 null）。沒有任何有時間的終止時，`superseded_by` 等於最後一筆沒有時間的生效取代的 `by_fact`（舊格式 `remember` 不給 `validFrom`，第二輪 I1）。每條事實最多一筆生效的取代事件，不論有沒有時間（全是版本 1 的事件除外：舊程式允許沒有時間的取代之後再被取代）。「已有生效的取代」的判斷（`supersedeBlocker`、`Store.supersede`）也不論有沒有時間。例外只有一種：事實有 `active` 的 `end` 事件時，`invalidate` 的 UPDATE 是 `COALESCE(by, superseded_by)`（舊程式的語意），`superseded_by` 可以是任一筆 `active` 事件的 `by_fact`。版本 1 的整份清單換序（舊程式寫的）可以讓快取跟事件的最早者不同，這種空間不檢查。
+   - 時間點移動（`ORDER_CHECKS`）與版本 2 的整份清單（`newlyInverted` 另加的事件檢查）：會讓 `active` 的事件早於事實的 `valid_from`，或讓某條事實「最早的終止」換成另一筆，一律擱置或拒絕（設計 5.1：所有引用它的事實與事件的先後關係都不變才允許）。版本 1 的清單照舊。
+   - `REF_COUNTERS` 加 `fact_events.at`，只算版本 2 的 `active`、`held` 事件：版本 1 的事件（含 `ignored`）不算，版本 1 的整份清單拿掉點的結果才跟以前一樣；版本 1 生效中的終止已經在 `facts.valid_to` 裡被算到。另外，涉及版本 2 事件的事實（有任何版本 2 事件以它為對象），`own_valid_to` 也算引用（第二輪 I2：快取被取代蓋過之後原本的結束點不在 `valid_to` 裡，不算就能被移除）；移除時間點與整份清單都經過這個計數。只有版本 1 事件的事實不算。`cacheProblems` 也檢查這種事實的 `own_valid_to` 在清單裡。第三輪 4：`facts` 加 `created_v`（建立它的操作版本），版本 2 以上建立的事實不論之後的事件版本，`own_valid_to` 一律算引用；純版本 1 建立、只有版本 1 事件的照舊。
+   - 三向一致的驗收：`assertThreeWay` 的傾印含 `fact_events` 與 `facts` 的新欄位；每次套用後 `cacheProblems` 為空；各到達順序（`assertEveryArrival`）結果相同；決議後整份重播結果相同。
+7a. **第二輪 I4（主控裁定）**：版本 2（及之後）`remember` 的 `supersedes`，要取代的事實已有生效的取代（不論有沒有時間）時，比照 `supersede` 整筆擱置成 `double_supersede`：新事實 `held`（`held_by` 是這筆），每一條取代都寫一筆 `held` 事件，`against` 是第一筆擋住它的取代事件；作者在待決清單決議（第 6 點，`take_second` 照樣先查依賴、撤下後重查；`remember` 的 `at` 可以跟舊事實的開始相同）。已經被失效結束、沒有取代的舊事實照 7a 記 `ignored`。版本 1 不變。第三輪 1：版本 1 的例外只限相關事件全是版本 1；版本 1 的 `remember` 要取代的事實已有版本 2（以上）寫的生效取代（不論有沒有時間）時，同樣擱置成 `double_supersede`（新事實與事件 `held`）。
+8. **版本**：`supersede` 是新操作類型，寫 `v: 2`；舊程式（7a 的 `OP_VERSION = 3`、更早的 2）遇到不認得的類型會丟 `UnsupportedOpError` 停下（用 `old-core` 取 8065cb8 實測）。現有操作類型不加新欄位，所以不升 `OP_VERSION`。重播語意改了（事件、`refFact` 擋 `held`、先後檢查與引用計數多了事件），`REPLAY_REV` 改成 8。
+9. **測試與負控制**：
+   - 定向：下文 Step 1 的八個測試；每種身分欄位沒帶、對不上、被擱置；`refFact` 擋 `held`；連鎖擱置（版本 1 只憑 id、版本 2 帶身分）；`take_second` 的依賴檢查與重查；`keep_both`；Store 的五種拒絕；MCP 的 `supersede`、`list_events`。
+   - 排列：兩筆 `supersede` 加一筆版本 1 取代、加一筆失效的每種到達順序；決議前後各一組。
+   - 決議後重播：`take_second`、`keep_both`、`keep_first` 之後整份重建、晚到更早的取代（Review Focus 3）。
+   - 性質測試：新檔 `tests/core/events.property.test.mjs`，三台裝置隨機寫版本 1／2 的取代、失效、`supersede`（含過期的身分）、移動時間點、決議；每筆的結局恰好一種，每套用一筆後 `cacheProblems` 為空、沒有 `active` 事實引用不生效的事實、每條事實最多一筆 `active` 的 `supersede` 事件；抽樣三向比對。五組種子。
+   - 負控制（`negctl7b.py`，沿用 7a 的清單再加）：拿掉 `visibleFacts` 的 `status` 濾網；版本 1 路徑改呼叫 `refreshCache`；拿掉 `HELD_TARGET.supersede`；`refFact` 不擋 `held`；`take_second` 不查依賴；`take_second` 不重查；`refreshCache` 不看 `own_valid_to`；`REF_COUNTERS` 不算事件；`ORDER_CHECKS` 不看事件；拿掉 `oldFactGen`、`atGen` 的核對；`double_supersede` 改成不擱置。
+
 **Files:**
 - Create: `core/events.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`invalidate` 第 169–176 行、`HANDLERS`）、`core/store.mjs`（`TABLES`、`remember` 裡的 `sameKindActive` 查詢、新方法、鎖包裝清單）、`core/query.mjs`（`visibleFacts` 第 84–95 行、`renderObject`、`search` 第 203–245 行、`getUnit`）、`core/timepoints.mjs`、`core/mcp.mjs`
@@ -510,8 +586,8 @@ test('引用種類可擴充：測試裡臨時登記一種 demo 種類，remember
 - Consumes：`holdOp`、`RESOLVERS`、`V2_TYPES`、`REF_COUNTERS`、`ORDER_CHECKS`、`cmpTime`。
 - 資料表：`fact_events(id TEXT PRIMARY KEY, space TEXT, fact_id TEXT, kind TEXT CHECK(kind IN ('end','supersede','correct')), route TEXT, at TEXT, by_fact TEXT, work TEXT, status TEXT CHECK(status IN ('active','ignored','held')), op_id TEXT, hlc TEXT)`，索引 `fact_events(fact_id)`、`fact_events(space, route, at)`。`facts` 加 `status TEXT DEFAULT 'active'`、`route TEXT`、`own_valid_to TEXT`。
 - **版本 1 的操作怎麼寫事件（照這裡做，相容快照靠它）**：
-  - `remember`：`own_valid_to = data.validTo`。對 `supersedes` 的每個舊事實，保留現有那句 UPDATE 一字不改，再加一筆 `supersede` 事件（`id = op.id + ':s' + 序號`、`at = validFrom`、`by_fact = factId`）；那句 UPDATE 有改到列，事件是 `active`，否則 `ignored`。
-  - `invalidate`：保留現有的判斷與 UPDATE 一字不改，再加一筆 `end` 事件（`id = op.id`）；有改到列是 `active`，提早返回的是 `ignored`。
+  - `remember`：`own_valid_to = data.validTo`。對 `supersedes` 的每個舊事實，保留 7a 之後現有的全部判斷、擱置與那句 UPDATE（見本節開頭「7a 之後的更新」第 1 點），只在那句 UPDATE 照舊執行之後再加一筆 `supersede` 事件（`id = op.id + ':s' + 序號`、`at = validFrom`、`by_fact = factId`）；那句 UPDATE 有改到列，事件是 `active`，否則 `ignored`。
+  - `invalidate`：保留 7a 之後現有的全部判斷、擱置與 UPDATE（同上），只在照舊執行到 UPDATE 之後再加一筆 `end` 事件（`id = op.id`）；有改到列是 `active`，提早返回的是 `ignored`。
   - 版本 1 的操作不呼叫 `refreshCache`。
 - **版本 2 的 `supersede` 操作**：`data = { oldFactId, at, route, fact }`，`fact` 的形狀等於 `remember` 的 `data`（含 `factId`），新事實的 `valid_from = at`。依序：
   1. 舊事實不存在、`route` 非空、舊事實有 `valid_from` 而 `at` 不嚴格晚於它：丟錯。
@@ -600,6 +676,90 @@ test('supersede 帶非空 route：Store 丟「路線在第 2 步才開放」', (
 
 ### Task 8：等級、`correct`、作品範圍
 
+**7b 之後的更新（2026-12-09，Task 8 開工前寫；跟下文衝突時以這裡為準）**
+
+原則照 7a／7b：寧可誤報不可漏報、不可靜默丟資料或丟效果；版本 1 在沒有衝突紀錄時重播結果與 8065cb8 逐欄相同；7a、7b 的判斷、擱置與 UPDATE 全部保留。
+
+1. **操作格式版本 4**。`canon`、`work`、`workGen`、`sourceRef` 是新欄位：7b 結束時的程式（a69eff0，`OP_VERSION = 3`）會把版本 2、3 的 `remember` 照套、把這些欄位當沒看見，等於靜默丟掉等級與作品範圍。所以：
+   - `registry.mjs` 加 `V4_FIELDS`（`remember`：`canon`、`work`、`workGen`、`sourceRef`）與 `V4_WHEN`（`supersede`：新事實帶這幾個欄位；`correct`：一律）；`opVersion` 取各條件的最大值。
+   - `OP_VERSION` 升為 4。舊程式（a69eff0、8065cb8）遇到版本 4 的操作或不認得的 `correct` 一律停下（`old-core` 實測），對照組：同一筆寫成版本 3 時 a69eff0 會照套並丟掉 `canon`。
+   - 小說空間的 `remember` 一律帶 `canon`（缺省 `'proposed'`），所以一律寫版本 4；`supersede` 在小說空間也一律帶新事實的 `canon`（缺省 `'proposed'`，設計 5.5：小說空間的新事實預設 `proposed`）與 `work`（缺省沿用舊事實的作品），一律寫版本 4。社交空間的 `remember`、`supersede` 維持原本的版本，給 `canon`、`work`、`sourceRef` 丟錯。
+2. **資料表**。`facts` 加 `canon`、`work`、`corrected_by`、`source_ref_json`（`sourceRef` 原樣存 JSON；Task 9 加驗證與 `doc_state`，不再加這一欄）。`REPLAY_REV` 升為 13。
+3. **`work` 是引用**（指向作品單位），跟其他引用一樣帶建立身分 `workGen`，套用層用 `REF_KINDS.unit.check` 核對（對不上、被擱置：`fact_ref_held`）；指到的單位不是作品、或不存在：丟錯。`remember`、`supersede` 的新事實、`correct`（`data.work` 與 `fact.work`）共用 `factV2Check` 的這段。
+4. **`correct` 操作**：`data = { oldFactId, oldFactGen, fact?, work?, workGen?, reason, canon? }`，版本 4。
+   - 舊事實用 `refFact` 核對身分（沒帶、對不上、被擱置、`status = held`：`fact_ref_held`）。
+   - 新事實沒給 `validFrom` 時沿用舊事實的 `valid_from`（套用層讀已核對身分的舊事實那一列；時間點核對用它現在的節點，等於不另外比對擺放）；`work` 依序取 `fact.work`、`data.work`、舊事實的 `work`（下文只寫沿用舊事實，但續作的更正要讓新事實屬於續作，否則查原作會同時看到新舊兩種說法）；`canon` 缺省在小說空間是 `'proposed'`。`route` 一律丟錯（第 2 步才開放）。新事實不能帶 `supersedes`。
+   - **Store 另加**：舊事實已經結束（`valid_to` 非空，被取代或失效）而新事實沒給 `validTo` 時，Store 把舊事實的 `valid_to` 寫成新事實的 `validTo`（帶節點）。不然更正一條已被取代的事實，新事實會跟取代它的那條同時成立。套用層不推這個值（寫在操作裡、看得到）。
+   - 套用順序：格式丟錯 → 不認得的引用種類（`fact_kind_unknown`）→ 引用核對（舊事實、作品、新事實的主客體與時間）→ `fact_clash` → 其他擱置 → 建立新事實 → 同一事實、同一個 `work` 值已有生效的更正：新事實與事件 `held`，擱置成 **`double_correct`**（`against` 是先到的更正事件）→ 空間是 `story` 而這次的等級低於舊事實目前的等級：新事實與事件 `held`，擱置成 `canon_downgrade`（`against` 是舊事實 id）→ 否則事件 `active`，`work` 為空時 `facts.corrected_by = 事件 id`。被擱置在建立新事實之前的，不寫事實也不寫事件。
+   - 下文寫「同一 work 已有生效更正擱置成 `double_supersede`」，改成新種類 `double_correct`：`double_supersede` 的決議處理只認取代事件（`activeSupersedes`、`supersedeBlocker`），混進更正事件會讓那段的每一條重查都要分辨種類；分開登記比較不會漏。
+   - `HELD_TARGET.correct = ['fact', fact.factId]`；`TIME_REF_OPS` 加 `correct`；`relatedFacts` 認得 `correct`（舊事實、新事實的客體、新事實）；`unknownRefKind` 也看 `correct.fact`。
+5. **決議**（登記進 Task 7 的決議限制表、`tests/core/resolution-limits.test.mjs` 釘住）：
+   - `canon_downgrade`：`take_second` 在 SAVEPOINT 裡整筆重查：舊事實還生效、同一個 `work` 值沒有別的生效更正、新事實還在；通過才把事件與新事實改 `active`、`work` 為空時填 `corrected_by`。不過就維持待決並更新 `detail`。`keep_both` 不適用（維持待決）。
+   - `double_correct`：`take_second` 先查先到更正的新事實有沒有被引用（`factDependents`，不排除這筆自己的事件），有就維持待決並把依賴寫回相關事實；沒有才撤下先到者（事件 `ignored`、它的新事實 `held`、`held_by` 填這筆衝突），再整筆重查：舊事實還生效、等級不低於舊事實（低就維持待決，說明要先保留先到者再另寫一筆更正）；通過才啟用後到者並把 `corrected_by` 換成它。`keep_both` 不適用（同一範圍兩種更正沒有先後可言）。
+   - `keep_first` 照舊是永久決議。
+6. **查詢**：`recall`、`getEntity`、`search`、`timeline`、`neighbors`、`getUnit` 加 `work`；給了就要是這個空間的作品單位，否則丟錯。共用的濾網（`visibleFacts`、`search` 的事實分支、`renderObject`、`cleanFact`、`getUnit`、`Store.remember` 的 `sameKindActive`）加「作品範圍外不回傳」與「已被更正不回傳」。客體是被更正的事實時照下文標 `needs_review`；客體在作品範圍外，跟看不到一樣整條不呈現。待審閱的標記與 `affected` 都只追三層客體鏈。
+   - `affectedFacts(space, { work, audiences })`：**`audiences` 必填**（新的列表入口預設拒絕），只回看得到的事實 id。
+   - `Store.correct` 多一個 `audience`（這次根據的資訊範圍，預設 `'public'`）：比照 `supersede` 做 `checkWidth`；回傳的 `affected` 只列 `public` 與這個 `audience` 看得到的事實，另回 `hiddenAffected`（看不到的數量）。等級較低時錯誤物件的 `existing` 在舊事實看得到時是那一列，看不到時只有 `{ id }`。
+7. **主線快取檢查**：`cacheProblems` 加兩條：`corrected_by` 等於那條事實唯一一筆 `work` 為空、生效的更正事件的 id（沒有就是空）；同一條事實、同一個 `work` 值最多一筆生效的更正。
+8. **負控制**（`negctl8.py`，沿用 7b 的清單，目標被改到的在 `MOVED8` 明列）：拿掉 `V4_FIELDS`、`V4_WHEN`；`canon: decided` 不丟錯；`double_correct`、`canon_downgrade` 不擱置；決議不查依賴、不重查；`corrected_by` 不寫；查詢不濾更正、不濾作品範圍；`needs_review` 不標；`affectedFacts` 不要求 `audiences`；`HELD_TARGET.correct`；`cacheProblems` 的兩條新檢查。
+
+**Task 8 第二輪（2026-12-09，獨立審查 myc-1a2-task8-review1.md 之後；跟上文衝突時以這裡為準）**
+
+1. **C1 已被更正的事實**：
+   - 更正的新事實由快取沿用舊事實的終止：新事實是生效更正事件的 `by_fact` 時，被更正那條存下的 `valid_to`、`superseded_by` 算新事實的一個終止，跟自己的事件、自帶的結束取最早的（平手時沿用的優先）。舊事實的快取一變（版本 1、2 的 UPDATE、`refreshCache`、決議）就往下重算；上面第 4 點「Store 複製舊事實的 `valid_to`」作廢。沿用的取代也擋住對新事實的取代；時間點換序時沿用的終止也不能換掉最早者。
+   - Store：`supersede`、`invalidate`、`remember.supersedes` 指向不分作品已被更正的事實一律拒絕，指引改對新事實操作；更正它的新事實已被取代時，取代舊事實也拒絕。只在作品範圍內被更正的事實照常可以取代、失效（原作的時間線要能往下走，範圍內的新事實沿用終止）。
+   - 套用層：同樣情況（版本 1、2、4）擱置成新種類 **`corrected_target`**，不寫事實與事件。決議：`take_second` 在 SAVEPOINT 裡整筆重套、所有檢查重查（只放行「不分作品已被更正」這一條），`keep_both` 不適用。登記在 Task 7 的決議限制表。
+2. **I1、M4 可見範圍**：`correct` 的 `audience` 必填（Store、MCP）。新事實（`correct`、`supersede`、`remember.supersedes`）沿用舊事實的主詞、謂詞或受詞任一項時，可見範圍要跟舊事實相同（舊事實公開則不限）。上面第 6 點「`audience` 預設 `'public'`」作廢。只由 Store 檢查（套用層的操作裡欄位都是明寫的）。
+3. **I2 看不到舊事實**：Store 不比等級、錯誤不帶 id 與等級，照寫操作（套用層擱置成 `canon_downgrade` 也留著），回傳形狀跟生效時一樣、另附固定提醒 `notice`。衝突清單給非作者本人時 `double_correct`、`canon_downgrade` 一律寫成 `correct_review`。
+4. **I3 作品範圍**：新事實的作品要等於更正的範圍（不分作品時等於舊事實的作品），Store 拒絕、套用層當格式錯略過。同一條事實上範圍互相包含（一筆不分作品，或作品的 `based_on` 鏈含另一部）的兩筆更正不同時生效：Store 拒絕並指引更正那筆的新事實，套用層擱置成 `corrected_target`，三種更正決議都重查；`cacheProblems` 加檢查。`based_on` 建立後不能改，判斷結果固定。
+5. **M1**：`correct` 回傳的 `affected` 只列在這次範圍查詢時會出現的事實。**M2**：`canon_downgrade` 目前只會由同步進來的操作或看不到舊事實的 Store 寫入產生；作者直接接受較低等級的更正要等 Task 10 的 `decide`，`double_correct` 的說明照此改寫。**M3 效能待辦**：`corrected()`、`needs_review` 每條客體事實多查一次事件表（有 `fact_events(fact_id)` 索引），`affectedOf` 每層查客體（加了 `facts(object_fact)` 索引，配合既有的 `facts(object_kind, object_ref)`）；資料量大時再考慮把「被更正的範圍」快取在事實上。
+6. 重播語意改了，`REPLAY_REV` 升到 14。
+
+**Task 8 第三輪（2026-12-09；跟上文衝突時以這裡為準）**
+
+**待亞澤確認（主控 12-09 依推薦先做）**：第二輪第 4 點「範圍互相包含的兩筆更正不同時生效」會讓原作卡死（續作有了範圍內的更正之後，原作就不能再做不分作品或原作範圍的勘誤），改成「最具體範圍勝出」：
+
+1. **查詢**：給了 `work = W` 時，一條更正的新事實，若被更正的那條事實在 W 的作品鏈上另有範圍較具體的生效更正（鏈上越靠近 W 越具體，不分作品最寬），這條新事實跟已被更正一樣不呈現（舊事實本身已被那筆較具體的更正濾掉）；引用它的事實標待審閱。沒給 `work` 照舊規則（只濾 `corrected_by`，作品範圍的更正不濾舊事實）。實作在 `query.mjs` 的 `corrected()`／`overridden()`，`recall`、`search`、`remember` 的 `sameKindActive`、`needs_review` 都走它。
+2. **寫入**：拿掉第二輪第 4 點的範圍互相包含規則：Store 不再拒絕、套用層不再擱置成 `corrected_target`、三種更正決議不再重查。續作已有範圍內更正時，原作範圍或不分作品的勘誤可以寫入；反過來也可以。同一範圍仍是 `double_correct`（Store 拒絕、套用層擱置）。新事實的作品等於更正範圍的規則（第二輪 I3 的前半）不變。
+3. **affected**：帶作品範圍的更正，會蓋過作品鏈上範圍較寬的生效更正的新事實，引用那些新事實（三層內）的事實也列進 `affected`。
+4. **檢查**：`cacheProblems` 拿掉「範圍互相包含」那條；性質測試改用查詢層同一套濾網，檢查查 `w`、`w2` 時同一條被更正的事實（本身與它直接的更正新事實）最多呈現一條，並統計範圍互相包含、同時生效的組數。
+5. 重播語意改了，`REPLAY_REV` 升到 15。
+6. 已知限制：不帶 `work` 的查詢跨作品，原事實的作品不分作品（`work` 為空）時，不分作品的勘誤與續作的更正會同時列出（各帶自己的作品）；這是舊規則本來的行為。
+
+**Task 8 第四輪（2026-12-09，獨立複審 myc-1a2-task8-review2.md 之後；跟上文衝突時以這裡為準）**
+
+1. **K1 更正的更正**：第三輪第 1 點的「被蓋過」改成沿著更正鏈一路往上比：從新事實往上（它更正的事實、那條更正的事實……），任何一層走的那筆更正，在那一層有作品鏈上更具體的兄弟更正，整支都不呈現。續作範圍更正的 `affected` 也含較寬那支往下各層新事實的引用者。
+2. **I-a 續作自己的時間線**：
+   - 作品範圍的更正，新事實自己有生效的取代時不沿用舊事實的終止（`inheritedTerm`）；作品範圍的沿用不擋新事實的取代（`supersedeBlocker`、`endedAt`、`Store.supersede`）。不分作品的更正照第二輪 C1。
+   - `heirSupersede` 只看不分作品的更正：續作在範圍內更正並自己搬家之後，原作仍能取代原事實；原作先取代之後，續作也能自己搬家。
+   - 查詢（帶 `work`）：一條取代來的新事實，往上找到前一條事實 p，p 在這個範圍最具體的作品範圍更正的新事實自己有取代時，p 往下的取代在這個範圍整支不呈現（續作走自己的時間線）。查詢沿更正與取代兩種連結一路往上。
+3. **I-b 變寬檢查**：只看真正沿用的欄位（`correct` 沒給的主詞、謂詞、受詞；`supersede` 沒給的主詞、謂詞），明寫的值即使跟舊事實相同也不算；`remember.supersedes` 不做這項檢查（恢復 7b）。
+4. **M-c**：`recall` 文字對帶作品的事實在行尾標（作品名）。
+5. **補（性質測試抓到）**：更正的範圍要是舊事實的作品或以它為本的作品（範圍的作品鏈含舊事實的作品）；Store 拒絕，套用層當格式錯略過。
+6. 性質測試：產生「更正的更正」（多層、跨範圍），新增「用更正、取代連成一族，查 `w`、`w2` 每個時間點一族最多一條成立」。`REPLAY_REV` 升到 16。
+7. **已知限制**：
+   - **M-a 等級可由結果推出**：呼叫者看不到舊事實時，用一條完全不沿用的 public 新事實更正：舊事實等級較高時新事實查不到（擱置成 canon_downgrade，衝突清單出現 correct_review），較低時查得到。要推出必須寫入，而且會在作者的待決清單留下紀錄。之後若要堵，改成看不到舊事實時一律擱置等作者確認。
+   - **M-b 中間版本不准發佈**：3cd2db8 跟之後的程式都是 OP_VERSION 4，3cd2db8 讀到新程式寫的操作紀錄不會停下，會照舊顯示兩種說法。（第五輪 M-2 改寫：見下面第五輪第 5 點。）
+   - **M-d 看不到舊事實時的兩處小洩漏**：「已被更正」的固定訊息仍透露那條私下事實在這個範圍有沒有更正；`affected` 會列出引用那條私下事實的 public 事實 id。
+   - **取代的新事實作品比舊事實寬（已處理，主控 12-09 裁定）**：比照第 5 點，舊事實有作品時，取代的新事實的作品要是它或以它為本的作品。`supersede` 明寫較寬的作品、小說空間的 `remember.supersedes` 新事實作品較寬（沒給作品就是不分作品，也算寬）Store 都拒絕；套用層對明寫較寬作品的 `supersede`、`remember.supersedes` 當格式錯略過並警告，沒寫作品的舊格式操作照舊。`REPLAY_REV` 升到 17。
+
+
+**Task 8 第五輪（2026-12-09，獨立第三次複審 myc-1a2-task8-review3.md 之後；跟上文衝突時以這裡為準）**
+
+1. **C-1 取代的作品要相等**：取代（`supersede`、`remember.supersedes`）的新事實作品要**等於**舊事實的作品（第四輪「不能比舊事實寬」改成相等，較窄也不行：舊事實的 `valid_to` 是全域的，較窄的取代會截斷其他作品的時間線，在續作有自己的時間線時連續作裡也看不到）。Store 拒絕並指引「先在續作範圍更正舊事實，再取代那條更正後的新事實」；套用層對明寫不同作品的取代當格式錯略過並警告，沒寫作品的舊格式操作照舊。`REPLAY_REV` 升到 18。
+2. **性質測試**：作品加第三部（以續作為本）與旁支（以原作為本），取代兩成試寫別的作品；新增下限檢查「查某部作品某時間點原本有一條成立的一族，不會因為作品不在那部作品鏈上的寫入變成零條」（連族用寫入前後兩邊的連結）。套用層放行較窄作品時這條會紅。
+3. **I-1**：`Store.correct` 寫入前用跟查詢同一套判斷（`query.mjs` 的 `correctionOverride`）：新事實在它自己的作品查詢裡會被較具體的更正蓋過（任何帶作品的查詢都看不到）就拒絕，指引改更正蓋過它的那條（看不到那條時不帶 id）。新事實不分作品時不判斷。套用層並行到達時照現有規則，只保證每個時間點一種說法，被蓋過的更正仍會寫入（只有不帶 `work` 的查詢看得到）。
+4. **M-3**：小說空間的 `remember.supersedes` 沒給 `work` 時，要取代的事實都屬於同一部作品就沿用它（跟 `supersede` 一致）；作品不一致又沒給 `work` 拒絕。
+5. **M-2 中間版本**：**0bedecf 以前的 Task 8 中間提交都不准發佈**（3cd2db8 起各輪都可能寫出之後被略過、或語意不同的操作）。這一輪之後改成以 Task 8 的最終提交為準。
+6. **已知限制**：
+   - **M-1**：續作有自己的時間線時，原事實往下的取代在續作範圍整支不呈現，不分謂詞（例如原作把「住在」取代成「成為 國王」，續作也看不到「成為國王」）。要細分得改成只藏謂詞相同的，待之後需要時處理。
+   - 第四輪已知限制裡「取代的新事實作品比舊事實寬」由本輪第 1 點取代（較寬、較窄都拒絕）。
+7. **第五輪補（複審四 R4-M1、R4-M2）**：
+   - I-1 的指引找到蓋過它的那條之後，沿更正往下追到那部作品現行的新事實；途中每一條都要在這次的可見範圍裡才帶 id，途中是撤回就不帶。
+   - 查詢的「續作有自己的時間線」改成沿更正鏈往下找（範圍在鏈上最具體的優先，再來是不分作品的），任何一層是作品範圍的更正、新事實自己有取代，原事實往下的取代在那部作品都不呈現（性質測試加入 remember.supersedes 後找到：不分作品的勘誤之下再做續作範圍的更正，原本只看第一層）。只改查詢，不影響快取，`REPLAY_REV` 不升。
+   - 已知限制：不寫作品的舊格式取代（supersede、remember.supersedes）照舊不檢查作品，對有作品的事實仍可能讓新事實出現在較寬的作品；Store 現在一律寫作品，只有舊版程式寫的操作會走到。
+
+
 **Files:**
 - Create: `core/canon.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`HANDLERS`）、`core/events.mjs`、`core/store.mjs`、`core/query.mjs`（所有查詢加 `work` 參數與更正濾網）、`core/mcp.mjs`
@@ -676,6 +836,22 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
 
 ### Task 9：出處位置、`check_sources`、待修復紀錄
 
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準）**
+
+1. **版本**：`sourceRef` 在 Task 8 已是版本 4 的欄位；`docSync` 一併登記成版本 4（`V4_FIELDS.remember`、`supersede` 與 `correct` 的新事實），`mark_doc_synced` 也寫版本 4（1a-2 一次發布，跟 Task 8 同版）。下文寫的「版本 2」照此改。
+2. **`docSync`**：`remember` 之外，`supersede`、`correct` 的新事實也能帶（「同樣適用」照兩項都適用解讀）；只用在小說空間，社交空間給了丟錯。
+3. **`mark_doc_synced`**：`data = { factId, factGen, sourceRef? }`，多帶建立身分，套用層用 `refFact` 核對（對不上、被擱置就擱置），跟其他引用事實的操作一致。兩台並行依排序後寫者為準。
+4. **`checkSourceRef`**：多擋不認得的欄位，`path` 要是 `/` 分隔的相對路徑、不能往上一層（`check_sources` 只讀 `root` 底下列出的檔）。
+5. **`checkSources`**：多一個 `audiences`（給了只回看得到的事實；MCP 的 `list_repairs`、`check_sources` 必帶）；`missing` 的 `path` 是原本記的檔案；`root` 不存在丟錯。`listRepairs(space, { audiences })` 同樣可過濾。
+6. **既有測試**：`source`、`derived` 等級的事實補上共用的合法出處 `tests/core/helpers/ref.mjs`。`REPLAY_REV` 升到 19。
+7. **第二輪（審查 review1，取代第 5 點的「可選 audiences」）**：
+   - C1：`listRepairs`、`findBySource`、`checkSources` 的資料都走 `query.mjs` 的 `docFacts`，沿用查詢的引用可見範圍——事實生效、看得到，客體鏈逐層看得到（引用看不到的事實就整筆不列）；輸出照 `cleanFact` 清掉看不到的 `source_episode`、`object_fact`／`object_ref`、`superseded_by`，`corrected_by` 指向看不到、不生效的新事實時清成 null（只撤回的更正跟著對象事實，同 `listEvents`）。不看作品範圍、不排除被更正的事實（文件還寫著舊句子，照樣要修）。
+   - I1：三個介面一律必帶 `audiences`，`findBySource(space, path, quoteHash, { audiences })` 加這個參數。作者本機的全量檢查另開入口 `checkSourcesAsAuthor(store, space, { root })`（Store 的 `authorSourceFacts`，只看生效），命令列 `check-sources` 用它，不接 MCP；不用省略 `audiences` 代表全部。
+   - I2：`audiences` 要是非空陣列、每個都是合法的可見範圍標籤，以集合完全相等比對；字串、空陣列、類陣列物件拒絕。MCP 照 `inputSchema` 驗頂層參數的 `string` 與字串陣列型別。
+   - I3：`checkSources`、`checkSourcesAsAuthor` 讀資料走 Store 的受保護入口 `sourceFacts`、`authorSourceFacts`（庫比程式新、遇過看不懂的操作都丟錯），命令列與 MCP 共用。
+   - M1：`makeSourceRef` 去掉路徑的 `.` 片段（`./a.md` 存成 `a.md`）；直接給的 `sourceRef` 含 `.` 片段拒絕（同一個檔只有一種寫法，不在比對時才正規化）。
+8. **第三輪（複審 R2-I1）**：M1 讓重播多略過含 `.` 片段的 `sourceRef`，改了重播語意，`REPLAY_REV` 升到 20；舊版（19）建的庫開啟時清空衍生表、照新規則重播，升級重開＝全新重建＝再次重開（含下游引用，`tests/core/sources.upgrade.test.mjs`）。含 `./` 的舊操作被略過並警告，只可能是不准發佈的中間版本寫的。
+
 **Files:**
 - Create: `core/sources.mjs`
 - Modify: `core/sqlite.mjs`、`core/apply.mjs`（`remember`、`HANDLERS`）、`core/store.mjs`、`bin/mycelium.mjs`（指令清單第 33 行、`parseArgs` 第 36–40 行、分支第 53–92 行、用法字串）、`core/mcp.mjs`
@@ -692,7 +868,7 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
   - `export function makeSourceRef({ path, locator, fileText, quote, commit }): SourceRef`（`quote` 不在 `fileText` 裡丟錯）
   - `export function checkSourceRef(ref): void`（形狀不對丟錯；兩個雜湊都要符合 `/^sha256:[0-9a-f]{64}$/`）
   - `export function locate(ref, readFile: (path: string) => string | null, listFiles: () => string[]): { state: 'match' | 'moved' | 'rewritten' | 'missing', path?: string, line?: number }`
-  - `export function checkSources(store, space, { root }): Array<{ factId, state, path?, line? }>`（`root` 底下的 `.md` 檔，略過 `.git` 與 `node_modules`）
+  - `export function checkSources(store, space, { root }): Array<{ factId, state, path?, line? }>`（`root` 底下的 `.md` 檔，略過 `.git` 與 `node_modules`）（第二輪改成必帶 `audiences`；作者全量用 `checkSourcesAsAuthor`，見實作紀錄第 7 點）
 - `locate` 的判定順序（照這裡做）：
   1. `ref.path` 的檔案存在，裡面有一段長度 `quote_len`、雜湊等於 `quote_hash` 的文字。`locator` 是行號形式而且那段文字從該行開始，回 `match`；是行號形式但不在該行，回 `moved` 加新行號；是自由文字而且那一處的前後文指紋兩半都相符，回 `match`；其餘回 `moved`。
   2. 其他檔案裡找到雜湊相同的一段：`moved` 加檔案與行號。
@@ -704,7 +880,7 @@ test('remember 帶 canon: decided：Store 丟「定案要用 decide」；重播�
 - Produces（`bin/mycelium.mjs`）：`mycelium check-sources --space <id> --root <目錄>`，每筆一行 `<state>\t<factId>\t<path>:<line>`，有任何一筆不是 `match` 就以狀態碼 1 結束。
 - Produces（`core/mcp.mjs`）：`mark_doc_synced`、`list_repairs`、`check_sources`。
 
-- [ ] **Step 1：寫失敗的測試**
+- [x] **Step 1：寫失敗的測試**
 
 ```js
 const DOC = ['# 人物', '', '甲住在城裡，每天清晨到河邊打水。', '', '乙是甲的鄰居，兩家只隔一道矮牆。', ''].join('\n');
@@ -729,15 +905,37 @@ test('docSync pending 出現在 listRepairs；markDocSynced 之後消失；三�
 test('CLI check-sources：全部相符結束碼 0，有一筆 rewritten 結束碼 1 且輸出含該事實 id', () => {});
 ```
 
-- [ ] **Step 2：跑、確認失敗**。預期 `Cannot find module '../../core/sources.mjs'`。
-- [ ] **Step 3：實作**。
-- [ ] **Step 4：跑全套**，通過。
-- [ ] **Step 5：負控制驗證**。把 `locate` 第 3 步拿掉，確認「四種類別」在 `rewritten` 那一行失敗。
-- [ ] **Step 6：Commit** `feat(core): 出處帶雜湊與指紋，check-sources 分四種類別`。
+- [x] **Step 2：跑、確認失敗**。預期 `Cannot find module '../../core/sources.mjs'`。
+- [x] **Step 3：實作**。
+- [x] **Step 4：跑全套**，通過。
+- [x] **Step 5：負控制驗證**。把 `locate` 第 3 步拿掉，確認「四種類別」在 `rewritten` 那一行失敗。
+- [x] **Step 6：Commit** `feat(core): 出處帶雜湊與指紋，check-sources 分四種類別`。
 
 ---
 
 ### Task 10：定案、退回、重開
+
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準；標「待主線確認」的是計畫沒寫或跟規則有出入、照推薦做的）**
+
+1. **版本（待主線確認）**：下文寫「版本 2」，實作寫版本 4（`V4_WHEN.decide/reject/reopen = () => true`，處理函式要求 `v >= 4`），跟 Task 8、9 的新操作同版發布；只懂到版本 3 的程式看不懂這三種類型，本來就會停下。
+2. **建立身分**：三種操作都多帶 `factGen`（事實的 `created_op`），套用層用 `refFact` 核對，對不上、沒帶、對象被擱置就擱置成 `fact_ref_held`，跟 `mark_doc_synced` 一致；已退回的事實身分對得上照樣認得（重開、互斥判斷要用）。`relatedFacts` 列 `factId`。
+3. **資料表**：`facts` 除了 `decision_json`、`prior_canon`、`relayed` 再加 `decision_op`（寫入定案或退回的操作 id），`decide_reject` 的 `against` 用它指向先到的那筆。新欄位改變結構指紋，舊庫開啟時清空重建；舊程式寫不出這三種操作，`REPLAY_REV` 不升。
+4. **確認來源不合格**：處理函式丟錯，重播照既有規則略過並警告、記進 `applied`，不產生衝突。`checkConfirmation` 另擋不是物件的值（`null`、字串、陣列）。Store 寫入時只留 `channel`、`ref`、`by`、`at`、`quote` 五個欄位。
+5. **只用在小說空間**：社交空間的三種操作，Store 拒絕、套用層當資料有誤略過。
+6. **Store 的寫入前拒絕**：找不到事實、事實被擱置、定案已退回的、退回已定案的（要先 `reopen`）、定案已有生效更正的（套用層的 `decide_on_corrected`，本機先擋）、重開沒定案也沒退回的。`reject` 也接受 `{ via, repoDir }`，`commit` 來源同樣核對提交。
+7. **`listReview(space, { audiences })`（待主線確認）**：下文寫 `listReview(space)`；照 Task 9 第二輪 I2 的預設拒絕規則改成必帶 `audiences`（非空、合法標籤）。`relayed`、`unrated` 走 `docFacts`（引用看不到的事實的整筆不列）；`proposedEndsHigher` 的舊事實、新事實都要看得到才列；`pendingConflicts` 數 `listConflicts` 在這組可見範圍下列得出的待決衝突，`repairs` 數 `listRepairs`。
+8. **命令列**：`mycelium decide` 在開資料庫之前判斷終端機，沒有就什麼都不開不寫。
+9. **MCP**：`confirmation` 的 schema 把 `channel` 限成 `conversation`、`quote` 必填（Store 以 `via: 'mcp'` 再驗一次）。
+10. **退回一條取代或結束了別條事實的事實（第二輪裁定：不准退回）**：這條事實是某個生效的取代、結束事件的 `by_fact` 時，Store 的 `reject` 拒絕，說明要先處理哪些取代、結束——被結束的舊事實是公開或跟這條事實同一個可見範圍才列事件與舊事實的 id，其餘只說「另有 n 筆看不到的取代或結束」；套用層同條件的 `reject` 丟錯，重播略過並警告。新操作、沒有舊資料，`REPLAY_REV` 不升，三向測試確認重開等於重建。更正（`correct` 事件）的新事實不在此限。
+11. **退回已被更正的事實（第二輪裁定：維持）**：允許，更正的新事實照常生效。
+12. **第二輪裁定**：版本 4、`listReview` 必帶 `audiences`、`decision_op` 欄都同意。
+13. **第三輪（審查 rev10）**：
+   - C1：Store 與 MCP 的 `reject` 被擋時只回固定文字「這條事實取代或結束了 n 筆事實，不能退回；請由作者在命令列查看細節」，`decide` 遇到更正回「這條事實已經被更正，不能定案；請由作者在命令列查看細節」，都不帶任何 id（取代第 10 點「列出看得到的 id」）。細節走作者入口 `authorBlockers(space, factId)`（Store 受保護的只讀入口）與命令列 `mycelium review --space <id> --blocked <事實 id>`，不接 MCP。
+   - C2：`cleanFact` 的 `superseded_by`、`object_fact`，`docFacts` 的 `corrected_by`，`listEvents` 的 `byFact` 與對象事實，改成目標整筆看得到（`wholeSeen`：生效、可見範圍、客體引用鏈逐層看得到）才帶 id。`listReview`、`listRepairs`、`findBySource`、`listEvents` 都適用。
+   - I1：`REPLAY_REV` 升到 21（第二輪的 reject 規則改了重播語意，第一輪允許的退回要略過）。`tests/core/decide.upgrade.test.mjs` 直接造 replay_rev 20 的庫，確認升級重開＝全新重建。第 10 點「`REPLAY_REV` 不升」照此改。
+   - 第四輪：`listConflicts` 給非作者的相關事實（`factSeen`）也照客體引用鏈過濾：有資料列時逐層核對，被擱置的寫入核對客體事實整筆看得到；相關事實自己的 status 不看（衝突的對象常是被擱置的事實）。
+   - 第五輪（審查 rev10b M1）：`decide`、`reject`、`reopen` 其他被擋分支也一律固定文字、不帶 id：「這條事實已經定案，要退回請先由作者重開」「這條事實已經被退回，要定案請先由作者重開」「這條事實已經被退回」「這條事實沒有定案也沒有被退回，不用重開」；不存在、在別的空間、被擱置都回「找不到這條事實，或你沒有權限」。`authorBlockers` 多回 `fact: { canon, status }`，命令列 `review --blocked` 第一行印出。
+
 
 **Files:**
 - Create: `core/decide.mjs`
@@ -821,6 +1019,54 @@ test('decide 在非互動環境被拒絕', () => {
 ---
 
 ### Task 11：批次操作
+
+**實作紀錄（2026-12-09；跟下文不同處以這裡為準；標「待主線確認」的是計畫沒寫或跟規則有出入、照推薦做的）**
+
+1. **版本 4，不是 2（待主線確認）**：子操作會有 Task 8 到 10 的版本 4 操作（小說空間的 `remember`、`correct`、`decide`…），批次跟它們同一版發布；只懂到版本 3 的程式遇到整批停下。`opVersion('batch')` 一律回 4（`V4_WHEN.batch`）。
+2. **子操作的身分**：id `批次 id:i`、hlc `批次 hlc#六位序號`、`batch` 欄記批次 id。子操作的 `insert_time_point` 建出的時間點節點是 `批次 id:i:0`（節點＝操作 id＋序號，跟單筆一致），引用它的 `validFromGen` 要寫這個。
+3. **assertSupported 往下看子操作**：子操作看不懂，開啟、補套、重建前的整體檢查就擋下（資料庫不動）。子操作格式有誤（不是物件、沒有 type、data 不是物件、空陣列）是資料有誤，整批略過並警告，訊息帶第幾筆。
+4. **批內禁止 `batch`、`resolve_conflict`（待主線確認）**：巢狀批次計畫已禁；`resolve_conflict` 也禁，因為 `declinedOps` 與決議的排序都以整筆操作為單位，放進批次會讓「決議排在被擱置者之後」的判斷多一層，用不到就不開。
+5. **batch_dependent 的決議（待主線確認）**：專屬 `RESOLVERS.batch_dependent`。上游（`against`，同批被擱置的那筆）還在待決或被保留先到者時，改採後到者維持待決並寫下理由；上游生效後在 SAVEPOINT 裡照一般寫入重套（不帶 `retry`，所有檢查照查），又被擱置或資料有誤就退回、維持待決。`resolution-limits` 的專屬清單補上它。
+6. **declinedOps 認得子操作 id**：子操作被保留先到者後，之後更早的操作晚到、當初的衝突消失，它仍不生效（`declined`），引用它的子操作仍是 `batch_dependent`。
+7. **emitBatch**：`emitBatch(space, subs, { label, id })`。寫入前在 SAVEPOINT 依序試跑：`assertSupported`、`PRECHECKS`、先定義後引用、op-check 鉤子（只在測試）、套用層；有錯或會被擱置就丟「第 N 筆：…」帶 `index`（從 0 起算），試跑一律回滾。會被擱置的訊息是固定文字、不帶衝突對象。`id` 給匯入器預先算子操作 id 用：不能含「:」「#」、不能是用過的。子操作沒給 `v` 就照 `opVersion` 算。
+8. **PRECHECKS**：`add_alias`（別名至少兩個字、可見範圍）、`log_episode`（可見範圍、時間）、`remember`（可見範圍、時間、`supersedes` 的變寬檢查）。`checkWidth` 從 Store 閉包搬到模組層；`addAlias`、`logEpisode`、`remember` 用同一組函式。
+9. **大小上限**量的是 `data` 的 JSON（整行再多約 150 位元組），超過 50 MB 丟「批次超過 50 MB，請分卷匯入」。
+10. **REPLAY_REV 不升**：既有操作的重播語意沒變；`batch` 是新類型，之前的程式（含本分支 Task 10 的 REPLAY_REV 21）遇到一律 `UnsupportedOpError` 停下、不記 `applied`，不會有快取裡少套一筆的庫。資料表也沒變。
+11. **emitBatch 的錯誤訊息**：被擱置用固定文字；其他錯誤沿用各檢查與套用層的訊息（帶的是呼叫端自己給的 id）。emitBatch 沒有可見範圍參數，是作者本機的入口，沒有 MCP 工具；Task 12 若把 `import_story` 開給 MCP，要回頭看這些訊息（待主線確認）。
+12. `listConflicts` 給非作者的說明加「同批依賴」。
+
+**第二輪（codex 審查 rev11，主控裁定）**
+
+13. **C1 晚到的 keep_first 指向子操作**：`catchUp` 判斷晚到決議的對象生效過沒有時，子操作看所屬批次在不在 `applied`。生效過就整份重建，跟重建的結果一致，重建時 `declinedOps` 會撤回那筆子操作，引用它的子操作也一併擱置。這比單獨撤回慢，但只發生在這種晚到的決議上。
+14. **I1 多個批內上游**：`batch_dependent` 的決議從衝突紀錄裡還原全部上游，條件是同批、序號較小、被擱置過、建立的紀錄被它引用。任何一個待決或不採用，就維持待決。依賴鏈上的中間者本身也是被擱置的子操作，一樣算上游。`against` 照舊只記第一個，給人看。
+15. **I2 明寫版本**：`emitBatch` 的子操作明寫 `v` 時，要是 1 到 `OP_VERSION` 的整數，不能低於 `opVersion` 推算的版本。版本 1 不能帶建立身分、擺放欄位，跟單筆 `emit` 相同。比需要的版本高照收，例如 `set_chapters` 的版本 2 是新的清單語意，Store 自己也這樣寫。合法的版本 1 操作，重播語意不變。
+16. **I3 時間點鍵分空間**：逐一看過 26 種操作。資料表裡只有時間點的 id 只在空間內唯一（`time_points` 以 `node` 為主鍵、以 `(space, id)` 查），其餘種類的主鍵都是全庫唯一的 `id`。所以只有時間點的鍵寫成 `time_point:["空間","id"]`。`emitBatch` 先查前向引用，再跑 PRECHECKS。
+17. **REPLAY_REV 升到 22**：C1、I1、I3 都會讓上一版補套或重播的結果不同。`batch.upgrade.test.mjs` 把現行程式寫出的庫改成上一版會留下的樣子（replay_rev 記 21），驗證升級重開＝全新重建＝再次重開。
+
+**第三輪（codex 第二次審查 rev11b，主控裁定）**
+
+18. **I1 筆數上限 999999**：子操作序號固定六位（`BATCH_SEQ_DIGITS`），到第 1000001 筆時字串順序會錯。`MAX_BATCH_OPS = 999999` 讓最後一筆的序號是 999998。三處都擋：`emitBatch` 拒絕；`isValidOp` 不收，開啟、補套時略過並警告；套用層當成資料有誤，整批略過。`checkBatchCount(n, max)` 可以注入小上限做邊界測試。版本 4 的 batch 還沒發布過，不會有已存在的超量批次，所以不為這項升 REPLAY_REV。
+19. **M1 同 hlc 的決議**：`declinedOps` 判斷 keep_first 是否排在子操作之後，比的是所屬批次的整筆操作。子操作 hlc 的 `#序號` 只用來排同批內的欄位。REPLAY_REV 升到 23，`batch.upgrade.test.mjs` 補上一版（22）留下的庫，驗證升級重開＝全新重建＝再次重開。
+
+**第四輪（codex 第三次審查 rev11c，主控裁定）**
+
+20. **I1 相容性檢查先於本版資料限制**：`isValidOp` 只看最低外層格式。本版資料限制（目前只有批次筆數）拆到 `dataLimitWhy`，重建、補套、開啟都在 `assertAllSupported` 之後才濾，濾掉的警告但不記成已處理。看不懂的操作不論多大一律停下，跟直接套用一致。
+21. **I2 create_space 的清單也能永久不採用**：`declinedOps` 不再排除 create_space。帶清單時清單部分會被擱置成 `time_list_overwrite`；被保留先到者之後，衝突理由消失也只有清單不套，名稱、種類照寫，空間照樣存在（`applyDeclined` 重套時帶 `declineList`）。批內與單筆都適用，依賴者維持擱置。REPLAY_REV 升到 24，補跨版本測試。
+22. **用種類特判的地方（掃描結果）**：
+    - `BATCH_FORBIDDEN`：batch、resolve_conflict。
+    - `declinedOps` 排除 resolve_conflict（不會被擱置）。
+    - `applyDeclined` 對 create_space 只不採用清單。
+    - `HELD_TARGET` 只登記 remember、create_unit、log_episode、insert_time_point、merge、add_alias、supersede、correct；create_space、set_chapters 清單裡的時間點第五輪起改由 `HELD_POINTS`／`held_points` 登記（見 23）。
+    - `relatedFacts` 依種類列相關事實。
+    - `TIME_REF_OPS`、`V2_TYPES` 是版本與時間引用的登記。
+    - `double_supersede` 決議對 remember 放寬。
+    - `refs.mjs` 新事實形狀只認 remember、supersede、correct。
+23. **第五輪 I1 清單的擱置登記涵蓋清單裡的點**：衝突一列只有一組 ref_kind/ref_id，另開衍生表 `held_points(space, id, conflict)`。`holdOp` 第一次擱置 create_space、set_chapters 時，經 registry 的 `HELD_POINTS`（timepoints.mjs 載入時填入，避免循環 import）算出要登記的點：清單裡現在不存在的點，與前一個點、後一個點都跟現在不同的點（O(n)）。只有一邊相鄰點變了的既有點不登記，免得另一台在中間插了點就讓既有點的引用全被擱置。先試過最長一致子序列，平手時（另一台的 y 跟清單只差一格）會留下 y、改登記旁邊的 t10，負控制整批時發現，改成相鄰點規則。`heldWrite` 查 time_point 時先查衝突列、再查 held_points（狀態條件相同：待決定或保留先到者）。保留先到者、declined 的清單照樣有效；跨批、單筆上游、keep_first、別的空間同名點都有測試（tests/core/batch.heldlist.test.mjs）。版本 1 的依賴者重套時自己會查擱置寫入（見 24），批內閘門（batch_dependent 要上游都生效）的舊測試因此擋不住閘門被拿掉；改用清單上游、依賴者引用沒登記的 t3 的測試抓（負控制 K10、K11、L2、L10 補測試檔）。
+24. **第五輪 I2 版本 1 的時間引用查擱置寫入**：`v1ReinsertWhy`（版本 1 的 log_episode、remember、invalidate）每個時間點先查 `heldWrite(time_point)`，有擱置或不採用的寫入就擱置成 `time_point_ref_held`；改採後到者（retry）時放行。沒有任何衝突時 `heldWrite` 回 null，舊重播結果不變。批次測試「上游只算序號比它小的」原本用版本 1 的 remember，它引用的 y 有同批後面的同名插入被擱置，現在依 I2 保守擱置；測試改用帶世代的版本 2（保留原意），另補版本 1 維持待決的斷言。對照模型（helpers/timepoint-model.mjs）照同樣規則更新，性質測試 300 組通過。REPLAY_REV 升到 25，補跨版本測試（上一版留下的庫：held_points 空、紀錄接到另一台的 y）。
+25. **第六輪 I1 整段搬移全部登記**：第五輪「前後相鄰點都變才登記」會漏掉整段搬移（兩點區塊的兩端各只變一邊，長區塊中間的點兩邊都沒變），codex rev11e 重現。主線裁定改保守規則；實際採三種點的聯集：清單裡現在不存在的點、前一個或後一個點任一邊跟現在不同的點（主線指定的 OR）、跟清單裡任何一點的先後跟現在相反的點（前綴最大、後綴最小，O(n)）。只用 OR 仍會漏掉長區塊中間的點（例如 8 點區塊的 b1 到 b6，兩邊相鄰點都沒變），所以加第三種。取捨（主線接受的誤報）：另一台在 t0 後插 y、清單把 y 放最後時，t0 到 t10 全部登記，之後對它們的引用（含插入的錨點）擱置到作者處理那筆清單衝突，選保留先到者則一直擱置。對照模型同步（兩兩比較的直白寫法）。第五輪為了「沒動的點不登記」寫的測試改成新規則的預期；批內閘門測試改用只因少了 x 而擱置、沒有換序的清單上游（t3 才不會被登記，否則依賴者自己就會擋，測不到閘門）。測試：tests/core/batch.heldblock.test.mjs（2、3、8 點區塊×兩種清單操作、跨批、單筆上游、keep_first、晚到、重開與重建、每一種到達順序，規格斷言 assertDownstreamHeld 要求引用區塊任何一點的下游都擱置）。REPLAY_REV 升到 26，補跨版本測試。
+26. **第七輪 I1 誤報錨點可以用改採後到者解除**：codex rev11f：第六輪保守登記的誤報點（例如沒動過的 t3）被當插入錨點時，作者對下游選改採後到者仍被 held_points 擋回；上游保留先到者後又不能重決議，永久卡死。修法：作者對那筆擱置選改採後到者（retry）＝確認用目前的點，`anchorHeld`（after、before、移動、改名）與敘事單位的 `timeHeld` 都不再查擱置登記，比照版本 1 時間引用（第五輪 24）。決議本身是操作，重建時一樣帶 retry，結果可重現；不需要新欄位，不改登記範圍，批內 `batch_dependent` 的閘門照舊（它的重套不帶 retry）。REPLAY_REV 升到 27，補跨版本測試。測試：tests/core/batch.retry.test.mjs（兩種清單、四種時間點操作、敘事單位、上游保留先到者、晚到與重建）。
+27. **第七輪 M1 對照模型同步 create_space 的部分撤回**：模型的 `declined` 不再排除 create_space；不採用時照實作只寫名稱、種類，不套清單。模型的錨點檢查也照 I1 在改採後到者時放行。rev11f 的 model-decline-probe 情境與誤報錨點情境加進模型與實作的逐項比較。
+28. **已知限制（亞澤 12-09：快做完就做完，之後只修會錯接資料或讓作者卡死的問題）**：多台裝置離線同時改同一部作品的時間線時，保守登記會造成誤報擱置。範圍、解除方法寫在 README「已知限制」：處理清單衝突；選保留先到者後逐筆對引用改採後到者；清單衝突還在待決時，作者入口會拒絕引用這些點的新寫入。其餘更刁鑽的並行情境不再個別處理。
 
 **Files:**
 - Create: `core/oprefs.mjs`
@@ -1041,7 +1287,7 @@ test('1a 同步矩陣：兩台離線各做一件，同步後兩台的資料表�
     // a 用對話來源定案 F1；b 用 proposed 更正 F1。a、b 各自 supersede F2（時間點都用「二」）。a 再匯入三行的一小批。
     await syncBoth(a, b, order);              // 依 order 決定誰先 sync，來回到兩邊都沒有新操作
     assert.equal(S(snap4(a)), S(snap4(b)));   // snap4：helpers/threeway.mjs 的 dumpDb
-    assert.equal(a.listConflicts(SP, { status: 'pending' }).length, 2);   // 定案對更正一筆、各自取代一筆
+    assert.equal(a.listConflicts(SP, { status: 'pending', audiences: ['public'] }).length, 2);   // 定案對更正一筆、各自取代一筆
     rebuild(a);
     assert.equal(S(snap4(a)), S(snap4(b)));
   }
