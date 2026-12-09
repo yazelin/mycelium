@@ -3,7 +3,7 @@ import readline from 'node:readline';
 import { checkSources } from './sources.mjs';
 import { importStory } from './import.mjs';
 
-const VERSION = '0.1.2';
+const VERSION = '0.2.0';
 const AUD_READ = "audiences 必填。公開場合只給 ['public']；跟某人私下對話時給 ['public','person:<對方 id>']。";
 const PUBLIC_ONLY = '人物名稱、摘要與合併視為公開資訊，只能根據公開資訊寫。私下得知的事（含「某兩人是同一人」）請用 remember 記成 audience 為 person:<對象> 的事實，不要寫進摘要、也不要合併。';
 const NARROW = '較私下的資訊不能改動較公開的事實：只有寫入範圍與舊事實相同，或寫入範圍是 public，才能取代（supersedes）或讓它失效。';
