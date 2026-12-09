@@ -584,7 +584,8 @@ export function fullScope(store, audiences) {
 //   作者本人（fullScope）：照舊回全部欄位（含說明自由文字、against、操作 id），facts 是全部相關事實、hiddenFacts 是 0。
 //   其他呼叫者：不回說明自由文字、against、衝突／操作／事件 id、hlc；只回種類、狀態、決議、看得到的相關事實、看不到的數量，
 //   以及由這些結構化欄位產生的固定樣板說明。至少一個相關事實看得到才列；沒有相關事實（例如時間點類）或全部看不到的不列。
-const KIND_LABEL = { double_supersede: '取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動' };
+const KIND_LABEL = { double_supersede: '取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動',
+  decide_on_corrected: '定案的對象已被更正', decide_reject: '定案與退回互斥' };
 const REVIEW_KINDS = new Set(['double_correct', 'canon_downgrade']);
 export function listConflicts(store, space, { status, audiences } = {}) {
   if (status != null && !['pending', 'resolved'].includes(status)) throw new Error(`未知的衝突狀態：${status}`);
@@ -666,6 +667,31 @@ export function authorSourceFacts(store, space) {
     .filter(live).map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
 }
 
+// 審閱清單（Task 10，設計 5.5）。audiences 必填（第二輪 I2 的規則：非空、每個都是合法標籤；預設拒絕）。待主線確認：計畫寫 listReview(space)。
+//   relayed：對話轉述的定案（canon = decided、relayed = 1），供作者事後覆核。
+//   proposedEndsHigher：生效的失效、取代事件，新事實是 proposed（或失效沒有 by），舊事實是 decided 或 source；依事件 hlc。
+//     舊事實、新事實（有的話）都要看得到才列（規則同 docFacts）。回 { eventId, oldFactId, newFactId }。
+//   unrated：等級是 proposed 的生效事實（依 id）。pendingConflicts：看得到的待決衝突數（同 listConflicts）。repairs：待修復紀錄數（同 listRepairs）。
+//   被退回（rejected）的事實不生效，不會出現在任何一欄。
+export function listReview(store, space, { audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = strictVisibility(store, audiences, 'listReview');
+  const seen = new Map();
+  const ok = (id) => {
+    if (!seen.has(id)) seen.set(id, docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE id = ?', id)).length === 1);
+    return seen.get(id);
+  };
+  const relayed = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'decided' AND relayed = 1 ORDER BY id", space));
+  const proposedEndsHigher = all(store, `SELECT e.id, e.fact_id, e.by_fact FROM fact_events e JOIN facts o ON o.id = e.fact_id LEFT JOIN facts n ON n.id = e.by_fact
+    WHERE e.space = ? AND e.status = 'active' AND e.kind IN ('end', 'supersede') AND o.canon IN ('decided', 'source')
+      AND ((e.kind = 'end' AND e.by_fact IS NULL) OR n.canon = 'proposed') ORDER BY e.hlc, e.id`, space)
+    .filter((e) => ok(e.fact_id) && (e.by_fact == null || ok(e.by_fact)))
+    .map((e) => ({ eventId: e.id, oldFactId: e.fact_id, newFactId: e.by_fact ?? null }));
+  const unrated = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'proposed' ORDER BY id", space));
+  return { relayed, proposedEndsHigher, unrated, pendingConflicts: listConflicts(store, space, { status: 'pending', audiences }).length,
+    repairs: listRepairs(store, space, { audiences }).length };
+}
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
@@ -681,5 +707,6 @@ export function attachQueries(store) {
   store.findBySource = (space, file, quoteHash, opts) => findBySource(memoized(store), space, file, quoteHash, opts);
   store.sourceFacts = (space, opts) => sourceFacts(memoized(store), space, opts);
   store.authorSourceFacts = (space) => authorSourceFacts(memoized(store), space);
+  store.listReview = (space, opts) => listReview(memoized(store), space, opts);
   return store;
 }

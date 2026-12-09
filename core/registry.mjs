@@ -84,7 +84,7 @@ export function relatedFacts(db, op, against) {
   } else if (op.type === 'invalidate') {
     add(d.factId);
     add(d.by);
-  } else if (op.type === 'mark_doc_synced') {
+  } else if (op.type === 'mark_doc_synced' || op.type === 'decide' || op.type === 'reject' || op.type === 'reopen') {
     add(d.factId);
   } else if (op.type === 'correct') {
     add(d.oldFactId);

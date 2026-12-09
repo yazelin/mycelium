@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS aliases(
 -- Task 8：canon 出處等級（空值是未分級）、work 作品範圍（空值是各作品共用）、corrected_by 不帶作品範圍的生效更正（事件 id，主線快取）、
 -- source_ref_json 出處位置（Task 9 驗證形狀，見 sources.mjs）。見 canon.mjs。
 -- Task 9：doc_state 待修復紀錄：'pending' 是事實改了、文件還沒跟著改（docSync），mark_doc_synced 清空。
+-- Task 10：定案（decide.mjs）。decision_json 是定案或退回的確認來源，decision_op 是寫它的那筆操作 id（定案與退回互斥時的對象），
+--   prior_canon 是定案前的等級（reopen 回到它），relayed = 1 是對話轉述的定案（審閱頁另列）。status 多一種 'rejected'（退回）。
 CREATE TABLE IF NOT EXISTS facts(
   id TEXT PRIMARY KEY, space TEXT, subject_id TEXT, predicate TEXT,
   object_entity TEXT, object_text TEXT, object_fact TEXT,
@@ -58,7 +60,8 @@ CREATE TABLE IF NOT EXISTS facts(
   confidence REAL, author TEXT, superseded_by TEXT, hlc TEXT,
   subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT,
   status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT, created_v INTEGER,
-  canon TEXT, work TEXT, corrected_by TEXT, source_ref_json TEXT, doc_state TEXT);
+  canon TEXT, work TEXT, corrected_by TEXT, source_ref_json TEXT, doc_state TEXT,
+  decision_json TEXT, decision_op TEXT, prior_canon TEXT, relayed INTEGER DEFAULT 0);
 -- 事實的失效、取代、更正（Task 7b，設計 5.8）：一筆一列，facts.valid_to、superseded_by 是由這張表算出的主線快取。
 -- status：active 生效、ignored 照舊程式的語意沒有效果、held 被擱置。src：寫這筆事件的操作是 'v1'（舊格式）或 'v2'（版本 2 以上）。見 events.mjs。
 CREATE TABLE IF NOT EXISTS fact_events(

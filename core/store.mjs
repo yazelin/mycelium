@@ -12,6 +12,7 @@ import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
+import { checkConfirmation, verifyCommit, activeCorrections } from './decide.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain } from './units.mjs';
@@ -231,13 +232,18 @@ function checkChaptersKept(db, space, chapters) {
   if (gone.length) throw new Error(`這些章節已被事實或紀錄用到，不能移除：${gone.join('、')}`);
 }
 
+// Task 10：確認來源只留五個已知欄位（多的欄位不寫進操作紀錄）。
+const CONFIRMATION_KEYS = ['channel', 'ref', 'by', 'at', 'quote'];
+const confirmationOf = (c) => Object.fromEntries(CONFIRMATION_KEYS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]]));
+
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced'];
+  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
+  'decide', 'reject', 'reopen'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -379,6 +385,16 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     return op;
   });
   const get = (sql, ...p) => db.prepare(sql).get(...p);
+  // Task 10：定案、退回、重開的對象：小說空間裡、生效或已退回的事實。
+  const decisionTarget = (space, factId, what) => {
+    const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
+    if (!sp) throw new Error(`找不到空間：${space}`);
+    if (sp.kind !== 'story') throw new Error(`只有小說空間的事實能${what}`);
+    const f = get('SELECT * FROM facts WHERE id = ? AND space = ?', factId ?? null, space);
+    if (!f) throw new Error(`找不到事實：${factId}`);
+    if (f.status != null && f.status !== 'active' && f.status !== 'rejected') throw new Error(`事實 ${factId} 目前沒有生效（${f.status}），不能${what}`);
+    return f;
+  };
   const all_ = (sql, ...p) => db.prepare(sql).all(...p);
 
   const resolve = (entityId) => {
@@ -1037,6 +1053,34 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       emit('mark_doc_synced', space, { factId, factGen: f.created_op, ...(sourceRef != null ? { sourceRef } : {}) }, { strict: true });
     },
     // listRepairs、findBySource 在 query.mjs（跟查詢同一套可見範圍規則，attachQueries 掛上）。
+
+    // ---- 定案、退回、重開（Task 10，decide.mjs）----
+    // via：'mcp' 只收對話來源（附原話）；其餘呼叫端（'api'、命令列）收四種來源。commit 來源寫入前核對提交（要給 repoDir）。
+    // 寫入前拒絕：不是小說空間、找不到事實、事實沒有生效（被擱置）、確認來源不合格、對象已被更正（定案）、
+    // 定案與退回互斥（中間要先 reopen）。操作帶事實的建立身分（套用層核對）。
+    decide(space, factId, confirmation, { via = 'api', repoDir } = {}) {
+      const f = decisionTarget(space, factId, '定案');
+      checkConfirmation(confirmation, { via });
+      if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回；要定案請先 reopen`);
+      const cor = activeCorrections(db, f.id)[0];
+      if (cor) throw new Error(`事實 ${factId} 已經被更正（事件 ${cor.id}），不能定案；要定案的是更正後的新事實，或先處理這筆更正`);
+      if (confirmation.channel === 'commit') verifyCommit({ repoDir, ref: confirmation.ref, sourceRefJson: f.source_ref_json });
+      emit('decide', space, { factId, factGen: f.created_op, confirmation: confirmationOf(confirmation) }, { strict: true });
+    },
+    reject(space, factId, confirmation, { via = 'api', repoDir } = {}) {
+      const f = decisionTarget(space, factId, '退回');
+      checkConfirmation(confirmation, { via });
+      if (f.status === 'rejected') throw new Error(`事實 ${factId} 已經被退回`);
+      if (f.canon === 'decided') throw new Error(`事實 ${factId} 已經定案；要退回請先 reopen`);
+      if (confirmation.channel === 'commit') verifyCommit({ repoDir, ref: confirmation.ref, sourceRefJson: f.source_ref_json });
+      emit('reject', space, { factId, factGen: f.created_op, confirmation: confirmationOf(confirmation) }, { strict: true });
+    },
+    // 重開：只給作者本機用（MCP 不開放）。沒有定案也沒有退回的事實不用重開。
+    reopen(space, factId) {
+      const f = decisionTarget(space, factId, '重開');
+      if (f.canon !== 'decided' && f.status !== 'rejected') throw new Error(`事實 ${factId} 沒有定案也沒有被退回，不用重開`);
+      emit('reopen', space, { factId, factGen: f.created_op }, { strict: true });
+    },
 
     // 版本 2 的取代（Task 7b）：舊事實從 at 起由新事實取代。新事實沒給的主體、謂語沿用舊事實；其餘欄位同 remember
     // （客體擇一：objectEntity、objectText、objectFact、object；validTo、sourceEpisode、confidence、author）。

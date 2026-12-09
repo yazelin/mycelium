@@ -170,8 +170,30 @@ const CASES = [];
   CASES.push(['corrected_target（新事實已被取代）', [...baseOps(), k0, kc, kns, ks], ks.id, 'pending']);
 }
 
-test('只有 double_supersede、double_correct、canon_downgrade、corrected_target 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
-  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'corrected_target', 'double_correct', 'double_supersede']);
+// ---- Task 10：decide_on_corrected、decide_reject 有專屬的 RESOLVERS（SAVEPOINT 裡做；keep_both 不適用）----
+{
+  const conf = { channel: 'cli', ref: 'tty:測試', by: '作者', at: '一' };
+  const d0 = mkOp('remember', { factId: 'd0', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'proposed' }, 10, { v: 4 });
+  const dcor = mkOp('correct', { oldFactId: 'd0', oldFactGen: d0.id, reason: '寫錯', audience: 'public',
+    fact: { factId: 'dn', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '村裡' }, audience: 'public', canon: 'proposed' } }, 20, { dev: 'B', v: 4 });
+  const ddec = mkOp('decide', { factId: 'd0', factGen: d0.id, confirmation: conf }, 21, { v: 4 });
+  // 更正的新事實沒被引用：撤下更正（事件 ignored、新事實 held、corrected_by 清空）後定案
+  CASES.push(['decide_on_corrected', [...baseOps(), d0, dcor, ddec], ddec.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'd0').canon, fact(db, 'd0').corrected_by, fact(db, 'dn').status], ['decided', null, 'held'])]);
+  // 更正的新事實已被引用：維持待決
+  const ddep = rf('rd', 22, { object: { kind: 'fact', id: 'dn' }, objectGen: dcor.id });
+  CASES.push(['decide_on_corrected（新事實已被引用）', [...baseOps(), d0, dcor, ddep, ddec], ddec.id, 'pending']);
+  const drej = mkOp('reject', { factId: 'd0', factGen: d0.id, confirmation: conf }, 22, { dev: 'B', v: 4 });
+  // 先定案、後退回：改採後到者先重開再退回
+  CASES.push(['decide_reject（擋住的是定案）', [...baseOps(), d0, ddec, drej], drej.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'd0').canon, fact(db, 'd0').status, fact(db, 'd0').decision_op], ['proposed', 'rejected', drej.id])]);
+  const drej2 = mkOp('reject', { factId: 'd0', factGen: d0.id, confirmation: conf }, 20, { dev: 'B', v: 4 });
+  CASES.push(['decide_reject（擋住的是退回）', [...baseOps(), d0, drej2, ddec], ddec.id, 'applied',
+    (db) => assert.deepEqual([fact(db, 'd0').canon, fact(db, 'd0').status, fact(db, 'd0').prior_canon], ['decided', 'active', 'proposed'])]);
+}
+
+test('只有 double_supersede、double_correct、canon_downgrade、corrected_target、decide_on_corrected、decide_reject 登記了專屬的 RESOLVERS；其餘種類改採後到者一律帶 retry 重跑', () => {
+  assert.deepEqual(Object.keys(RESOLVERS).sort(), ['canon_downgrade', 'corrected_target', 'decide_on_corrected', 'decide_reject', 'double_correct', 'double_supersede']);
 });
 
 for (const [kind, ops, heldId, want, check] of CASES) {

@@ -515,9 +515,10 @@ test('版本 1 沒有衝突紀錄時重播結果不變：同一組版本 1 操�
     mkOp('remember', { factId: 'v3', subjectId: 'e3', predicate: '住在', objectText: '橋邊', validFrom: 't4', audience: 'public', supersedes: ['f1', 'nope'] }, 25),
     mkOp('set_chapters', { chapters: ['t0', 't1', 't2', 't5', 't3', 't4', 't6', 't7', 't8', 't9', 't10'] }, 26)];
   const pick = (db) => ({
-    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, created_v, canon, work, corrected_by, source_ref_json, doc_state, ...r }) => {
-      // Task 8、Task 9 的新欄位：版本 1 的事實一律空值（不是只被排除掉；舊程式的表沒有這些欄位）
-      assert.deepEqual([canon, work, corrected_by, source_ref_json, doc_state].map((v) => v ?? null), [null, null, null, null, null]);
+    facts: db.prepare('SELECT * FROM facts ORDER BY id').all().map(({ status, route, own_valid_to, held_by, created_v, canon, work, corrected_by, source_ref_json, doc_state, decision_json, decision_op, prior_canon, relayed, ...r }) => {
+      // Task 8、Task 9、Task 10 的新欄位：版本 1 的事實一律空值（relayed 預設 0；不是只被排除掉；舊程式的表沒有這些欄位）
+      assert.deepEqual([canon, work, corrected_by, source_ref_json, doc_state, decision_json, decision_op, prior_canon].map((v) => v ?? null), [null, null, null, null, null, null, null, null]);
+      assert.equal(relayed ?? 0, 0);
       return { ...r };
     }),
     conflicts: db.prepare('SELECT * FROM conflicts ORDER BY id').all().map((r) => ({ ...r })),

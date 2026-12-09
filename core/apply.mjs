@@ -35,6 +35,7 @@ import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes
 import { ROUTE_CLOSED } from './units.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
+import { decideHandlers } from './decide.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 
@@ -822,6 +823,7 @@ export const HANDLERS = {
   resolve_merge: resolveMerge,
   resolve_conflict: resolveConflict,
   mark_doc_synced: markDocSynced,
+  ...decideHandlers, // Task 10：decide、reject、reopen（decide.mjs）
 };
 
 // corrected_target 的決議（Task 8 第二輪 C1；決議限制表）：keep_both 不適用。take_second 在 SAVEPOINT 裡把整筆操作重新套一次

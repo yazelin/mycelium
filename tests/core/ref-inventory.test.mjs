@@ -94,6 +94,11 @@ function exercise() {
   // Task 9：待修復紀錄
   const f9 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '住在', objectText: '城裡', docSync: 'pending' }).factId;
   call('markDocSynced', 'st', f9, { sourceRef: REF });
+  // Task 10：定案、重開、退回（確認來源只留五個已知欄位）
+  const CONF = { channel: 'conversation', ref: 'conv-1', by: '作者', at: '2026-12-08', quote: '就這樣定' };
+  call('decide', 'st', f9, CONF);
+  call('reopen', 'st', f9);
+  call('reject', 'st', f8, { ...CONF, extra: '不寫進操作' });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);

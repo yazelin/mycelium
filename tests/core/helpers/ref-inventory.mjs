@@ -251,6 +251,37 @@ export const INVENTORY = {
     },
     plain: ['sourceRef'],
   },
+  // Task 10：定案、退回、重開（decide.mjs）。只用在小說空間；一律版本 4。確認來源不合格：略過並警告。
+  decide: {
+    writers: ['decide'], tools: [],
+    v: { story: 4 },
+    creates: {},
+    refs: {
+      factId: { to: 'fact', gen: 'factGen', check: 'decide.mjs 的 targetOf：refFact 核對建立身分、status = held 也擋（已退回的身分對得上照樣認得）', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間、社交空間：略過並警告' },
+    },
+    plain: ['confirmation'],
+  },
+  reject: {
+    writers: ['reject'], tools: [],
+    v: { story: 4 },
+    creates: {},
+    refs: {
+      factId: { to: 'fact', gen: 'factGen', check: 'decide.mjs 的 targetOf：refFact 核對建立身分、status = held 也擋（已退回的身分對得上照樣認得）', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間、社交空間：略過並警告' },
+    },
+    plain: ['confirmation'],
+  },
+  reopen: {
+    writers: ['reopen'], tools: [],
+    v: { story: 4 },
+    creates: {},
+    refs: {
+      factId: { to: 'fact', gen: 'factGen', check: 'decide.mjs 的 targetOf：refFact 核對建立身分、status = held 也擋（已退回的身分對得上照樣認得）', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間、社交空間：略過並警告' },
+    },
+    plain: [],
+  },
   merge: {
     writers: ['mergeEntities'], tools: ['merge_entities'],
     v: { story: 1, social: 1 },
