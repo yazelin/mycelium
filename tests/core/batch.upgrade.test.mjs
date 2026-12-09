@@ -1,0 +1,77 @@
+// Task 11 第二輪：C1（晚到的 keep_first 指向已生效的子操作）、I1（多個批內上游）、I3（依賴鍵分空間）改了批次的重播結果，
+// REPLAY_REV 升到 22。上一版（REPLAY_REV 21，7a6d06a 到 9fe7946）補套時會留下跟重建不同的庫。不靠 git show 取舊程式：
+// 先用現行程式寫出庫，再把快取改成上一版會留下的樣子、meta 的 replay_rev 記 21。期望：升級重開＝全新重建＝再次重開。
+// 內容全是虛構的甲、乙、丙。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { openStore, rebuildAll } from '../../core/store.mjs';
+import { openDb, DatabaseSync } from '../../core/sqlite.mjs';
+import { mkOp, baseOps, dumpDb } from './helpers/threeway.mjs';
+import { mkTmp } from './helpers/tmp.mjs';
+
+const batch = (subs, k, dev = 'A') => mkOp('batch', { label: '測試', ops: subs }, k, { dev, v: 4 });
+const tpA = mkOp('insert_time_point', { id: 'x', label: 'x', after: 't0' }, 10, { v: 2 });
+
+function cfgWith(ops) {
+  const root = mkTmp('batchupg-');
+  const cfg = { dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false };
+  fs.mkdirSync(cfg.opsDir, { recursive: true });
+  fs.writeFileSync(path.join(cfg.opsDir, 'in.jsonl'), ops.map((o) => JSON.stringify(o)).join('\n') + '\n');
+  return cfg;
+}
+function check(cfg) {
+  let s = openStore(cfg);
+  const reopened = dumpDb(s.db);
+  const ops = s.oplog.readAll();
+  s.close();
+  const fresh = openDb(':memory:');
+  rebuildAll(fresh, ops);
+  const rebuilt = dumpDb(fresh);
+  fresh.close();
+  s = openStore(cfg);
+  const again = dumpDb(s.db);
+  s.close();
+  assert.deepEqual(reopened, rebuilt, '升級重開＝全新重建');
+  assert.deepEqual(again, rebuilt, '再次重開＝全新重建');
+  return rebuilt;
+}
+
+test('C1：上一版補套晚到 keep_first 留下的庫（子操作與依賴者仍生效），升級重開＝全新重建＝再次重開', (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const rm = mkOp('remove_time_point', { id: 'x', fromNode: 'op-A-0010:0' }, 15, { v: 2 });
+  const b = batch([{ type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'log_episode', data: { episodeId: 'p1', at: 'x', source: 's', audience: 'public', body: '甲到了' } }], 20, 'B');
+  const kf = mkOp('resolve_conflict', { conflictId: 'op-B-0020:0', choice: 'keep_first' }, 30, { v: 2 });
+  const cfg = cfgWith([...baseOps(), tpA, rm, b]);
+  openStore(cfg).close();
+  // 上一版：kf 補套時找不到待決衝突、略過並記成已處理，x 與 p1 留著
+  fs.appendFileSync(path.join(cfg.opsDir, 'in.jsonl'), JSON.stringify(kf) + '\n');
+  const raw = new DatabaseSync(cfg.dbPath);
+  raw.prepare('INSERT INTO applied(op_id, hlc) VALUES (?, ?)').run(kf.id, kf.hlc);
+  raw.prepare("UPDATE meta SET value = '21' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes, []);
+  assert.equal(d.time_points.some((p) => p.id === 'x' && !p.vacated), false);
+});
+
+test('I3：上一版把別的空間的同名時間點當成同批依賴而擱置的庫，升級重開＝全新重建＝再次重開', () => {
+  const s2 = mkOp('create_space', { name: '另一部', kind: 'story', timeAxis: 'chapter', chapters: ['x', 't0'] }, 6, { space: 's2' });
+  const b = batch([{ type: 'insert_time_point', data: { id: 'x', label: 'x', after: 't5' }, v: 2 },
+    { type: 'log_episode', space: 's2', data: { episodeId: 'p2', at: 'x', source: 's', audience: 'public', body: '丙到了' } }], 20, 'B');
+  const cfg = cfgWith([...baseOps(), s2, tpA, b]);
+  openStore(cfg).close();
+  // 上一版：第二筆被擱置成 batch_dependent，p2 沒寫
+  const raw = new DatabaseSync(cfg.dbPath);
+  const sub = { id: 'op-B-0020:1', dev: 'B', hlc: `${b.hlc}#000001`, type: 'log_episode', space: 's2', data: b.data.ops[1].data, batch: b.id };
+  raw.prepare('DELETE FROM episodes WHERE id = ?').run('p2');
+  raw.prepare(`INSERT OR IGNORE INTO conflicts(id, space, kind, held_op, held_json, against, detail, status, hlc, facts_json)
+    VALUES (?, 's2', 'batch_dependent', ?, ?, 'op-B-0020:0', '舊版', 'pending', ?, '[]')`).run(sub.id, sub.id, JSON.stringify(sub), sub.hlc);
+  raw.prepare("UPDATE meta SET value = '21' WHERE key = 'replay_rev'").run();
+  raw.close();
+  const d = check(cfg);
+  assert.deepEqual(d.episodes.map((e) => e.id), ['p2']);
+  assert.deepEqual(d.conflicts.map((c) => c.kind), ['time_point_clash']);
+});

@@ -128,10 +128,15 @@ export function catchUp({ db, oplog, hlc }) {
   // 保留先到者的決議晚到：它指的那筆操作已經套用過、而且不是「還在待決定」（當時沒被擱置而生效了，
   // 或被別的選擇結案了）。已經生效的操作沒辦法單獨撤回，整個重建，重建時那筆操作不採用。
   const declined = declinedOps(all);
+  // 子操作沒有自己的 applied 紀錄：所屬的批次套用過，就算它套用過（第二輪 C1）
+  const subBatch = new Map();
+  for (const op of all) {
+    if (op.type === 'batch' && Array.isArray(op.data?.ops)) op.data.ops.forEach((_, i) => subBatch.set(`${op.id}:${i}`, op.id));
+  }
   const lateDecision = missing.some((op) => {
     if (op.type !== 'resolve_conflict' || op.data?.choice !== 'keep_first') return false;
     const target = op.data.conflictId;
-    if (!declined.has(target) || !appliedIds.has(target)) return false;
+    if (!declined.has(target) || !(appliedIds.has(target) || appliedIds.has(subBatch.get(target)))) return false;
     const c = db.prepare('SELECT status, resolution FROM conflicts WHERE id = ?').get(target);
     return !c || (c.status !== 'pending' && c.resolution !== 'keep_first');
   });
