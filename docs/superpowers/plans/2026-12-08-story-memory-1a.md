@@ -1056,11 +1056,13 @@ test('decide 在非互動環境被拒絕', () => {
     - `BATCH_FORBIDDEN`：batch、resolve_conflict。
     - `declinedOps` 排除 resolve_conflict（不會被擱置）。
     - `applyDeclined` 對 create_space 只不採用清單。
-    - `HELD_TARGET` 只登記 remember、create_unit、log_episode、insert_time_point、merge、add_alias、supersede、correct；不含 create_space、set_chapters 清單裡的時間點，這兩種被擱置時 `heldWrite` 查不到。單筆操作從以前就這樣；批內依賴走 oprefs，不受影響。
+    - `HELD_TARGET` 只登記 remember、create_unit、log_episode、insert_time_point、merge、add_alias、supersede、correct；create_space、set_chapters 清單裡的時間點第五輪起改由 `HELD_POINTS`／`held_points` 登記（見 23）。
     - `relatedFacts` 依種類列相關事實。
     - `TIME_REF_OPS`、`V2_TYPES` 是版本與時間引用的登記。
     - `double_supersede` 決議對 remember 放寬。
     - `refs.mjs` 新事實形狀只認 remember、supersede、correct。
+23. **第五輪 I1 清單的擱置登記涵蓋清單裡的點**：衝突一列只有一組 ref_kind/ref_id，另開衍生表 `held_points(space, id, conflict)`。`holdOp` 第一次擱置 create_space、set_chapters 時，經 registry 的 `HELD_POINTS`（timepoints.mjs 載入時填入，避免循環 import）算出要登記的點：清單裡現在不存在的點，與不在「清單和現在順序一致的最長子序列」裡的點（最長遞增子序列，O(n log n)）。兩邊都有、順序一致的既有點不登記，免得另一台在中間插了點就讓既有點的引用全被擱置。`heldWrite` 查 time_point 時先查衝突列、再查 held_points（狀態條件相同：待決定或保留先到者）。保留先到者、declined 的清單照樣有效；跨批、單筆上游、keep_first、別的空間同名點都有測試（tests/core/batch.heldlist.test.mjs）。
+24. **第五輪 I2 版本 1 的時間引用查擱置寫入**：`v1ReinsertWhy`（版本 1 的 log_episode、remember、invalidate）每個時間點先查 `heldWrite(time_point)`，有擱置或不採用的寫入就擱置成 `time_point_ref_held`；改採後到者（retry）時放行。沒有任何衝突時 `heldWrite` 回 null，舊重播結果不變。批次測試「上游只算序號比它小的」原本用版本 1 的 remember，它引用的 y 有同批後面的同名插入被擱置，現在依 I2 保守擱置；測試改用帶世代的版本 2（保留原意），另補版本 1 維持待決的斷言。對照模型（helpers/timepoint-model.mjs）照同樣規則更新，性質測試 300 組通過。REPLAY_REV 升到 25，補跨版本測試（上一版留下的庫：held_points 空、紀錄接到另一台的 y）。
 
 **Files:**
 - Create: `core/oprefs.mjs`
