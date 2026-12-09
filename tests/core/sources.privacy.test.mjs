@@ -145,6 +145,9 @@ test('I2：MCP check_sources、list_repairs 的 audiences 給字串回錯誤、�
   assert.match(replies[1].content[0].text, /參數 audiences 要是字串陣列/);
   assert.match(replies[2].content[0].text, /參數 audiences 要是字串陣列/);
   assert.match(replies[3].content[0].text, /參數 root 要是字串/);
+  // 省略 audiences：MCP 自己那一層先擋（必填），不等 Store
+  const omitted = await mcp(x.s, [['check_sources', { space: 's1', root: x.docs }], ['list_repairs', { space: 's1' }]]);
+  for (const r of omitted) assert.match(r.content[0].text, /缺少必填參數：audiences/);
   x.s.close();
 });
 
