@@ -94,6 +94,7 @@ function exercise() {
   // Task 9：待修復紀錄
   const f9 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '住在', objectText: '城裡', docSync: 'pending' }).factId;
   call('markDocSynced', 'st', f9, { sourceRef: REF });
+  call('setNoProactive', 'st', { kind: 'fact', refId: f9, audience: 'public' });
   // Task 10：定案、重開、退回（確認來源只留五個已知欄位）
   const CONF = { channel: 'conversation', ref: 'conv-1', by: '作者', at: '2026-12-08', quote: '就這樣定' };
   call('decide', 'st', f9, CONF);
@@ -117,6 +118,7 @@ function exercise() {
   call('emitBatch', 'so', [{ type: 'add_alias', data: { aliasId: 'bt-so', entityId: 丁, alias: '阿丁', audience: 'public' } }]);
   call('addAlias', 'so', 丁, '阿丁');
   const ep2 = call('logEpisode', 'so', { at: '2026-01-01', source: '對話', audience: 'public', body: '丁某說了一段話' });
+  call('setNoProactive', 'so', { kind: 'episode', refId: ep2, audience: 'public' });
   const sbase = { audience: 'public', author: '測', validFrom: '2026-01-01' };
   const g1 = call('remember', 'so', { ...sbase, subjectId: 丁, predicate: '住在', objectText: '城東', sourceEpisode: ep2 }).factId;
   call('remember', 'so', { ...sbase, subjectId: 戊, predicate: '知道', objectFact: g1 });
@@ -208,6 +210,7 @@ test('盤點表每一列的狀態（含先轉換的引用）跟這份清單一�
     for (const f of Object.keys(e.creates)) if (f !== 'open') got[`${type}.${f}（建立）`] = e.creates.open ? '待裁定' : '已防護';
   }
   for (const c of CONVERSIONS) got[`${c.writer}(${c.arg})`] = c.status;
+  assert.equal(got['set_no_proactive.refId'], '已防護');
   const pending = Object.entries(got).filter(([, v]) => v === '待裁定').map(([k]) => k).sort();
   assert.deepEqual(pending, [], '第三輪 6 起沒有待裁定的列：每一列要嘛已防護、要嘛寫成明確例外');
   const exceptions = Object.entries(got).filter(([, v]) => v === '明確例外').map(([k]) => k).sort();

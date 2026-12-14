@@ -27,6 +27,7 @@ export const V4_FIELDS = {};
 export const V4_WHEN = {
   // Task 11：批次操作一律版本 4（跟 Task 8 到 10 的新操作同一版發布；只懂到版本 3 的程式遇到整批停下，不會只看懂一半）
   batch: () => true,
+  set_no_proactive: () => true,
 };
 
 const has = (data, fields) => !!(fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined));
@@ -95,6 +96,8 @@ export function relatedFacts(db, op, against) {
   } else if (op.type === 'invalidate') {
     add(d.factId);
     add(d.by);
+  } else if (op.type === 'set_no_proactive' && d.kind === 'fact') {
+    add(d.refId);
   } else if (op.type === 'mark_doc_synced' || op.type === 'decide' || op.type === 'reject' || op.type === 'reopen') {
     add(d.factId);
   } else if (op.type === 'correct') {

@@ -951,7 +951,11 @@ test('第五輪 1：靜態檢查：schema 裡每一張帶 audience 欄位的資�
   assert.ok(tables.length >= 3, JSON.stringify(tables));
   for (const t of tables) {
     db.exec('SAVEPOINT x');
-    db.prepare(`INSERT INTO ${t}(id, audience) VALUES ('probe', 'person:probe')`).run();
+    if (t === 'no_proactive') {
+      db.prepare("INSERT INTO no_proactive(kind, ref_id, space, active, audience) VALUES ('fact', 'probe', 's1', 1, 'person:probe')").run();
+    } else {
+      db.prepare(`INSERT INTO ${t}(id, audience) VALUES ('probe', 'person:probe')`).run();
+    }
     assert.equal(fullScope({ db }, ['public']), false, t);
     assert.equal(fullScope({ db }, ['public', 'person:probe']), true, t);
     db.exec('ROLLBACK TO x'); db.exec('RELEASE x');

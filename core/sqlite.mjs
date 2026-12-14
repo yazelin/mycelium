@@ -71,6 +71,15 @@ CREATE TABLE IF NOT EXISTS fact_events(
 CREATE TABLE IF NOT EXISTS episodes(
   id TEXT PRIMARY KEY, space TEXT, at TEXT, source TEXT, audience TEXT,
   body TEXT, entity_ids_json TEXT, hlc TEXT, created_op TEXT, created_sig TEXT);
+CREATE TABLE IF NOT EXISTS no_proactive(
+  kind TEXT NOT NULL CHECK(kind IN ('fact','episode')),
+  ref_id TEXT NOT NULL,
+  space TEXT NOT NULL,
+  active INTEGER NOT NULL CHECK(active IN (0, 1)),
+  reason TEXT,
+  audience TEXT,
+  hlc TEXT,
+  PRIMARY KEY(kind, ref_id));
 CREATE TABLE IF NOT EXISTS merges(
   id TEXT PRIMARY KEY, space TEXT, from_id TEXT, to_id TEXT, reason TEXT,
   status TEXT CHECK(status IN ('active','undone','pending')), hlc TEXT);
@@ -114,6 +123,7 @@ CREATE INDEX IF NOT EXISTS fact_events_fact ON fact_events(fact_id);
 CREATE INDEX IF NOT EXISTS fact_events_route_at ON fact_events(space, route, at);
 CREATE INDEX IF NOT EXISTS fact_events_by ON fact_events(by_fact);
 CREATE INDEX IF NOT EXISTS episodes_space ON episodes(space);
+CREATE INDEX IF NOT EXISTS no_proactive_space ON no_proactive(space, kind, active);
 CREATE INDEX IF NOT EXISTS merges_from ON merges(from_id);
 CREATE INDEX IF NOT EXISTS conflicts_space_status ON conflicts(space, status);
 CREATE INDEX IF NOT EXISTS conflicts_ref ON conflicts(ref_kind, ref_id, space, id);
@@ -190,7 +200,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 27：Task 11 第七輪 I1：作者對擱置選改採後到者時，錨點（after、before、移動、改名）與敘事單位時間點不再查擱置登記
 //     （確認用目前的點）；以前被清單保守登記的誤報點擋住、決議不生效。
 // 28：最終審查 I1：內容指紋（created_sig）改取操作檔保存的 JSON 形狀；舊庫寫入端留下的指紋（值為 undefined 的鍵算成 null）要照新規則重建。
-export const REPLAY_REV = 28;
+// 29：新增不主動提的標記，從 set_no_proactive 操作重建。
+export const REPLAY_REV = 29;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
@@ -212,7 +223,7 @@ function expectedVectorColumns() {
   return vectorColumns;
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
-export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'merges', 'overwrites',
+export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'no_proactive', 'merges', 'overwrites',
   'conflicts', 'held_points', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');

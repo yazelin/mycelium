@@ -55,6 +55,7 @@ export const OPREFS = {
   update_entity: [() => {}, (o, d, op) => one(o, 'entity', d.entityId)],
   add_alias: [(o, d, op) => one(o, 'alias', d.aliasId), (o, d, op) => one(o, 'entity', d.entityId)],
   log_episode: [(o, d, op) => one(o, 'episode', d.episodeId), (o, d, op) => { tp(o, op, d.at); many(o, 'entity', d.entityIds); }],
+  set_no_proactive: [() => {}, (o, d) => { if (d.kind === 'fact' || d.kind === 'episode') one(o, d.kind, d.refId); }],
   remember: [factId, (o, d, op) => factRefs(o, d, op)],
   invalidate: [() => {}, (o, d, op) => { factId(o, d); tp(o, op, d.at); one(o, 'fact', d.by); }],
   supersede: [(o, d, op) => one(o, 'fact', d.fact?.factId), (o, d, op) => { one(o, 'fact', d.oldFactId); tp(o, op, d.at); factRefs(o, d.fact, op); }],

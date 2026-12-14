@@ -3,7 +3,8 @@
 // 套用或寫檔失敗就回滾並把錯誤往外丟，所以主本裡不會有套用不了的操作。SQLite 只是可重建的快取。
 import { openDb, SCHEMA_VERSION, NewerDbError } from './sqlite.mjs';
 import { Hlc, ulid } from './ids.mjs';
-import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS, expandSub, BATCH_FORBIDDEN, OP_VERSION, checkBatchCount } from './apply.mjs';
+import { applyOp, compareOps, assertSupported, assertDbNotNewer, UnsupportedOpError, supersedeProblem, declinedOps, HANDLERS,
+  expandSub, BATCH_FORBIDDEN, OP_VERSION, checkBatchCount, checkNoProactive, checkNoProactiveTarget } from './apply.mjs';
 import { producedIds, referencedIds } from './oprefs.mjs';
 import { OpLog, loadDevice, opSource } from './oplog.mjs';
 import { nameKey } from './names.mjs';
@@ -20,7 +21,7 @@ import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLe
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
-export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'merges', 'overwrites', 'conflicts', 'held_points', 'time_points',
+export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'no_proactive', 'merges', 'overwrites', 'conflicts', 'held_points', 'time_points',
   'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
@@ -302,11 +303,11 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
-  'decide', 'reject', 'reopen', 'emitBatch'];
+  'decide', 'reject', 'reopen', 'emitBatch', 'setNoProactive'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
 export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
-  'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'close'];
+  'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'isNoProactive', 'listNoProactive', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
 // Store 入口拒絕時給作者的做法（第五輪 Minor）。鍵是套用層會擱置成的衝突種類。
@@ -929,6 +930,18 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       }
       emit('log_episode', space, data, { strict: true });
       return episodeId;
+    },
+
+    setNoProactive(space, { kind, refId, active = true, reason = '', audience } = {}) {
+      if (!get('SELECT id FROM spaces WHERE id = ?', space ?? null)) throw new Error(`找不到空間：${space}`);
+      const data = { kind, refId, active, reason, audience };
+      checkNoProactive(data);
+      const table = kind === 'fact' ? 'facts' : 'episodes';
+      const target = get(`SELECT audience, created_op FROM ${table} WHERE space = ? AND id = ?`, space, refId);
+      checkNoProactiveTarget(target, audience);
+      if (target.created_op != null) data.refGen = target.created_op;
+      emit('set_no_proactive', space, data, { strict: true });
+      return { ok: true, kind, refId, active };
     },
 
     // 主體：subjectId（實體）或 subject: { kind, id }（kind 是 entity 或 unit）擇一。

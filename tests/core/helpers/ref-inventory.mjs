@@ -240,6 +240,17 @@ export const INVENTORY = {
     },
     plain: ['reason', 'audience', 'canon'],
   },
+  set_no_proactive: {
+    writers: ['setNoProactive'], tools: ['set_no_proactive'],
+    v: { story: 4, social: 4 },
+    creates: {},
+    refs: {
+      refId: { to: 'fact 或 episode（依 kind）', gen: 'refGen', genIn: ['story', 'social'],
+        check: 'refFact 或 refEpisode 核對建立身分，並核對可見範圍', held: '連鎖擱置成 fact_ref_held',
+        gone: '同 id 另一次建立：fact_ref_held；從來不存在或在別的空間：略過並警告' },
+    },
+    plain: ['kind', 'active', 'reason', 'audience'],
+  },
   // Task 9：文件已經跟著事實改好（清掉待修復、可換出處）。只用在小說空間；一律版本 4。
   mark_doc_synced: {
     writers: ['markDocSynced'], tools: ['mark_doc_synced'],
@@ -360,7 +371,7 @@ export const TOOL_OPS = {
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],
   list_units: [], get_unit: [], recall: [], get_entity: [], search: [], timeline: [], neighbors: [], list_spaces: [],
-  mark_doc_synced: ['mark_doc_synced'], list_repairs: [], check_sources: [],
+  mark_doc_synced: ['mark_doc_synced'], list_repairs: [], check_sources: [], set_no_proactive: ['set_no_proactive'],
   decide: ['decide'], reject: ['reject'], list_review: [],
   import_story: ['batch'],
 };

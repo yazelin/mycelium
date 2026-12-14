@@ -83,7 +83,7 @@ test('I1：contentSig 對「值為 undefined 的鍵」與「沒有這個鍵」�
 });
 
 test('I1 跨版本：REPLAY_REV 27 的庫留著舊指紋，升級重開＝全新重建＝再次重開', (t) => {
-  assert.equal(REPLAY_REV, 28);
+  assert.equal(REPLAY_REV, 29);
   const root = mkTmp('fr-i1u-');
   const cfg = cfgOf(root, 'm');
   let s = openStore(cfg);

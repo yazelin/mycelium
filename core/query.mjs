@@ -163,11 +163,11 @@ export function correctionOverride(db, oldFactId, scopeWork, newWork) {
 }
 // 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
 function shown(store, f, isVisible) {
-  return live(f) && isVisible(f) && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
+  return live(f) && isVisible(f, 'fact') && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
 }
 // 第三輪 C2：輸出裡指向別條事實的欄位，目標要整筆看得到才帶 id：生效、可見範圍、客體引用鏈逐層看得到（同 renderObject）。
 function wholeSeen(store, g, isVisible) {
-  return live(g) && isVisible(g) && (!g.object_fact || renderObject(store, g, isVisible).ok);
+  return live(g) && isVisible(g, 'fact') && (!g.object_fact || renderObject(store, g, isVisible).ok);
 }
 // 待審閱的標記只追三層客體鏈（計畫 Task 8「7b 之後的更新」第 6 點）
 const REVIEW_DEPTH = 3;
@@ -192,7 +192,7 @@ function renderObject(store, f, isVisible, depth = 1) {
   }
   if (f.object_fact) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', f.object_fact);
-    if (!g || !live(g) || !isVisible(g) || outOfScope(g, isVisible.scope)) return { ok: false };
+    if (!g || !live(g) || !isVisible(g, 'fact') || outOfScope(g, isVisible.scope)) return { ok: false };
     const inner = renderObject(store, g, isVisible, depth + 1);
     if (!inner.ok) return { ok: false };
     const needsReview = (depth <= REVIEW_DEPTH && corrected(store.db, g, isVisible.scope)) || !!inner.needsReview;
@@ -220,8 +220,8 @@ function cleanFact(store, f, isVisible) {
     if (!g || !shown(store, g, isVisible) || !wholeSeen(store, g, isVisible)) out.superseded_by = null;
   }
   if (out.source_episode) {
-    const ep = get(store, 'SELECT audience FROM episodes WHERE id = ?', out.source_episode);
-    if (!ep || !isVisible(ep)) out.source_episode = null;
+    const ep = get(store, 'SELECT id, audience, body FROM episodes WHERE id = ?', out.source_episode);
+    if (!ep || !isVisible(ep, 'episode')) out.source_episode = null;
   }
   if (out.object_fact) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.object_fact);
@@ -465,48 +465,110 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
   return out.join('\n');
 }
 
-export function recall(store, space, { text, names, at, audiences, hops = 1, maxChars = 1500, work } = {}) {
+export function isNoProactive(store, space, kind, refId) {
+  return !!get(store, 'SELECT 1 FROM no_proactive WHERE space = ? AND kind = ? AND ref_id = ? AND active = 1',
+    space, kind, refId);
+}
+
+export function listNoProactive(store, space, { kind, audiences } = {}) {
+  spaceRow(store, space);
+  const isVisible = visibility(store, audiences, 'listNoProactive');
+  if (kind !== undefined && kind !== 'fact' && kind !== 'episode') throw new Error('kind 要是 fact 或 episode');
+  const rows = all(store, `SELECT n.kind, n.ref_id AS refId, n.reason, n.audience, n.hlc,
+      COALESCE(f.audience, e.audience) AS targetAudience
+    FROM no_proactive n
+    LEFT JOIN facts f ON n.kind = 'fact' AND f.id = n.ref_id AND f.space = n.space
+    LEFT JOIN episodes e ON n.kind = 'episode' AND e.id = n.ref_id AND e.space = n.space
+    WHERE n.space = ? AND n.active = 1 ${kind === undefined ? '' : 'AND n.kind = ?'}
+    ORDER BY n.kind, n.ref_id`, space, ...(kind === undefined ? [] : [kind]));
+  return rows.filter((r) => isVisible(r) && isVisible({ audience: r.targetAudience }))
+    .map(({ targetAudience, ...mark }) => mark);
+}
+
+function mentionsFact(store, textKey, fact) {
+  const object = fact.object_entity ? entityRow(store, store.resolve(fact.object_entity))?.name : fact.object_text;
+  const key = nameKey(object);
+  return chars(key).length >= 2 && textKey.includes(key);
+}
+
+function trigrams(key) {
+  const grams = new Set();
+  const cs = chars(key);
+  for (let i = 0; i + 3 <= cs.length; i++) grams.add(cs.slice(i, i + 3).join(''));
+  return [...grams];
+}
+
+export function recall(store, space, { text, names, at, audiences, hops = 1, maxChars = 1500, work, noProactive = 'exclude' } = {}) {
   const sp = spaceRow(store, space);
-  const isVisible = scoped(visibility(store, audiences, 'recall'), scopeOf(store, space, work));
+  if (!['exclude', 'include', 'mentioned'].includes(noProactive)) {
+    throw new Error('noProactive 要是 exclude、include 或 mentioned');
+  }
   const textKey = nameKey(text);
+  const textGrams = trigrams(textKey);
   const exactKeys = new Set((names ?? []).map(nameKey));
+  const grams = textKey ? textGrams : trigrams([...exactKeys].filter(Boolean).join(' '));
+  const ftsQuery = grams.slice(0, 60).map(quoteFts).join(' OR ');
+  const canSee = visibility(store, audiences, 'recall');
+  const marks = new Map([['fact', new Set()], ['episode', new Set()]]);
+  for (const row of all(store, 'SELECT kind, ref_id FROM no_proactive WHERE space = ? AND active = 1', space)) {
+    marks.get(row.kind).add(row.ref_id);
+  }
+  const episodeMatches = new Map();
+  const mentionsEpisode = (ep) => {
+    if (!episodeMatches.has(ep.id)) {
+      const key = nameKey(ep.body);
+      const matches = textGrams.some((gram) => key.includes(gram)) || (textGrams.length > 0
+        && !!get(store, `SELECT 1 FROM fts WHERE fts MATCH ? AND rowid =
+          (SELECT rowid FROM fts_rows WHERE kind = 'episode' AND ref_id = ?)`, ftsQuery, ep.id));
+      episodeMatches.set(ep.id, matches);
+    }
+    return episodeMatches.get(ep.id);
+  };
+  // 走訪與引用共用同一道濾網，避免從其他事實的客體或來源帶出標記的內容。
+  const isVisible = scoped((row, kind) => {
+    if (!canSee(row)) return false;
+    if (!marks.get(kind)?.has(row.id) || noProactive === 'include') return true;
+    if (noProactive === 'exclude') return false;
+    return kind === 'fact' ? mentionsFact(store, textKey, row) : mentionsEpisode(row);
+  }, scopeOf(store, space, work));
   const seeds = [...scanNames(store, space, textKey, exactKeys, isVisible)];
   const { reached, facts } = walk(store, sp, space, seeds, { hops, at, isVisible });
   const entities = [...reached.keys()].map((id) => entityRow(store, id)).filter((e) => e);
 
   // 全文搜尋補相關紀錄：把輸入切成三字片段（OR）比對，只留可見的，最多 5 筆。
-  const probe = [textKey, ...exactKeys].filter(Boolean).join(' ');
   let episodes = [];
   const epInTime = (ep) => at == null || !ep.at || cmpTime(sp, ep.at, at) <= 0;
-  const grams = new Set();
-  const cs = chars(textKey || probe);
-  for (let i = 0; i + 3 <= cs.length; i++) grams.add(cs.slice(i, i + 3).join(''));
-  if (grams.size) {
-    const q = [...grams].slice(0, 60).map(quoteFts).join(' OR ');
+  if (ftsQuery) {
     // 不先用 LIMIT 截斷再過濾（同 search）：依排名逐列讀，先過可見範圍與時間，湊滿 5 筆就停。
     const rows = store.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
-      ORDER BY rank`).iterate(space, q);
+      ORDER BY rank`).iterate(space, ftsQuery);
     for (const r of rows) {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
-      if (ep && isVisible(ep) && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) episodes.push(ep);
+      if (ep && isVisible(ep, 'episode') && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) episodes.push(ep);
       if (episodes.length >= 5) break;
     }
   }
-  // 不足 5 筆時，補上標記了這些人物、且可見的最近紀錄。
-  if (episodes.length < 5 && reached.size) {
+  // 正規化後的片段可能未命中全文索引，例如內文原本有空白。也補上提到這些人物的最近紀錄。
+  const markedEpisodes = marks.get('episode');
+  const matchMarked = noProactive === 'mentioned' && textGrams.length > 0 && markedEpisodes.size > 0;
+  if (episodes.length < 5 && (reached.size || matchMarked)) {
     const have = new Set(episodes.map((e) => e.id));
-    const rows = all(store, 'SELECT * FROM episodes WHERE space = ? AND entity_ids_json IS NOT NULL ', space)
+    const rows = all(store, `SELECT * FROM episodes WHERE space = ? AND (entity_ids_json IS NOT NULL
+      ${matchMarked ? "OR id IN (SELECT ref_id FROM no_proactive WHERE space = ? AND kind = 'episode' AND active = 1)" : ''})`,
+      space, ...(matchMarked ? [space] : []))
       .filter((ep) => timeKnown(store, sp, ep, ['at']))
       .sort((x, y) => (x.at && y.at ? cmpTime(sp, y.at, x.at) : 0) || (y.id < x.id ? -1 : 1));
     for (const ep of rows) {
       if (episodes.length >= 5) break;
-      if (have.has(ep.id) || !isVisible(ep) || !epInTime(ep)) continue;
-      const ids = JSON.parse(ep.entity_ids_json).map((x) => store.resolve(x));
-      if (ids.some((x) => reached.has(x))) episodes.push(ep);
+      if (have.has(ep.id) || !isVisible(ep, 'episode') || !epInTime(ep)) continue;
+      const ids = JSON.parse(ep.entity_ids_json ?? '[]');
+      if ((matchMarked && markedEpisodes.has(ep.id)) || ids.some((x) => reached.has(store.resolve(x)))) episodes.push(ep);
     }
   }
   episodes = episodes.slice(0, 5)
     .sort((x, y) => (x.at && y.at ? cmpTime(sp, y.at, x.at) : 0));
+  for (const f of facts) if (marks.get('fact').has(f.id)) f.noProactive = true;
+  for (const ep of episodes) if (markedEpisodes.has(ep.id)) ep.noProactive = true;
   return { entities, facts, episodes, text: recallText(store, entities, facts, episodes, isVisible, maxChars) };
 }
 
@@ -737,6 +799,8 @@ export function authorBlockers(store, space, factId) {
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.recall = (space, opts) => recall(memoized(store), space, opts);
+  store.isNoProactive = (space, kind, refId) => isNoProactive(store, space, kind, refId);
+  store.listNoProactive = (space, opts) => listNoProactive(store, space, opts);
   store.getEntity = (space, id, opts) => getEntity(memoized(store), space, id, opts);
   store.search = (space, q, opts) => search(memoized(store), space, q, opts);
   store.timeline = (space, opts) => timeline(memoized(store), space, opts);

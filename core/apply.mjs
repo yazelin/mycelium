@@ -175,6 +175,37 @@ function addAlias(db, op) {
   if (fresh) ftsSet(db, 'alias', d.aliasId, op.space, d.alias);
 }
 
+export function checkNoProactive({ kind, refId, refGen, active, reason, audience }) {
+  if (kind !== 'fact' && kind !== 'episode') throw new Error('kind 要是 fact 或 episode');
+  if (typeof refId !== 'string' || refId.trim() === '') throw new Error('refId 要是非空字串');
+  if (refGen !== undefined && typeof refGen !== 'string') throw new Error('refGen 要是字串');
+  if (typeof active !== 'boolean') throw new Error('active 要是布林值');
+  if (reason !== undefined && typeof reason !== 'string') throw new Error('reason 要是字串');
+  checkAudience(audience);
+}
+
+export function checkNoProactiveTarget(target, audience) {
+  if (!target || (target.audience !== 'public' && target.audience !== audience && audience !== 'role:owner')) {
+    throw new Error('找不到要標記的對象，或可見範圍不允許標記');
+  }
+}
+
+function setNoProactive(db, op) {
+  const sp = db.prepare('SELECT id FROM spaces WHERE id = ?').get(nul(op.space));
+  if (!sp) throw new Error(`找不到空間：${op.space}`);
+  const d = op.data ?? {};
+  checkNoProactive(d);
+  const ref = d.kind === 'fact' ? refFact : refEpisode;
+  const { f, why } = ref(db, sp, d.refId, d.refGen, '要標記的對象');
+  if (why) return holdOp(db, op, ...why);
+  checkNoProactiveTarget(f, d.audience);
+  db.prepare(`INSERT INTO no_proactive(kind, ref_id, space, active, reason, audience, hlc) VALUES (?,?,?,?,?,?,?)
+    ON CONFLICT(kind, ref_id) DO UPDATE SET active = excluded.active, reason = excluded.reason,
+      audience = excluded.audience, hlc = excluded.hlc
+    WHERE no_proactive.hlc IS NULL OR excluded.hlc >= no_proactive.hlc`)
+    .run(d.kind, d.refId, sp.id, Number(d.active), nul(d.reason), d.audience, nul(op.hlc));
+}
+
 // ---- 事件與事實 ----
 // 同一個 id 已經有一列（事實、紀錄共用）：版本 1 的操作內容指紋相同就是同一筆（不做事）；不同就擱置成 clash，
 // 不再靜默忽略（以前後到者無聲消失、全文索引卻換成它的文字，它帶的取代還照樣生效）。回 undefined 表示沒有這個 id。
@@ -821,6 +852,7 @@ export const HANDLERS = {
   update_entity: updateEntity,
   add_alias: addAlias,
   log_episode: logEpisode,
+  set_no_proactive: setNoProactive,
   remember,
   invalidate,
   supersede,

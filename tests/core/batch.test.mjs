@@ -188,6 +188,7 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
     update_entity: [{ data: { entityId: 'e1', field: 'name', value: '乙' } }, [], ['entity:e1']],
     add_alias: [{ data: { aliasId: 'a1', entityId: 'e1', alias: '阿甲' } }, ['alias:a1'], ['entity:e1']],
     log_episode: [{ data: { episodeId: 'p1', at: 'a', entityIds: ['e1'] } }, ['episode:p1'], [T('a'), 'entity:e1']],
+    set_no_proactive: [{ data: { kind: 'fact', refId: 'f1', refGen: 'op1' } }, [], ['fact:f1']],
     remember: [{ data: { factId: 'f1', subjectId: 'u', subjectKind: 'unit', object: { kind: 'fact', id: 'f0' }, supersedes: ['f9'], sourceEpisode: 'p1', validFrom: 'a', validTo: 'b', work: 'w' } },
       ['fact:f1'], ['unit:u', 'fact:f0', 'fact:f9', 'episode:p1', T('a'), T('b'), 'unit:w']],
     invalidate: [{ data: { factId: 'f1', at: 'a', by: 'f2' } }, [], ['fact:f1', T('a'), 'fact:f2']],
@@ -212,6 +213,7 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
     assert.deepEqual(producedIds({ type, space: 's9', ...sub }), prod, `${type} 產生`);
     assert.deepEqual(referencedIds({ type, space: 's9', ...sub }), refs, `${type} 引用`);
   }
+  assert.deepEqual(referencedIds({ type: 'set_no_proactive', data: { kind: 'episode', refId: 'p1' } }), ['episode:p1']);
   assert.throws(() => producedIds({ type: 'nope', data: {} }), /未知的操作類型/);
 });
 

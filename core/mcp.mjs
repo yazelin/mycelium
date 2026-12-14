@@ -25,6 +25,15 @@ const CONFIRMATION = { type: 'object', description: '確認來源：{ channel: "
 
 export const TOOLS = [
   {
+    name: 'set_no_proactive',
+    description: `設定事實或紀錄為不主動提。active 預設為 true，給 false 可解除標記。原始記憶會保留。${AUD_WRITE}`,
+    inputSchema: obj({ space, kind: { ...S, enum: ['fact', 'episode'] }, ref_id: S,
+      active: { type: 'boolean', default: true }, reason: S, audience: { ...S, description: AUD_WRITE } },
+    ['space', 'kind', 'ref_id', 'audience']),
+    run: (st, { space, kind, ref_id, active, reason, audience }) =>
+      st.setNoProactive(space, { kind, refId: ref_id, active, reason, audience }),
+  },
+  {
     name: 'log_episode',
     description: '記錄一段原始對話或事件（情節片段）。事實的來源紀錄；之後 remember 可用 sourceEpisode 指回它。',
     inputSchema: obj({ space, at: { ...S, description: '發生時間（日期或章節）' }, source: { ...S, description: '來源，例如平台或對話名稱' },
@@ -283,7 +292,9 @@ export const TOOLS = [
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要。${AUD_READ}`,
     inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
-      work: { ...S, description: WORK_R } }, ['space', 'audiences']),
+      work: { ...S, description: WORK_R },
+      noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
+        description: 'exclude 略過不主動提的記憶，include 可供檢視，mentioned 只在這次文字提到時帶出。' } }, ['space', 'audiences']),
     run: (st, a) => st.recall(a.space, a),
   },
   {
