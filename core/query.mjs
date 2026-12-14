@@ -498,10 +498,84 @@ function trigrams(key) {
   return [...grams];
 }
 
-export function recall(store, space, { text, names, at, audiences, hops = 1, maxChars = 1500, work, noProactive = 'exclude' } = {}) {
+function validateDecay(halfLifeDays, floor) {
+  if (!Number.isFinite(halfLifeDays) || halfLifeDays <= 0) throw new Error('halfLifeDays 要是正數');
+  if (!Number.isFinite(floor) || floor < 0 || floor > 1) throw new Error('floor 要在 0 到 1 之間');
+}
+
+function decayForAge(ageDays, halfLifeDays, floor) {
+  if (!Number.isFinite(ageDays) || ageDays <= 0) return 1;
+  return floor + (1 - floor) * Math.pow(0.5, ageDays / halfLifeDays);
+}
+
+export function recencyDecay(ageDays, { halfLifeDays = 30, floor = 0.2 } = {}) {
+  validateDecay(halfLifeDays, floor);
+  return decayForAge(ageDays, halfLifeDays, floor);
+}
+
+function parseTimeMs(value) {
+  if (Number.isFinite(value)) return value;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  if (typeof value !== 'string') return null;
+  const hlc = /^(\d{13})-\d{4}-/.exec(value);
+  if (hlc) return Number(hlc[1]);
+  if (!/^\d{4}-\d{2}-\d{2}(?:$|[T ])/.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function ageInDays(value, hlc, nowMs) {
+  if (!Number.isFinite(nowMs)) return 0;
+  const ts = parseTimeMs(value) ?? parseTimeMs(hlc);
+  return ts == null ? 0 : Math.max(0, (nowMs - ts) / 86400000);
+}
+
+export function scoreFact(fact, {
+  nowMs = Date.now(), halfLifeDays = 30, floor = 0.2, mentioned = false, importantPredicates, baseImportance,
+} = {}) {
+  validateDecay(halfLifeDays, floor);
+  let base = baseImportance;
+  if (!Number.isFinite(base)) {
+    base = 1;
+    if (fact?.canon === 'decided' || fact?.canon === 'source') base += 0.4;
+    const predicate = fact?.predicate;
+    const important = importantPredicates instanceof Set ? importantPredicates.has(predicate)
+      : Array.isArray(importantPredicates) && importantPredicates.includes(predicate);
+    if (important) base += 0.5;
+  }
+  const decay = decayForAge(ageInDays(fact?.valid_from, fact?.hlc, nowMs), halfLifeDays, floor);
+  return base * decay + (mentioned ? 2 : 0);
+}
+
+export function scoreEpisode(ep, {
+  nowMs = Date.now(), halfLifeDays = 30, floor = 0.2, mentioned = false, important = false, baseImportance,
+} = {}) {
+  const base = Number.isFinite(baseImportance) ? baseImportance : (important ? 1.5 : 1);
+  const decay = recencyDecay(ageInDays(ep?.at, ep?.hlc, nowMs), { halfLifeDays, floor });
+  return base * decay + (mentioned ? 2 : 0);
+}
+
+function rankByScore(rows, score) {
+  return rows.map((row) => ({ row, score: score(row) }))
+    .sort((a, b) => b.score - a.score)
+    .map(({ row }) => row);
+}
+
+export function recall(store, space, {
+  text, names, at, audiences, hops = 1, maxChars = 1500, work, noProactive = 'exclude',
+  decayHalfLifeDays, decayFloor = 0.2, now, importantPredicates,
+} = {}) {
   const sp = spaceRow(store, space);
   if (!['exclude', 'include', 'mentioned'].includes(noProactive)) {
     throw new Error('noProactive 要是 exclude、include 或 mentioned');
+  }
+  let ranking;
+  if (decayHalfLifeDays != null) {
+    validateDecay(decayHalfLifeDays, decayFloor);
+    const nowMs = now == null ? Date.now() : parseTimeMs(now);
+    if (!Number.isFinite(nowMs)) throw new Error('now 要是合法時間');
+    // 章節軸只看重要性和提及程度，連 HLC 都不計入衰減。
+    ranking = { nowMs: sp.time_axis === 'chapter' ? null : nowMs, halfLifeDays: decayHalfLifeDays, floor: decayFloor };
   }
   const textKey = nameKey(text);
   const textGrams = trigrams(textKey);
@@ -532,26 +606,34 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
     return kind === 'fact' ? mentionsFact(store, textKey, row) : mentionsEpisode(row);
   }, scopeOf(store, space, work));
   const seeds = [...scanNames(store, space, textKey, exactKeys, isVisible)];
-  const { reached, facts } = walk(store, sp, space, seeds, { hops, at, isVisible });
+  const { reached, facts: walkedFacts } = walk(store, sp, space, seeds, { hops, at, isVisible });
   const entities = [...reached.keys()].map((id) => entityRow(store, id)).filter((e) => e);
+  const facts = ranking ? rankByScore(walkedFacts, (f) => scoreFact(f, {
+    ...ranking, mentioned: mentionsFact(store, textKey, f), importantPredicates,
+  })) : walkedFacts;
 
-  // 全文搜尋補相關紀錄：把輸入切成三字片段（OR）比對，只留可見的，最多 5 筆。
+  // 全文搜尋以三字片段比對。啟用排序時多收候選，兩種模式都只回傳 5 筆。
   let episodes = [];
+  const candidateLimit = ranking ? 25 : 5;
+  const ftsHitIds = new Set();
   const epInTime = (ep) => at == null || !ep.at || cmpTime(sp, ep.at, at) <= 0;
   if (ftsQuery) {
-    // 不先用 LIMIT 截斷再過濾（同 search）：依排名逐列讀，先過可見範圍與時間，湊滿 5 筆就停。
+    // 同 search，依排名逐列讀，先過可見範圍與時間，再計入候選上限。
     const rows = store.db.prepare(`SELECT ref_id FROM fts WHERE space = ? AND kind = 'episode' AND fts MATCH ?
       ORDER BY rank`).iterate(space, ftsQuery);
     for (const r of rows) {
       const ep = get(store, 'SELECT * FROM episodes WHERE id = ?', r.ref_id);
-      if (ep && isVisible(ep, 'episode') && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) episodes.push(ep);
-      if (episodes.length >= 5) break;
+      if (ep && isVisible(ep, 'episode') && timeKnown(store, sp, ep, ['at']) && epInTime(ep)) {
+        episodes.push(ep);
+        if (ranking) ftsHitIds.add(ep.id);
+      }
+      if (episodes.length >= candidateLimit) break;
     }
   }
   // 正規化後的片段可能未命中全文索引，例如內文原本有空白。也補上提到這些人物的最近紀錄。
   const markedEpisodes = marks.get('episode');
   const matchMarked = noProactive === 'mentioned' && textGrams.length > 0 && markedEpisodes.size > 0;
-  if (episodes.length < 5 && (reached.size || matchMarked)) {
+  if (episodes.length < candidateLimit && (reached.size || matchMarked)) {
     const have = new Set(episodes.map((e) => e.id));
     const rows = all(store, `SELECT * FROM episodes WHERE space = ? AND (entity_ids_json IS NOT NULL
       ${matchMarked ? "OR id IN (SELECT ref_id FROM no_proactive WHERE space = ? AND kind = 'episode' AND active = 1)" : ''})`,
@@ -559,14 +641,18 @@ export function recall(store, space, { text, names, at, audiences, hops = 1, max
       .filter((ep) => timeKnown(store, sp, ep, ['at']))
       .sort((x, y) => (x.at && y.at ? cmpTime(sp, y.at, x.at) : 0) || (y.id < x.id ? -1 : 1));
     for (const ep of rows) {
-      if (episodes.length >= 5) break;
+      if (episodes.length >= candidateLimit) break;
       if (have.has(ep.id) || !isVisible(ep, 'episode') || !epInTime(ep)) continue;
       const ids = JSON.parse(ep.entity_ids_json ?? '[]');
       if ((matchMarked && markedEpisodes.has(ep.id)) || ids.some((x) => reached.has(store.resolve(x)))) episodes.push(ep);
     }
   }
-  episodes = episodes.slice(0, 5)
-    .sort((x, y) => (x.at && y.at ? cmpTime(sp, y.at, x.at) : 0));
+  episodes.sort((x, y) => (x.at && y.at ? cmpTime(sp, y.at, x.at) : 0));
+  if (ranking) {
+    episodes = rankByScore(episodes, (ep) => scoreEpisode(ep, {
+      ...ranking, mentioned: ftsHitIds.has(ep.id) || (textGrams.length > 0 && mentionsEpisode(ep)),
+    })).slice(0, 5);
+  }
   for (const f of facts) if (marks.get('fact').has(f.id)) f.noProactive = true;
   for (const ep of episodes) if (markedEpisodes.has(ep.id)) ep.noProactive = true;
   return { entities, facts, episodes, text: recallText(store, entities, facts, episodes, isVisible, maxChars) };
