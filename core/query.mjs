@@ -389,20 +389,16 @@ export function neighbors(store, space, entityId, { hops = 1, at, audiences, wor
   return { entities, facts };
 }
 
-// brief：給人和 AI 讀的一行一筆（主詞、內容、時間、id），不帶內部欄位；maxChars 是整段字數上限，放不下的寫明還有幾筆。
-export function search(store, space, query, { brief = false, maxChars = 6000, ...opts } = {}) {
-  const hits = searchHits(store, space, query, opts);
-  if (!brief) return hits;
-  const sp = spaceRow(store, space);
-  const isVisible = scoped(visibility(store, opts.audiences, 'search'), scopeOf(store, space, opts.work));
-  const lines = hits.map((h) => {
-    if (h.kind === 'entity') return `- 〔人事物〕${h.name}${h.text === h.name ? '' : `：${h.text}`} [${h.id}]`;
-    if (h.kind === 'episode') return `- 〔片段〕${h.text} [${h.id}]`;
-    const f = h.fact;
-    const time = f.valid_from ? `（自 ${timeText(store, sp, f.valid_from)}${f.valid_to ? `，到 ${timeText(store, sp, f.valid_to)} 為止` : ''}）` : '';
-    const f0 = get(store, 'SELECT * FROM facts WHERE id = ?', h.id);
-    return `- ${subjectLabel(store, f0)}　${f0.predicate}：${renderObject(store, f0, isVisible).text}${time}${f.needs_review ? '（待審閱）' : ''} [${h.id}]`;
-  });
+// ---- 精簡輸出（brief）：給 AI 和人讀的一行一筆（主詞、內容、時間、id），不帶內部欄位 ----
+// maxChars 是整段字數上限，放不下的寫明還有幾筆。
+const GRADE = { proposed: '（未定案）', decided: '（定案）' };
+export function factLine(store, sp, f, isVisible, { subject = true, time = true } = {}) {
+  const f0 = get(store, 'SELECT * FROM facts WHERE id = ?', f.id); // 顯示要用原始列：回傳用的那份已經清掉看不到的引用
+  const when = !time ? '' : f0.valid_from ? `（自 ${timeText(store, sp, f0.valid_from)}${f0.valid_to ? `，到 ${timeText(store, sp, f0.valid_to)} 為止` : ''}）`
+    : f0.valid_to ? `（到 ${timeText(store, sp, f0.valid_to)} 為止）` : '';
+  return `- ${subject ? `${subjectLabel(store, f0)}　` : ''}${f0.predicate}：${renderObject(store, f0, isVisible).text}${when}${GRADE[f0.canon] ?? ''}${f.needs_review ? '（待審閱）' : ''} [${f.id}]`;
+}
+function fit(lines, maxChars, empty = '沒有找到') {
   const out = [];
   let used = 0;
   for (const l of lines) {
@@ -412,7 +408,37 @@ export function search(store, space, query, { brief = false, maxChars = 6000, ..
     used += n;
   }
   const left = lines.length - out.length;
-  return { count: hits.length, shown: out.length, text: [...(lines.length ? out : ['沒有找到']), ...(left ? [`（還有 ${left} 筆放不下，調大 maxChars 或換更精確的詞）`] : [])].join('\n') };
+  return { count: lines.length, shown: out.length,
+    text: [...(lines.length ? out : [empty]), ...(left ? [`（還有 ${left} 筆放不下，調大 maxChars，或用 at、更精確的詞縮小範圍）`] : [])].join('\n') };
+}
+const BRIEF_CHARS = 6000;
+const slim = (e) => ({ id: e.id, type: e.type, name: e.name, ...(e.summary ? { summary: e.summary } : {}) });
+const lineView = (store, space, name, { audiences, work }) => [spaceRow(store, space), scoped(visibility(store, audiences, name), scopeOf(store, space, work))];
+
+export function search(store, space, query, { brief = false, maxChars = BRIEF_CHARS, ...opts } = {}) {
+  const hits = searchHits(store, space, query, opts);
+  if (!brief) return hits;
+  const [sp, isVisible] = lineView(store, space, 'search', opts);
+  return fit(hits.map((h) => (h.kind === 'entity' ? `- 〔人事物〕${h.name}${h.text === h.name ? '' : `：${h.text}`} [${h.id}]`
+    : h.kind === 'episode' ? `- 〔片段〕${h.text} [${h.id}]` : factLine(store, sp, h.fact, isVisible))), maxChars);
+}
+// 人物：現在（或 at）成立的在前，已經結束的在後
+export function entityBrief(store, space, id, { maxChars = BRIEF_CHARS, ...opts } = {}) {
+  const r = getEntity(store, space, id, opts);
+  if (!r) return null;
+  const [sp, isVisible] = lineView(store, space, 'getEntity', opts);
+  const line = (f) => factLine(store, sp, f, isVisible, { subject: !(entitySubject(f) && store.resolve(f.subject_id) === r.entity.id) });
+  return { entity: slim(r.entity), aliases: r.aliases.map((a) => a.alias), active: r.activeFacts.length, past: r.pastFacts.length,
+    ...fit([...r.activeFacts.map(line), ...r.pastFacts.map((f) => line(f).replace(/^- /u, '- 〔已結束〕'))], maxChars, '沒有紀錄') };
+}
+export function timelineBrief(store, space, { maxChars = BRIEF_CHARS, ...opts } = {}) {
+  const [sp, isVisible] = lineView(store, space, 'timeline', opts);
+  return fit(timeline(store, space, opts).map((f) => `- ${f.valid_from ? timeText(store, sp, f.valid_from) : '一直'}　${factLine(store, sp, f, isVisible).slice(2)}`), maxChars, '沒有紀錄');
+}
+export function neighborsBrief(store, space, id, { maxChars = BRIEF_CHARS, ...opts } = {}) {
+  const [sp, isVisible] = lineView(store, space, 'neighbors', opts);
+  const r = neighbors(store, space, id, opts);
+  return { entities: r.entities.map((e) => ({ ...slim(e), distance: e.distance })), ...fit(r.facts.map((f) => factLine(store, sp, f, isVisible)), maxChars, '沒有紀錄') };
 }
 function searchHits(store, space, query, { audiences, limit = 20, work } = {}) {
   spaceRow(store, space);
@@ -1012,7 +1038,7 @@ function onRoute(store, space, { route, unitId = null, beforeUnitId = null } = {
 // 回傳有整理好的文字時，第一行寫明是哪條路線
 const routed = (store, space, opts, fn) => {
   const { view, name } = onRoute(store, space, opts ?? {});
-  if (name == null) return fn(view, opts);
+  if (name == null) return fn(view, opts ?? {});
   const head = `〔路線：${name}〕\n`;
   const max = opts?.maxChars;
   const out = fn(view, typeof max === 'number' && max > head.length ? { ...opts, maxChars: max - head.length } : opts);
@@ -1027,13 +1053,16 @@ export function attachQueries(store) {
   store.whoKnows = (space, opts) => routed(store, space, opts, (v, o) => whoKnows(v, space, o));
   store.knowledgeOf = (space, opts) => routed(store, space, opts, (v, o) => knowledgeOf(v, space, o));
   store.casebook = (space, opts) => routed(store, space, opts, (v, o) => casebook(v, space, o));
-  store.recall = (space, opts) => routed(store, space, opts, (v, o) => recall(v, space, o));
+  store.recall = (space, opts) => routed(store, space, opts, (v, { brief, ...o }) => {
+    const r = recall(v, space, o);
+    return brief ? { entities: r.entities.map(slim), text: r.text } : r;
+  });
   store.isNoProactive = (space, kind, refId) => isNoProactive(store, space, kind, refId);
   store.listNoProactive = (space, opts) => listNoProactive(store, space, opts);
-  store.getEntity = (space, id, opts) => routed(store, space, opts, (v, o) => getEntity(v, space, id, o));
+  store.getEntity = (space, id, opts) => routed(store, space, opts, (v, { brief, ...o }) => (brief ? entityBrief : getEntity)(v, space, id, o));
   store.search = (space, q, opts) => routed(store, space, opts, (v, o) => search(v, space, q, o));
-  store.timeline = (space, opts) => routed(store, space, opts, (v, o) => timeline(v, space, o));
-  store.neighbors = (space, id, opts) => routed(store, space, opts, (v, o) => neighbors(v, space, id, o));
+  store.timeline = (space, opts) => routed(store, space, opts, (v, { brief, ...o }) => (brief ? timelineBrief : timeline)(v, space, o));
+  store.neighbors = (space, id, opts) => routed(store, space, opts, (v, { brief, ...o }) => (brief ? neighborsBrief : neighbors)(v, space, id, o));
   store.getUnit = (space, id, opts) => routed(store, space, { route: opts?.route, unitId: id }, (v) => getUnit(v, space, id, opts));
   store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
   store.listConflicts = (space, opts) => listConflicts(memoized(store), space, opts);

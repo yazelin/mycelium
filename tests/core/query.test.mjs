@@ -478,7 +478,7 @@ test('search 的 brief：一行一筆、超過字數就截並說還有幾筆；�
   const f = add('銅鑰匙一把', 'public', { validTo: 't2' });
   add('銅鑰匙的拓印', 'person:x');
   const q = (o) => s.search('s1', '銅鑰匙', { audiences: ['public'], ...o });
-  assert.deepEqual(q({ brief: true }), { count: 1, shown: 1, text: `- 甲某　帶著：銅鑰匙一把（自 t0，到 t2 為止） [${f}]` });
+  assert.deepEqual(q({ brief: true }), { count: 1, shown: 1, text: `- 甲某　帶著：銅鑰匙一把（自 t0，到 t2 為止）（未定案） [${f}]` });
   assert.ok(Array.isArray(q({})));
   assert.equal(q({}).length, 1);
   for (let i = 0; i < 10; i++) add(`銅鑰匙${i}號`, 'public');
@@ -487,5 +487,33 @@ test('search 的 brief：一行一筆、超過字數就截並說還有幾筆；�
   assert.ok(cut.shown > 0 && cut.shown < 11);
   assert.match(cut.text, new RegExp(`還有 ${11 - cut.shown} 筆放不下`));
   assert.equal(s.search('s1', '沒有這個詞', { audiences: ['public'], brief: true }).text, '沒有找到');
+  s.close();
+});
+
+test('人物、時間線、相關人物、recall 的 brief：只有整理好的文字，看不到的不列，超過字數寫明還有幾筆', () => {
+  const root = mkTmp('brief-out-');
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['t0', { id: 't1', label: '第二夜' }, 't2'] });
+  const [甲, 乙] = ['甲某', '乙某'].map((name) => s.upsertEntity('s1', { type: 'person', name }).entityId);
+  const add = (o) => s.remember('s1', { subjectId: 甲, predicate: '帶著', validFrom: 't0', audience: 'public', author: 't', ...o }).factId;
+  const f = add({ objectText: '銅鑰匙' });
+  s.invalidate('s1', f, 't1');
+  add({ predicate: '結拜', objectEntity: 乙, validFrom: 't1' });
+  add({ objectText: '密信', audience: 'person:x' });
+  const A = { audiences: ['public'], brief: true };
+  const e = s.getEntity('s1', 甲, A);
+  assert.deepEqual([e.entity, e.active, e.past, e.count], [{ id: 甲, type: 'person', name: '甲某' }, 1, 1, 2]);
+  assert.match(e.text, /^- 結拜：乙某（自 第二夜［t1］）（未定案） \[/);
+  assert.match(e.text, /〔已結束〕帶著：銅鑰匙（自 t0，到 第二夜［t1］ 為止）/);
+  assert.match(s.timeline('s1', A).text, /^- t0　甲某　帶著：銅鑰匙/);
+  assert.deepEqual(s.neighbors('s1', 甲, A).entities, [{ id: 乙, type: 'person', name: '乙某', distance: 1 }]);
+  const r = s.recall('s1', { names: ['甲某'], ...A });
+  assert.deepEqual(Object.keys(r), ['entities', 'text']);
+  assert.doesNotMatch(JSON.stringify([e, s.timeline('s1', A), s.neighbors('s1', 甲, A), r]), /密信|person:x|created_op/);
+  for (let i = 0; i < 30; i++) add({ objectText: `雜物${i}號` });
+  const cut = s.getEntity('s1', 甲, { ...A, maxChars: 300 });
+  assert.ok(cut.shown < cut.count);
+  assert.match(cut.text, /還有 \d+ 筆放不下/);
+  assert.equal(s.getEntity('s1', '沒有這個 id', A), null);
   s.close();
 });

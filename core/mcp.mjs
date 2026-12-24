@@ -21,6 +21,8 @@ const STANCE = { type: 'string', enum: ['fact', 'claim', 'known', 'believed', 's
 const CONTENT_ONLY = { type: 'boolean', description: '這條信念只是別人心裡或說詞裡的內容（例如「丙以為丁不知道」裡的「丁不知道」），不代表主詞真的這樣。' };
 const CONTRADICTS = { ...{ type: 'string' }, description: 'claim 否定的那條真事實的 id（可省）。給了才判斷得出誰誤信、誰說謊。' };
 const space = { type: 'string', description: '空間 id（必填）' };
+const BRIEF = { type: 'boolean', description: '建議給 true：只回一行一筆的文字（內容、時間、id），省九成以上的篇幅；不給就回全部欄位' };
+const MAX = { type: 'integer', description: 'brief 的字數上限，預設 6000' };
 const ROUTE_R = { type: 'string', description: '路線的 id 或名稱（可省，省略是主線；給了敘事單位就用它所在的路線）' };
 const ROUTE_W = { type: 'string', description: '只發生在這條支線（路線的 id 或名稱；可省，省略是主線）。時間不能早於分岔點' };
 const audiences = { type: 'array', items: S, description: AUD_READ };
@@ -28,6 +30,65 @@ const obj = (properties, required) => ({ type: 'object', properties, required })
 // Task 10：定案、退回的確認來源。MCP 只收對話來源。
 const CONFIRMATION = { type: 'object', description: '確認來源：{ channel: "conversation", ref: 對話識別, by: 誰說的, at: 時間, quote: 作者的原話（必填） }',
   properties: { channel: { type: 'string', enum: ['conversation'] }, ref: S, by: S, at: S, quote: S }, required: ['channel', 'ref', 'quote'] };
+
+// 縮排的單位清單：種類、標題、時間、在場的人、路線、id
+function unitsBrief(st, space, units) {
+  const label = new Map(st.listSpaces().find((x) => x.id === space)?.time_axis === 'chapter' ? st.listTimePoints(space).map((t) => [t.id, t.label || t.id]) : []);
+  const routes = new Map(st.listSpaces().find((x) => x.id === space)?.kind === 'story' ? st.listRoutes(space).map((r) => [r.id, r.name]) : []);
+  const name = (id) => st.db.prepare('SELECT name FROM entities WHERE id = ?').get(st.resolve(id))?.name ?? id;
+  const depth = new Map();
+  const lines = units.map((u) => {
+    const d = depth.has(u.parent) ? depth.get(u.parent) + 1 : 0;
+    depth.set(u.id, d);
+    const t = [u.timeFrom, u.timeTo].filter(Boolean).map((x) => label.get(x) ?? x);
+    return `${'  '.repeat(d)}- ${u.kind}　${u.title ?? '（沒有標題）'}${t.length ? `（${[...new Set(t)].join('～')}）` : ''}${u.present.length ? `　在場：${u.present.map(name).join('、')}` : ''}${u.route ? `　路線：${routes.get(u.route) ?? u.route}` : ''} [${u.id}]`;
+  });
+  return { count: units.length, text: lines.join('\n') || '沒有敘事單位' };
+}
+
+// 人物、時間可以直接給名稱：不是現有的 id 時，拿完全相同的名稱（或公開別名）、時間點標籤去對，剛好一個才換成 id；
+// 對到好幾個就報錯並列出來，不猜；一個都對不到就原樣交下去，由 Store 照原本的規則報錯。
+const ENTITY_KEYS = ['entityId', 'subjectId', 'objectEntity'];
+const TIME_KEYS = ['at', 'validFrom', 'validTo', 'forkAt'];
+function byName(st, args) {
+  if (typeof args.space !== 'string') return args;
+  const sp = st.listSpaces().find((x) => x.id === args.space);
+  if (!sp) return args;
+  const fix = (o) => {
+    const out = { ...o };
+    for (const k of ENTITY_KEYS) {
+      const v = out[k];
+      if (typeof v !== 'string' || v === '' || st.db.prepare('SELECT 1 AS x FROM entities WHERE id = ?').get(v)) continue;
+      const ids = [...new Set(st.db.prepare(`SELECT id FROM entities WHERE space = ? AND name = ?
+        UNION SELECT entity_id FROM aliases WHERE space = ? AND alias = ? AND audience = 'public'`).all(sp.id, v, sp.id, v).map((r) => st.resolve(r.id)))];
+      if (ids.length > 1) throw new Error(`「${v}」對到 ${ids.length} 個人事物，請給 id：${ids.join('、')}`);
+      if (ids.length === 1) out[k] = ids[0];
+    }
+    if (sp.time_axis === 'chapter') {
+      const points = TIME_KEYS.some((k) => typeof out[k] === 'string') ? st.listTimePoints(sp.id) : [];
+      for (const k of TIME_KEYS) {
+        const v = out[k];
+        if (typeof v !== 'string' || v === '' || points.some((t) => t.id === v)) continue;
+        const hit = points.filter((t) => t.label === v);
+        if (hit.length > 1) throw new Error(`「${v}」對到 ${hit.length} 個時間點，請給 id：${hit.map((t) => t.id).join('、')}`);
+        if (hit.length === 1) out[k] = hit[0].id;
+      }
+    }
+    return out;
+  };
+  const out = fix(args);
+  if (out.fact && typeof out.fact === 'object' && !Array.isArray(out.fact)) out.fact = fix(out.fact);
+  return out;
+}
+
+// 連線時給 AI 的說明（MCP 的 instructions）：不讀文件也能用對
+export const INSTRUCTIONS = `mycelium 是會記住「什麼時候成立」的關聯記憶。
+- 不確定空間就先 list_spaces。查詢都要給 audiences；公開場合只給 ["public"]。
+- 讀內容一律給 brief: true。entityId、subjectId、objectEntity 可以直接給名字，at、validFrom 可以給時間點的標籤。
+- 開口前 recall；查一個人 get_entity；不知道在哪裡 search（只比對字面，查不到就換個說法再查一次）。
+- 寫入：新的事 remember；後來變了 supersede（從某個時間起取代）；本來就寫錯 correct；不再成立 invalidate。不要用 remember 蓋掉舊的。
+- 小說空間（kind = story）：動筆前先 scene_brief；誰知道什麼用 who_knows、knowledge_of；證據、說詞、因果、行蹤用 casebook；寫完用 case_check 找說不通的地方。
+- 原文沒寫的不要當成事實：AI 補的留 canon: "proposed"，等作者定案；查不到就說沒有紀錄。`;
 
 export const TOOLS = [
   {
@@ -315,11 +376,12 @@ export const TOOLS = [
   {
     name: 'list_units',
     description: '依書裡的先後列出敘事單位（跟故事時間無關）。什麼都不給：整個空間（作品、卷、章依序展開）；top: true：只列最上層的作品；給 parent：只列它的直接下層。top 與 parent 不能同時給。',
-    inputSchema: obj({ space, parent: { ...S, description: '只列這個單位的直接下層（可省）' },
+    inputSchema: obj({ space, brief: { type: 'boolean', description: '建議給 true：縮排的清單，一行一個單位' }, parent: { ...S, description: '只列這個單位的直接下層（可省）' },
       top: { type: 'boolean', description: 'true：只列最上層的作品' } }, ['space']),
     run: (st, a) => {
       if (a.top === true && a.parent != null) throw new Error('top 與 parent 不能同時給');
-      return st.listUnits(a.space, a.top === true ? { parent: null } : a.parent == null ? {} : { parent: a.parent });
+      const units = st.listUnits(a.space, a.top === true ? { parent: null } : a.parent == null ? {} : { parent: a.parent });
+      return a.brief ? unitsBrief(st, a.space, units) : units;
     },
   },
   {
@@ -331,7 +393,7 @@ export const TOOLS = [
   {
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要（時間點有標籤時寫成「標籤［id］」，at 要給 id）。${AUD_READ}`,
-    inputSchema: obj({ space, route: ROUTE_R, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
+    inputSchema: obj({ space, route: ROUTE_R, brief: { type: 'boolean', description: '建議給 true：只回人物清單與那段摘要，不附每筆原始欄位' }, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
       work: { ...S, description: WORK_R },
       noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
         description: 'exclude 略過不主動提的記憶，include 可供檢視，mentioned 只在這次文字提到時帶出。' } }, ['space', 'audiences']),
@@ -391,25 +453,25 @@ export const TOOLS = [
   {
     name: 'get_entity',
     description: `取得單一人物的完整資料（別名、事實、關係）。${AUD_READ}`,
-    inputSchema: obj({ space, route: ROUTE_R, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, brief: BRIEF, maxChars: MAX, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.getEntity(a.space, a.entityId, a),
   },
   {
     name: 'search',
     description: `全文搜尋人物、別名、事實與片段（比對字面，換個說法的詞要另外搜）。要讀內容時給 brief: true，一行一筆，省很多篇幅。${AUD_READ}`,
-    inputSchema: obj({ space, route: ROUTE_R, query: S, audiences, limit: { type: 'integer' }, brief: { type: 'boolean' }, maxChars: { type: 'integer' }, work: { ...S, description: WORK_R } }, ['space', 'query', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, query: S, audiences, limit: { type: 'integer' }, brief: BRIEF, maxChars: MAX, work: { ...S, description: WORK_R } }, ['space', 'query', 'audiences']),
     run: (st, a) => st.search(a.space, a.query, a),
   },
   {
     name: 'timeline',
     description: `依故事時間（valid_from）排列事實，可限定某個人物（主詞或受詞是他）。${AUD_READ}`,
-    inputSchema: obj({ space, route: ROUTE_R, entityId: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, brief: BRIEF, maxChars: MAX, entityId: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
     run: (st, a) => st.timeline(a.space, a),
   },
   {
     name: 'neighbors',
     description: `列出與某人物有關係的其他人物（可指定跳數）。${AUD_READ}`,
-    inputSchema: obj({ space, route: ROUTE_R, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, brief: BRIEF, maxChars: MAX, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.neighbors(a.space, a.entityId, a),
   },
   {
@@ -451,7 +513,7 @@ async function handle(store, msg) {
   const { id, method, params } = msg;
   const isNote = id === undefined || id === null;
   if (method === 'initialize') {
-    return ok(id, { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mycelium', version: VERSION } });
+    return ok(id, { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mycelium', version: VERSION }, instructions: INSTRUCTIONS });
   }
   if (method === 'ping') return ok(id, {});
   if (method === 'tools/list') {
@@ -467,7 +529,7 @@ async function handle(store, msg) {
         if (miss.length) throw new Error(`缺少必填參數：${miss.join('、')}`);
       }
       checkArgTypes(tool.inputSchema, args);
-      const result = await tool.run(store, args);
+      const result = await tool.run(store, byName(store, args));
       return ok(id, { content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }] });
     } catch (e) {
       return ok(id, { isError: true, content: [{ type: 'text', text: `錯誤：${e.message}` }] });
