@@ -27,10 +27,10 @@ function cfgWith(ops) {
   return cfg;
 }
 
-test('新版支援到版本 4（Task 8）；舊程式（f045fce）只到版本 2', async (t) => {
+test('新版支援到版本 5（說詞與信念）；舊程式（f045fce）只到版本 2', async (t) => {
   const old = await oldCore();
   if (!old) return t.skip(`拿不到 ${OLD}`);
-  assert.equal(OP_VERSION, 4);
+  assert.equal(OP_VERSION, 5);
   assert.equal(old.OP_VERSION, 2);
 });
 
@@ -160,4 +160,20 @@ test('Task 8 對照：同一筆帶 canon、work 的 remember 寫成版本 3，a6
   assert.equal(row.object_text, '城裡');
   assert.equal('canon' in row || 'work' in row, false);
   o.close();
+});
+
+// ---- 版本 5：說詞與信念。只懂到版本 4 的程式會把未證實的說法當成真事實，所以要停下 ----
+test('版本 5：d9fa151（支援到版本 4）遇到說法就停下，包在批次裡也一樣；沒用到說法與信念的紀錄照常開啟', async (t) => {
+  const old = await loadOld('d9fa151');
+  if (!old) return t.skip('拿不到 d9fa151');
+  assert.equal(old.OP_VERSION, 4);
+  const plain = mkOp('remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'proposed' }, 20, { v: 4 });
+  const claim = mkOp('remember', { factId: 'f2', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '山上' }, audience: 'public', canon: 'proposed', stance: 'claim' }, 21, { v: 5 });
+  old.openStore(cfgWith([...baseOps(), plain])).close();
+  assert.throws(() => old.openStore(cfgWith([...baseOps(), plain, claim])), (e) => e instanceof old.UnsupportedOpError && e.opV === 5);
+  const batch = mkOp('batch', { label: '', ops: [{ type: 'remember', v: 5, data: claim.data }] }, 22, { v: 5 });
+  assert.throws(() => old.openStore(cfgWith([...baseOps(), batch])), (e) => e instanceof old.UnsupportedOpError);
+  const s = openStore(cfgWith([...baseOps(), plain, claim]));
+  assert.equal(s.db.prepare("SELECT stance FROM facts WHERE id = 'f2'").get().stance, 'claim');
+  s.close();
 });

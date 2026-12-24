@@ -35,6 +35,7 @@ import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes
 import { ROUTE_CLOSED } from './units.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
+import { stanceWhy, inheritStance, checkSameClass } from './beliefs.mjs';
 import { decideHandlers } from './decide.mjs';
 import { producedIds, referencedIds } from './oprefs.mjs';
 
@@ -454,6 +455,8 @@ function factV2Check(db, sp, d, opts) {
     const w = checkRef(db, sp, obj.kind, obj.ref, d.objectGen, '客體', opts);
     why ??= w;
   }
+  const sw = stanceWhy(db, sp, d, obj, subjectKind);
+  why ??= sw;
   // Task 8：作品範圍是引用（帶作品的建立身分 workGen）；指到的不是作品就丟錯
   why ??= workWhy(db, sp, d.work, d.workGen);
   // 要取代的舊事實：每一條都帶建立身分（supersedesGen，跟 supersedes 等長），用 refFact 核對。
@@ -489,13 +492,14 @@ function insertFactV2(db, sp, d, op, { obj, subjectKind }, { status = 'active', 
   const kind = obj?.kind ?? null;
   db.prepare(`INSERT INTO facts(id, space, subject_id, predicate, object_entity, object_text,
     object_fact, valid_from, valid_to, audience, source_episode, confidence, author, superseded_by, hlc,
-    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by, created_v, canon, work, source_ref_json, doc_state)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    subject_kind, object_kind, object_ref, created_op, created_sig, own_valid_to, status, held_by, created_v, canon, work, source_ref_json, doc_state,
+    stance, content_only, contradicts)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(d.factId, sp.id, d.subjectId, nul(d.predicate), kind === 'entity' ? obj.ref : null, obj?.text ?? null,
       kind === 'fact' ? obj.ref : null, nul(d.validFrom), nul(d.validTo), d.audience, nul(d.sourceEpisode),
       d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo),
       status, nul(heldBy), Math.max(2, Number(op.v) || 2), nul(d.canon), nul(d.work), d.sourceRef == null ? null : JSON.stringify(d.sourceRef),
-      d.docSync === 'pending' ? 'pending' : null);
+      d.docSync === 'pending' ? 'pending' : null, d.stance ?? 'fact', d.contentOnly ? 1 : 0, nul(d.contradicts));
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
 }
 
@@ -522,8 +526,9 @@ function supersede(db, op, opts = {}) {
   if (typeof nf.factId !== 'string' || nf.factId === '') throw new Error(`事實的 id 要是非空字串：${JSON.stringify(nf.factId)}`);
   const unknown = unknownRefKind(op);
   if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
-  const fd = { ...nf, validFrom: d.at, validFromGen: d.atGen };
   const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要取代的事實');
+  const fd = { ...inheritStance(nf, old.f), validFrom: d.at, validFromGen: d.atGen };
+  if (old.f) checkSameClass(old.f, fd);
   if (old.f && old.f.valid_from === d.at) throw new Error(`取代的時間點跟事實 ${old.f.id} 的開始相同：同一時間點的改寫是更正，請用 correct`);
   // 第四輪、第五輪 C-1：明寫的作品要等於舊事實的作品（沒寫作品的舊格式操作照舊）
   if (old.f && canonRulesOn(sp) && !blank(nf.work)) {
@@ -604,7 +609,10 @@ function correct(db, op, opts = {}) {
   let fd = null;
   let chk = null;
   if (nf) {
-    fd = { ...nf };
+    fd = inheritStance(nf, old.f, { correct: true });
+    if (!blank(fd.contradicts) && fd.contradictsGen === undefined && nf.contradicts === undefined) {
+      fd.contradictsGen = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(fd.contradicts)?.created_op;
+    }
     if (fd.validFrom === undefined && old.f && !blank(old.f.valid_from)) {
       fd.validFrom = old.f.valid_from;
       const node = sp.time_axis === 'chapter' ? pointNode(db, sp.id, old.f.valid_from) : null;
@@ -1008,7 +1016,8 @@ RESOLVERS.corrected_target = (db, row, choice) => {
 // 本程式支援的操作格式版本。沒有 v 欄的操作是版本 1。版本 3 是版本 2 加上新的引用欄位（registry.mjs 的 V3_FIELDS），
 // 套用層對 2 與 3 用同一套語意，差別只在讓只懂版本 2 的程式停下。版本 4（Task 8）：等級、作品範圍、出處與 correct（registry.mjs 的 V4_FIELDS、V4_WHEN），
 // 套用層對 2 到 4 用同一套語意（新欄位沒出現就等於沒給），差別只在讓只懂到版本 3 的程式停下。
-export const OP_VERSION = 4;
+// 版本 5：說詞與信念（beliefs.mjs），只有用到那些欄位的操作才寫。
+export const OP_VERSION = 5;
 
 // 看得到操作但看不懂（格式版本高於程式支援，或類型不認得）：必須停下，不可略過、不可記成已處理。
 // 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。

@@ -13,6 +13,7 @@ import { REF_KINDS, knownKind } from './refs.mjs';
 import { opVersion, heldWrite } from './registry.mjs';
 import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from './timepoints.mjs';
 import { keyBetween } from './ordkey.mjs';
+import { inheritStance, checkSameClass, checkBeliefClash, isBelief, BELIEF_WORD } from './beliefs.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
 import { checkConfirmation, verifyCommit, activeCorrections, endsByFact } from './decide.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy, divergeCopy } from './canon.mjs';
@@ -215,6 +216,7 @@ export const PRECHECKS = {
     checkAudience(d.audience);
     checkTime(db, space, d.validFrom, d.validTo);
     for (const oldId of d.supersedes ?? []) checkWidthOf(db, space, d.audience, oldId);
+    checkBeliefClash(db, space, d);
   },
 };
 
@@ -310,7 +312,7 @@ export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'update
   'decide', 'reject', 'reopen', 'emitBatch', 'setNoProactive'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts', 'whoKnows', 'knowledgeOf', 'casebook',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'isNoProactive', 'listNoProactive', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -674,6 +676,20 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     if (!u || u.kind !== 'work') throw new Error(`作品範圍（work）要指向這個空間的作品：${JSON.stringify(work)}`);
     return { work, workGen: u.created_op };
   };
+  // 說詞與信念的欄位：只把給了的寫進操作，否定的事實帶建立身分。
+  const stanceArgs = (space, { stance, contentOnly, contradicts }) => {
+    const out = {};
+    if (stance != null) out.stance = stance;
+    if (contentOnly != null) out.contentOnly = contentOnly;
+    if (contradicts != null) {
+      const x = get('SELECT created_op FROM facts WHERE id = ? AND space IS ?', contradicts, space ?? null);
+      if (!x) throw new Error(`找不到 contradicts 指的事實，或它不在這個空間：${contradicts}`);
+      assertFactLive(space, [contradicts], 'contradicts ');
+      out.contradicts = contradicts;
+      out.contradictsGen = x.created_op;
+    }
+    return out;
+  };
   // 小說空間：等級缺省 proposed；社交空間給等級、作品範圍、出處都丟錯（canon_rules 關閉）。回要寫進操作的欄位。
   const canonArgs = (sp, { canon, work, sourceRef, docSync }) => {
     const story = sp?.kind === 'story';
@@ -986,8 +1002,10 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // Task 8：canon（小說空間缺省 proposed，社交空間不能給）、work（作品範圍：這個空間的作品）、sourceRef（出處位置）。
     // 小說空間的 remember 一律帶 canon，所以一律寫版本 4（舊程式遇到停下，不會丟掉等級與作品範圍）。
     remember(space, { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo,
-      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef, docSync }) {
+      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef, docSync, stance, contentOnly, contradicts }) {
       checkAudience(audience);
+      if (isBelief(stance)) predicate ??= BELIEF_WORD[stance];
+      work = workIdOf(db, space, work);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       if (object != null && [objectEntity, objectText, objectFact].some((v) => v != null)) {
         throw new Error('object 與 objectEntity、objectText、objectFact 擇一，不能同時給');
@@ -1084,7 +1102,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         }
         if (srcEp != null) data.sourceEpisodeGen = srcEp.created_op;
       }
-      Object.assign(data, extra);
+      Object.assign(data, extra, stanceArgs(space, { stance, contentOnly, contradicts }));
+      if (data.stance !== undefined && !story) throw new Error('說詞與信念（stance、contentOnly、contradicts）只能用在小說空間');
+      checkBeliefClash(db, space, data);
+      const cls = (f) => (isBelief(f.stance) ? 'belief' : f.stance === 'claim' ? 'claim' : 'fact');
+      for (const f of oldFacts) if (f) checkSameClass(f, data);
       // 先查同類仍成立的事實（不含這一筆本身），寫入後交給呼叫者決定要不要 invalidate。
       // 主體比對用 resolve 後的人；只回傳公開的、或與這次寫入同一可見範圍的事實，避免把私下的事帶進公開場合。
       // 主體範圍：合併後是同一人的所有 id，走主體索引，不必把同謂語的事實全部讀出來逐筆 resolve。
@@ -1098,7 +1120,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       // Task 8：不含已被更正的；帶作品時不含範圍外的（作品鏈之外的事實、在作品鏈內被更正的）
       const sc = work != null ? { chain: new Set(workChain(db, work)) } : { chain: null };
       const sameKindActive = all_(
-        `SELECT id, space, subject_id, predicate, object_entity, object_text, object_fact, object_ref, object_kind, audience, work, corrected_by FROM facts
+        `SELECT id, space, subject_id, predicate, object_entity, object_text, object_fact, object_ref, object_kind, audience, work, corrected_by, stance, content_only FROM facts
          WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ? AND status = 'active'
            AND corrected_by IS NULL AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
         space, predicate ?? null, subjKind, ...subjIds)
@@ -1106,7 +1128,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         .filter((f) => !outOfScope(f, sc) && !corrected(db, f, sc))
         // 最終審查 I2：客體鏈逐層檢查（跟一般查詢相同），引用看不到或已退回、擱置的事實的整條不列
         .filter((f) => objectChainSeen(store, f, ['public', audience], sc))
-        .filter((f) => !(supersedes ?? []).includes(f.id))
+        .filter((f) => !(supersedes ?? []).includes(f.id) && cls(f) === cls(data) && !(f.content_only && !data.contentOnly))
         .map((f) => ({ factId: f.id, predicate: f.predicate,
           object: f.object_entity ?? f.object_text ?? f.object_fact ?? f.object_ref ?? null }));
       emit('remember', space, data, { strict: true });
@@ -1195,7 +1217,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // 舊事實已被取代（請改取代取代它的那條）、舊事實在 at 已經不成立、route 非空。操作帶舊事實的建立身分與 at 的節點（套用層核對）。
     // Task 8：小說空間的新事實帶 canon（缺省 proposed）與作品範圍（缺省沿用舊事實的作品），寫版本 4；社交空間給這些丟錯。
     supersede(space, oldFactId, { at, audience, predicate, subjectId, subject, objectEntity, objectText, objectFact, object,
-      validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef, docSync } = {}) {
+      validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef, docSync, stance, contentOnly, contradicts } = {}) {
       checkAudience(audience);
       if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
@@ -1237,7 +1259,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const srcEp = sourceEpisode != null && sourceEpisode !== '' ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space) : null;
       if (sourceEpisode != null && sourceEpisode !== '' && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
       const factId = ulid();
-      const fact = { factId, subjectId: sub.id, predicate: predicate ?? old.predicate, audience };
+      const fact = { factId, subjectId: sub.id, predicate: inheritStance({ predicate, stance }, old).predicate ?? old.predicate, audience,
+        ...stanceArgs(space, { stance, contentOnly, contradicts }) };
+      checkSameClass(old, inheritStance(fact, old));
       if (sub.kind !== 'entity') fact.subjectKind = sub.kind;
       const sg = REF_KINDS[sub.kind].gen?.(db, space, sub.id);
       if (sg != null) fact.subjectGen = sg;
@@ -1321,7 +1345,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       let factId = null;
       if (f) {
         const { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo, sourceEpisode, confidence, author,
-          audience: fAud, canon: fCanon, work: fWork, sourceRef, docSync } = f;
+          audience: fAud, canon: fCanon, work: fWork, sourceRef, docSync, stance, contentOnly, contradicts } = f;
         if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
         const sub = subject != null ? refArgIn(space, subject, 'subject')
           : subjectId != null ? { kind: 'entity', id: subjectId } : { kind: old.subject_kind ?? 'entity', id: old.subject_id };
@@ -1348,7 +1372,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         const srcEp = !blank(sourceEpisode) ? get('SELECT created_op FROM episodes WHERE id = ? AND space IS ?', sourceEpisode, space) : null;
         if (!blank(sourceEpisode) && !srcEp) throw new Error(`找不到來源紀錄，或它不在這個空間：${sourceEpisode}`);
         factId = ulid();
-        const nf = { factId, subjectId: sub.id, predicate: predicate ?? old.predicate, audience: aud };
+        const nf = { factId, subjectId: sub.id, predicate: inheritStance({ predicate, stance }, old).predicate ?? old.predicate, audience: aud,
+          ...stanceArgs(space, { stance, contentOnly, contradicts }) };
         if (sub.kind !== 'entity') nf.subjectKind = sub.kind;
         const sg = REF_KINDS[sub.kind].gen?.(db, space, sub.id);
         if (sg != null) nf.subjectGen = sg;

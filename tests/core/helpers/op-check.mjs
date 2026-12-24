@@ -15,6 +15,13 @@ function needsGen(field, r, d) {
   return true;
 }
 
+const V5_FIELDS = ['stance', 'contentOnly', 'contradicts', 'contradictsGen'];
+function usesStance(type, d) {
+  const has = (o) => o != null && typeof o === 'object' && V5_FIELDS.some((k) => o[k] !== undefined);
+  if (type === 'batch') return (d.ops ?? []).some((o) => usesStance(o.type, o.data ?? {}));
+  return type === 'remember' ? has(d) : (type === 'supersede' || type === 'correct') && has(d.fact);
+}
+
 export function knownFields(type) {
   const e = INVENTORY[type];
   const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'open'), ...Object.keys(e.refs), ...e.plain,
@@ -43,7 +50,9 @@ export function checkOp(op, kind, axis = 'chapter') {
   const want3 = (e.v3Fields ?? []).some((k) => d[k] !== undefined) ? 3 : want;
   // 版本 4（Task 8）：盤點表 v4Fields 裡的欄位有值就要寫版本 4
   const want4 = (e.v4Fields ?? []).some((k) => d[k] !== undefined) ? 4 : want3;
-  if ((op.v ?? 1) !== want4) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want4}）：${JSON.stringify(op)}`);
+  // 版本 5：說詞與信念的欄位（新事實在 data、supersede／correct 的 data.fact，或批次裡任一筆子操作）有值就要寫版本 5
+  const want5 = usesStance(op.type, d) ? 5 : want4;
+  if ((op.v ?? 1) !== want5) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want5}）：${JSON.stringify(op)}`);
   if (op.type === 'supersede') checkSupersedeFact(op, axis);
   if (op.type === 'correct' && op.data?.fact !== undefined) checkSupersedeFact(op, axis, COR_FACT_FIELDS);
   for (const [f, r] of Object.entries(e.refs)) {
@@ -59,7 +68,8 @@ export function checkOp(op, kind, axis = 'chapter') {
 // 7b：supersede 的新事實（data.fact）是 remember 形狀的巢狀物件，盤點表的欄位核對看不到裡面。這裡逐項核對：
 // 欄位只能是版本 2 remember 的欄位（不能另給 validFrom、supersedes）；指向單位、時間點、事實、紀錄的引用一定帶身分。
 const SUP_FACT_FIELDS = new Set(['factId', 'subjectId', 'subjectKind', 'subjectGen', 'predicate', 'object', 'objectGen', 'validTo', 'validToGen',
-  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef', 'docSync']);
+  'audience', 'sourceEpisode', 'sourceEpisodeGen', 'confidence', 'author', 'canon', 'work', 'workGen', 'sourceRef', 'docSync',
+  'stance', 'contentOnly', 'contradicts', 'contradictsGen']);
 // Task 8：correct 的新事實（可省略）多了 validFrom（明給時；沒給沿用舊事實的開始），不能帶 supersedes。
 const COR_FACT_FIELDS = new Set([...SUP_FACT_FIELDS, 'validFrom', 'validFromGen']);
 function checkSupersedeFact(op, axis, fields = SUP_FACT_FIELDS) {
@@ -74,6 +84,7 @@ function checkSupersedeFact(op, axis, fields = SUP_FACT_FIELDS) {
   if (!blank(f.validFrom) && axis === 'chapter') need.push('validFromGen');
   if (!blank(f.sourceEpisode)) need.push('sourceEpisodeGen');
   if (!blank(f.work)) need.push('workGen');
+  if (!blank(f.contradicts)) need.push('contradictsGen');
   for (const k of need) if (f[k] === undefined) throw new Error(`${op.type} 的新事實沒帶 ${k}：${JSON.stringify(f)}`);
 }
 

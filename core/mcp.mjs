@@ -16,6 +16,10 @@ const SOURCE_REF = { type: 'object', description: '出處位置：{ path, locato
 const DOC_SYNC = { type: 'string', enum: ['pending'], description: "待修復紀錄（只用在小說空間）：給 'pending' 表示事實改了、設定文件還沒跟著改，會出現在 list_repairs；文件改好後用 mark_doc_synced 清掉。" };
 
 const S = { type: 'string' };
+const STANCE = { type: 'string', enum: ['fact', 'claim', 'known', 'believed', 'suspects', 'unaware'], description: '只用在小說空間。fact 真事（預設）；claim 不保證為真的說法、假設、謊話，只供別的紀錄引用；'
+  + 'known、believed、suspects、unaware 是主詞（人物）對 objectFact 那一條的狀態：知道、以為、懷疑、明確不知道，謂詞自動填。想法變了用 supersede。沒有紀錄不等於不知道，不要補 unaware。' };
+const CONTENT_ONLY = { type: 'boolean', description: '這條信念只是別人心裡或說詞裡的內容（例如「丙以為丁不知道」裡的「丁不知道」），不代表主詞真的這樣。' };
+const CONTRADICTS = { ...{ type: 'string' }, description: 'claim 否定的那條真事實的 id（可省）。給了才判斷得出誰誤信、誰說謊。' };
 const space = { type: 'string', description: '空間 id（必填）' };
 const audiences = { type: 'array', items: S, description: AUD_READ };
 const obj = (properties, required) => ({ type: 'object', properties, required });
@@ -65,7 +69,8 @@ export const TOOLS = [
       object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
       validFrom: { ...S, description: '從什麼時候起成立（必填；主詞是敘事單位時可省）' }, validTo: S,
       audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S },
-      canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
+      canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF, docSync: DOC_SYNC,
+      stance: STANCE, contentOnly: CONTENT_ONLY, contradicts: CONTRADICTS },
     ['space', 'predicate', 'audience', 'author']),
     run: (st, a) => {
       // 主詞與 validFrom 的必填規則跟以前相同；只有主詞是敘事單位時 validFrom 可省（「某一章揭露某事」沒有故事時間）
@@ -92,7 +97,8 @@ export const TOOLS = [
       subject: { type: 'object', description: '新事實的主詞引用（跟 subjectId 擇一，可省）' },
       objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
       validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S,
-      canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
+      canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF, docSync: DOC_SYNC,
+      stance: { ...STANCE, description: `${STANCE.description}省略時沿用舊的；事實、說法、信念三類不能互相取代。` }, contentOnly: CONTENT_ONLY, contradicts: CONTRADICTS },
     ['space', 'oldFactId', 'at', 'audience', 'author']),
     run: (st, a) => st.supersede(a.space, a.oldFactId, a),
   },
@@ -116,7 +122,7 @@ export const TOOLS = [
       + `work 給了表示只在那部作品（例如續作）的範圍內更正，原作照舊。小說空間裡這次的等級不能低於舊事實（例如 proposed 不能更正 source），會被拒絕並附上舊事實；舊事實不在這次根據的可見範圍裡時不比等級，照寫並回 notice，是否生效由作者確認。`
       + `回傳 affected：客體鏈（三層內）引用到舊事實、在這次範圍裡的事實，之後在這個範圍查詢時會標 needs_review，請逐條確認。新事實的作品要等於 work（省略 work 時等於舊事實的作品）；同一範圍已經被更正就會被拒絕（改更正那筆更正的新事實）；範圍不同的更正（不分作品與續作、原作與續作）可以同時生效，帶作品查詢時作品鏈上最具體的那筆勝出。${CANON}${NARROW}`,
     inputSchema: obj({ space, oldFactId: S, reason: { ...S, description: '為什麼更正（必填）' },
-      fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, docSync?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
+      fact: { type: 'object', description: '新事實：{ subjectId?, subject?, predicate?, objectEntity?, objectText?, objectFact?, object?, validTo?, audience?, canon?, work?, sourceRef?, docSync?, stance?, contentOnly?, contradicts?, sourceEpisode?, confidence?, author? }（可省＝只撤回）' },
       work: { ...S, description: '這次更正的作品範圍（可省；省略表示不分作品）' },
       canon: { ...S, description: `只撤回（不給 fact）時這次的等級。${CANON}` },
       audience: { ...S, description: `這次根據的資訊來自哪個可見範圍（必填）。${AUD_WRITE}新事實沒給可見範圍時沿用舊事實的；新事實沒給而沿用舊事實的主詞、謂詞或受詞時不能比舊事實寬（明寫的不算沿用）。` } },
@@ -309,6 +315,29 @@ export const TOOLS = [
       noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
         description: 'exclude 略過不主動提的記憶，include 可供檢視，mentioned 只在這次文字提到時帶出。' } }, ['space', 'audiences']),
     run: (st, a) => st.recall(a.space, a),
+  },
+  {
+    name: 'who_knows',
+    description: '小說空間：某個時間點誰知道一件事。分成知道、以為、誤信相反的說法、懷疑、明確不知道、'
+      + `確定不知道（作者定案過這一場的知情名單完整）、未記錄。未記錄不等於不知道，不要自己推論。${AUD_READ}`,
+    inputSchema: obj({ space, factId: { ...S, description: '那件事（事實或說法）的 id' }, at: S, unitId: { ...S, description: '哪一場（可省）：在場者與預設時間點取自它' },
+      present: { type: 'array', items: S, description: '另外要列的人物 id（可省）' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'factId', 'audiences']),
+    run: (st, a) => st.whoKnows(a.space, a),
+  },
+  {
+    name: 'knowledge_of',
+    description: `小說空間：一個人物在某個時間點知道、以為、懷疑、明確不知道哪些事，加上他到那時為止說過的話（標出跟事實不符、明知不符的）。寫他的台詞與推理前先查。${AUD_READ}`,
+    inputSchema: obj({ space, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    run: (st, a) => st.knowledgeOf(a.space, a),
+  },
+  {
+    name: 'casebook',
+    description: '小說空間：辦案用的查詢。view：evidence 一個命題（factId）的支持、反駁、誰說的、相反的說法；statements 說詞清單（entityId 可省），標出不符事實、說謊、改口；'
+      + 'causes 沿「導致」查一件事（entityId，事件也是實體）的前因（direction: back）或後果（forward）；whereabouts 某個時間點（at 必填）每個人實際在哪、各人說在哪（asOf 限定只算到何時為止說出口的）。'
+      + `記法：說詞是「某人 說 claim」、證據是「某物 支持／反駁 claim 或事實」，都用 remember 加 objectFact；因果是「事件 導致 事件」；行蹤是「某人 在 某處」並給 validFrom、validTo。${AUD_READ}`,
+    inputSchema: obj({ space, view: { ...S, enum: ['evidence', 'statements', 'causes', 'whereabouts'] }, factId: S, entityId: S, entityIds: { type: 'array', items: S },
+      at: S, asOf: S, direction: { ...S, enum: ['back', 'forward'] }, depth: { type: 'integer' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'view', 'audiences']),
+    run: (st, a) => st.casebook(a.space, a),
   },
   {
     name: 'get_entity',
