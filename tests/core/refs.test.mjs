@@ -933,6 +933,7 @@ test('時間引用的入口清單：每一種版本 2 操作引用的點被另�
   const gone = rm('t3', seedNode(3), 20, 'A');
   const withUnit = [...baseOps(), cu('w', null, 'work', 'a', 10), cu('c', 'w', '章', 'g', 11)];
   const CASES = {
+    create_route: () => [baseOps(), [['forkAt', mkOp('create_route', { routeId: 'r1', name: '乙線', forkAt: 't3', forkAtGen: seedNode(3) }, 21, { dev: 'B', v: 6 })]]],
     create_unit: () => [[...baseOps(), cu('w', null, 'work', 'a', 10)], [
       ['timeFrom', cu('x', 'w', '章', 'g', 21, { timeFrom: 't3' }, 'B')], ['timeTo', cu('x', 'w', '章', 'g', 21, { timeTo: 't3' }, 'B')]]],
     update_unit: () => [withUnit, ['time_from', 'time_to'].map((field) => [field,

@@ -64,6 +64,7 @@ import { createHash } from 'node:crypto';
 import { nul, holdOp, heldWrite, V2_TYPES, V3_FIELDS, TIME_REF_OPS } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem, reinsertWhy } from './timepoints.mjs';
 import { isOrdKey } from './ordkey.mjs';
+import { refRoute, unitRouteOk } from './routes.mjs';
 
 for (const t of ['create_unit', 'update_unit', 'move_unit']) V2_TYPES.add(t);
 // afterUnit、afterUnitGen（第四輪 I4）只懂版本 2 的程式會忽略：寫成版本 3（第五輪 I2）
@@ -75,7 +76,7 @@ const all = (db, sql, ...p) => db.prepare(sql).all(...p);
 const run = (db, sql, ...p) => db.prepare(sql).run(...p);
 const blank = (v) => v == null || v === '';
 
-export const ROUTE_CLOSED = '路線在第 2 步才開放';
+export const ROUTE_CLOSED = '更正不能指定路線：新事實沿用舊事實的路線';
 // update_unit 的欄位 → units 的欄
 export const UNIT_FIELDS = { title: 'title', kind: 'kind', status: 'status', source: 'source', present: 'present_json',
   time_from: 'time_from', time_to: 'time_to' };
@@ -318,10 +319,10 @@ export function refUnit(db, sp, unitId, gen, what) {
 // 涵蓋建立寫的每個語意欄位：空間、id、上層與上層的建立身分、kind、title、source、status、basedOn 與它的建立身分、
 // present（照寫的順序）、timeFrom、timeTo。上層與 basedOn 用解析後的建立身分（別名都歸到同一筆），所以帶別名的也算相同。
 // 不含 ord：兩台各自建同一個單位時，排序鍵是各自照當時看到的同層算的，常常不同；算同一筆，位置以先到者為準
-// （後到那台想要別的位置，之後的 move_unit 會帶著它的建立身分照常生效）。也不含 route（第 2 步才開放，現在一律是空的）。
+// （後到那台想要別的位置，之後的 move_unit 會帶著它的建立身分照常生效）。路線不同就不是同一個單位；沒有路線的指紋跟以前相同。
 function createSig(c) {
   return createHash('sha256').update(JSON.stringify([c.space, c.id, c.parent, c.parentGen, c.kind, c.title, c.source, c.status,
-    c.basedOn, c.basedGen, c.present ?? null, c.timeFrom, c.timeTo])).digest('hex');
+    c.basedOn, c.basedGen, c.present ?? null, c.timeFrom, c.timeTo, ...(c.route ? [c.route] : [])])).digest('hex');
 }
 
 // afterUnit、afterUnitGen（Store 把 after 換算成排序鍵，原本指的單位與建立身分也寫進操作）：那個單位的建立被擱置、
@@ -335,7 +336,6 @@ function createUnit(db, op, opts = {}) {
   const d = op.data ?? {};
   const sp = storySpace(db, op);
   if (typeof d.unitId !== 'string' || d.unitId === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(d.unitId)}`);
-  if (!blank(d.route)) throw new Error(ROUTE_CLOSED);
   const id = d.unitId;
   const parent = d.parent ?? null;
   if (parent !== null && (typeof parent !== 'string' || parent === '')) throw new Error(`上層單位的 id 要是非空字串：${JSON.stringify(parent)}`);
@@ -376,12 +376,19 @@ function createUnit(db, op, opts = {}) {
     if (h) why ??= ['time_point_ref_held', h, `敘事單位 ${id} 的時間點 ${t} 有一筆插入被擱置，認不出指的是哪一個點，這筆跟著擱置`];
     why ??= reinsertWhy(db, sp, t, op, opts, `敘事單位 ${id} 的時間點`); // 第四輪 I3
   }
+  // 路線：上層單位的路線要在這條路線的鏈上（支線的場次可以放在主線的卷、章底下，反過來不行）
+  if (!blank(d.route)) {
+    const x = refRoute(db, sp, d.route, d.routeGen, '路線');
+    if (parent === null) throw new Error('作品不分路線');
+    why ??= x.why ?? null;
+  }
+  if (parent !== null && !why && !unitRouteOk(db, d.route ?? null, unitRow(db, parent)?.route)) throw new Error('上層單位屬於另一條路線，這個單位要給同一條路線（或它的支線）');
   why ??= afterUnitWhy(db, sp, d);
   const cur = unitRow(db, id);
   if (cur && why) return hold(db, op, ...why);
   // 這筆建立的內容指紋：操作寫的原樣（時間點缺了而留空之前的值），上層與 basedOn 換成它們的建立身分。
   const sig = createSig({ space: sp.id, id, parent, parentGen, kind: n.kind, title: n.title, source: n.source, status: n.status,
-    basedOn: n.based_on, basedGen, present: n.present, timeFrom: n.time_from, timeTo: n.time_to });
+    basedOn: n.based_on, basedGen, present: n.present, timeFrom: n.time_from, timeTo: n.time_to, ...(blank(d.route) ? {} : { route: d.route }) });
   if (cur) {
     // 同一個 id 被建立兩次：比的是兩筆建立的原始內容，不看單位後來被改成什麼樣。
     // 指紋相同是同一筆（位置以先到者為準）；不同就擱置，而且重試也不套用（只能保留先到者）。
@@ -419,8 +426,8 @@ function createUnit(db, op, opts = {}) {
   if (why) return hold(db, op, ...why);
 
   run(db, `INSERT INTO units(id, space, parent, kind, title, ord, time_from, time_to, route, status, source, present_json, based_on,
-    created_hlc, created_op, placed_op, created_sig, created_ord) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)`,
-  id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, n.status, n.source, presentJson, n.based_on,
+    created_hlc, created_op, placed_op, created_sig, created_ord) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  id, sp.id, n.parent, n.kind, n.title, n.ord, n.time_from, n.time_to, blank(d.route) ? null : d.route, n.status, n.source, presentJson, n.based_on,
   nul(op.hlc), String(op.id), String(op.id), sig, n.ord);
   return undefined;
 }
@@ -498,6 +505,7 @@ function moveUnit(db, op, opts = {}) {
     if (pref.why) return hold(db, op, ...pref.why);
     p = pref.u;
   }
+  if (p && !unitRouteOk(db, u.route, p.route)) throw new Error('新的上層單位屬於另一條路線，不能移過去');
   const aw = afterUnitWhy(db, sp, d);
   if (aw) return hold(db, op, ...aw);
   // 寫入當下看到的擺放（上層，以及是哪一筆操作擺的）跟現在不同：另一台已經移動過它。

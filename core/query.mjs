@@ -11,6 +11,7 @@ import { framed, isBelief } from './beliefs.mjs';
 import { whoKnows, knowledgeOf, casebook } from './casebook.mjs';
 import { sceneBrief, openThreads } from './brief.mjs';
 import { caseCheck } from './casecheck.mjs';
+import { findRoute, hasRoutes } from './routes.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
 export { REF_KINDS };
@@ -388,7 +389,32 @@ export function neighbors(store, space, entityId, { hops = 1, at, audiences, wor
   return { entities, facts };
 }
 
-export function search(store, space, query, { audiences, limit = 20, work } = {}) {
+// brief：給人和 AI 讀的一行一筆（主詞、內容、時間、id），不帶內部欄位；maxChars 是整段字數上限，放不下的寫明還有幾筆。
+export function search(store, space, query, { brief = false, maxChars = 6000, ...opts } = {}) {
+  const hits = searchHits(store, space, query, opts);
+  if (!brief) return hits;
+  const sp = spaceRow(store, space);
+  const isVisible = scoped(visibility(store, opts.audiences, 'search'), scopeOf(store, space, opts.work));
+  const lines = hits.map((h) => {
+    if (h.kind === 'entity') return `- 〔人事物〕${h.name}${h.text === h.name ? '' : `：${h.text}`} [${h.id}]`;
+    if (h.kind === 'episode') return `- 〔片段〕${h.text} [${h.id}]`;
+    const f = h.fact;
+    const time = f.valid_from ? `（自 ${timeText(store, sp, f.valid_from)}${f.valid_to ? `，到 ${timeText(store, sp, f.valid_to)} 為止` : ''}）` : '';
+    const f0 = get(store, 'SELECT * FROM facts WHERE id = ?', h.id);
+    return `- ${subjectLabel(store, f0)}　${f0.predicate}：${renderObject(store, f0, isVisible).text}${time}${f.needs_review ? '（待審閱）' : ''} [${h.id}]`;
+  });
+  const out = [];
+  let used = 0;
+  for (const l of lines) {
+    const n = chars(l).length + 1;
+    if (out.length && used + n > maxChars) break;
+    out.push(l);
+    used += n;
+  }
+  const left = lines.length - out.length;
+  return { count: hits.length, shown: out.length, text: [...(lines.length ? out : ['沒有找到']), ...(left ? [`（還有 ${left} 筆放不下，調大 maxChars 或換更精確的詞）`] : [])].join('\n') };
+}
+function searchHits(store, space, query, { audiences, limit = 20, work } = {}) {
   spaceRow(store, space);
   const isVisible = scoped(visibility(store, audiences, 'search'), scopeOf(store, space, work));
   const key = nameKey(query);
@@ -832,7 +858,7 @@ export function fullScope(store, audiences) {
 //   作者本人（fullScope）：照舊回全部欄位（含說明自由文字、against、操作 id），facts 是全部相關事實、hiddenFacts 是 0。
 //   其他呼叫者：不回說明自由文字、against、衝突／操作／事件 id、hlc；只回種類、狀態、決議、看得到的相關事實、看不到的數量，
 //   以及由這些結構化欄位產生的固定樣板說明。至少一個相關事實看得到才列；沒有相關事實（例如時間點類）或全部看不到的不列。
-const KIND_LABEL = { double_supersede: '取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動',
+const KIND_LABEL = { double_supersede: '取代競爭', route_double_supersede: '同一條路線的取代競爭', correct_review: '待作者確認的更正', corrected_target: '對已被更正的事實的改動',
   decide_on_corrected: '定案的對象已被更正', decide_reject: '定案與退回互斥', batch_dependent: '同批依賴' };
 const REVIEW_KINDS = new Set(['double_correct', 'canon_downgrade']);
 export function listConflicts(store, space, { status, audiences } = {}) {
@@ -965,22 +991,50 @@ export function authorBlockers(store, space, factId) {
   return { fact: { canon: f.canon ?? null, status: f.status ?? 'active' }, ends, corrections };
 }
 
+// 查詢用的 Store 檢視：這個空間有支線時，換成那條路線的投影（routes.mjs）；沒有支線就是原本的資料庫。
+// 路線依序取 route 參數、敘事單位（unitId）所在的路線、主線。給了 route 就查那條路線，單位在那條路線上看不到時查詢自己會報錯。
+function onRoute(store, space, { route, unitId = null, beforeUnitId = null } = {}) {
+  const at = unitId ?? beforeUnitId;
+  if (!hasRoutes(store.db, space)) {
+    findRoute(store.db, space, route); // 找不到要報錯，不能當成主線
+    return { view: memoized(store), name: null };
+  }
+  let r = findRoute(store.db, space, route);
+  if (route == null && at != null) {
+    const u = all(store, 'SELECT id, route FROM units WHERE space = ? AND (id = ? OR title = ?)', space, at, at);
+    const hit = u.find((x) => x.id === at) ?? (u.length === 1 ? u[0] : null);
+    if (hit?.route) r = findRoute(store.db, space, hit.route);
+  }
+  const base = Object.create(store);
+  base.db = store._routeViews.open(space, r?.id ?? null);
+  return { view: memoized(base), name: r?.name ?? null };
+}
+// 回傳有整理好的文字時，第一行寫明是哪條路線
+const routed = (store, space, opts, fn) => {
+  const { view, name } = onRoute(store, space, opts ?? {});
+  if (name == null) return fn(view, opts);
+  const head = `〔路線：${name}〕\n`;
+  const max = opts?.maxChars;
+  const out = fn(view, typeof max === 'number' && max > head.length ? { ...opts, maxChars: max - head.length } : opts);
+  return typeof out?.text === 'string' ? { ...out, route: name, text: head + out.text } : out;
+};
+
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
-  store.sceneBrief = (space, opts) => sceneBrief(memoized(store), space, opts);
-  store.openThreads = (space, opts) => openThreads(memoized(store), space, opts);
-  store.caseCheck = (space, opts) => caseCheck(memoized(store), space, opts);
-  store.whoKnows = (space, opts) => whoKnows(memoized(store), space, opts);
-  store.knowledgeOf = (space, opts) => knowledgeOf(memoized(store), space, opts);
-  store.casebook = (space, opts) => casebook(memoized(store), space, opts);
-  store.recall = (space, opts) => recall(memoized(store), space, opts);
+  store.sceneBrief = (space, opts) => routed(store, space, opts, (v, o) => sceneBrief(v, space, o));
+  store.openThreads = (space, opts) => routed(store, space, opts, (v, o) => openThreads(v, space, o));
+  store.caseCheck = (space, opts) => routed(store, space, opts, (v, o) => caseCheck(v, space, o));
+  store.whoKnows = (space, opts) => routed(store, space, opts, (v, o) => whoKnows(v, space, o));
+  store.knowledgeOf = (space, opts) => routed(store, space, opts, (v, o) => knowledgeOf(v, space, o));
+  store.casebook = (space, opts) => routed(store, space, opts, (v, o) => casebook(v, space, o));
+  store.recall = (space, opts) => routed(store, space, opts, (v, o) => recall(v, space, o));
   store.isNoProactive = (space, kind, refId) => isNoProactive(store, space, kind, refId);
   store.listNoProactive = (space, opts) => listNoProactive(store, space, opts);
-  store.getEntity = (space, id, opts) => getEntity(memoized(store), space, id, opts);
-  store.search = (space, q, opts) => search(memoized(store), space, q, opts);
-  store.timeline = (space, opts) => timeline(memoized(store), space, opts);
-  store.neighbors = (space, id, opts) => neighbors(memoized(store), space, id, opts);
-  store.getUnit = (space, id, opts) => getUnit(memoized(store), space, id, opts);
+  store.getEntity = (space, id, opts) => routed(store, space, opts, (v, o) => getEntity(v, space, id, o));
+  store.search = (space, q, opts) => routed(store, space, opts, (v, o) => search(v, space, q, o));
+  store.timeline = (space, opts) => routed(store, space, opts, (v, o) => timeline(v, space, o));
+  store.neighbors = (space, id, opts) => routed(store, space, opts, (v, o) => neighbors(v, space, id, o));
+  store.getUnit = (space, id, opts) => routed(store, space, { route: opts?.route, unitId: id }, (v) => getUnit(v, space, id, opts));
   store.listEvents = (space, id, opts) => listEvents(memoized(store), space, id, opts);
   store.listConflicts = (space, opts) => listConflicts(memoized(store), space, opts);
   store.affectedFacts = (space, opts) => affectedFacts(memoized(store), space, opts);

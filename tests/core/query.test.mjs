@@ -468,3 +468,24 @@ test('recall：相關紀錄的全文查詢，排名在前的 150 筆都不可見
   const r = s.recall(SP, { text: '河邊的舊倉庫', audiences: ['public'] });
   assert.deepEqual(r.episodes.map((e) => e.id), [pubId]);
 });
+
+test('search 的 brief：一行一筆、超過字數就截並說還有幾筆；看不到的不列；不給 brief 時輸出照舊', () => {
+  const root = mkTmp('search-brief-');
+  const s = openStore({ dbPath: path.join(root, 'm.db'), opsDir: path.join(root, 'ops'), autoCommit: false });
+  s.createSpace({ id: 's1', name: '示範', kind: 'story', timeAxis: 'chapter', chapters: ['t0', 't1', 't2'] });
+  const 甲 = s.upsertEntity('s1', { type: 'person', name: '甲某' }).entityId;
+  const add = (objectText, audience, o = {}) => s.remember('s1', { subjectId: 甲, predicate: '帶著', objectText, validFrom: 't0', audience, author: 't', ...o }).factId;
+  const f = add('銅鑰匙一把', 'public', { validTo: 't2' });
+  add('銅鑰匙的拓印', 'person:x');
+  const q = (o) => s.search('s1', '銅鑰匙', { audiences: ['public'], ...o });
+  assert.deepEqual(q({ brief: true }), { count: 1, shown: 1, text: `- 甲某　帶著：銅鑰匙一把（自 t0，到 t2 為止） [${f}]` });
+  assert.ok(Array.isArray(q({})));
+  assert.equal(q({}).length, 1);
+  for (let i = 0; i < 10; i++) add(`銅鑰匙${i}號`, 'public');
+  const cut = q({ brief: true, maxChars: 150 });
+  assert.equal(cut.count, 11);
+  assert.ok(cut.shown > 0 && cut.shown < 11);
+  assert.match(cut.text, new RegExp(`還有 ${11 - cut.shown} 筆放不下`));
+  assert.equal(s.search('s1', '沒有這個詞', { audiences: ['public'], brief: true }).text, '沒有找到');
+  s.close();
+});

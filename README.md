@@ -232,7 +232,7 @@ npx github:yazelin/mycelium sync
 
 ### 案情檢查（小說空間）
 
-`case_check`（命令列 `mycelium case-check --space <id> --work <作品>`）把一部作品記下的事對一遍，列出說不通的地方：
+`case_check`（命令列 `mycelium case-check --space <id> --work <作品> [--route <路線>]`）把一部作品記下的事對一遍，列出說不通的地方：
 
 | 看什麼 | 抓到的 |
 |---|---|
@@ -244,6 +244,22 @@ npx github:yazelin/mycelium sync
 - 線索記成 `支持`、`反駁`；讀者看到線索，就讓敘事單位 `揭露` 那條證據事實，或 `揭露` 那個物件。沒有記揭露就不檢查讀者那幾項，會寫明。
 - 有些是作者故意的，它只列出來，不擋寫入。沒記的內容不猜，所以沒有抓到不等於沒有破綻。
 
+### 路線：分岔與多結局（小說空間）
+
+互動小說、偵探遊戲、多結局作品用。沒寫路線的就是主線；`create_route` 從主線或另一條支線的某個時間點（`forkAt`）分出一條。
+
+```json
+{"type":"create_route","data":{"routeId":"@信管家","name":"信了管家","forkAt":"第三夜"}}
+{"type":"supersede","data":{"oldFactId":"@鑰匙在甲","at":"第四夜","route":"@信管家","fact":{"objectText":"交給了管家","audience":"public"}}}
+```
+
+- 分岔點之前的事共用；分岔點當下與之後，各路線各記各的。上層後來發生的事（新增、失效、取代）不傳進支線，支線的事也不影響主線。
+- 更正（`correct`）是「本來就寫錯」，所以每條繼承到它的路線都跟著改。
+- `remember`、`supersede`、`invalidate`、`create_unit` 可以帶 `route`（id 或名稱）。支線上的事要寫時間，而且不能早於分岔點。
+- 查詢帶 `route` 就只看那條路線；給了那一場（`unitId`）就自動用那一場的路線。誰知道什麼、伏筆、讀者看過什麼、案情檢查，都是每條路線各算各的。整理好的文字第一行會寫明是哪條路線。
+- 主線場次在支線算不算「讀者看過」：有給 `forkUnit`（從哪一場起不共用）就照書裡的先後，沒給就看故事時間是不是早於分岔點。
+- 分岔點與上層建立後不能改；支線不能再合回來。用到路線的操作寫成版本 6，舊程式讀到會停下要求升級；沒用路線的空間完全不變。
+
 ### 新操作一覽（故事記憶 1a）
 
 操作紀錄裡的操作類型與它寫出的格式版本（沒寫 `v` 的是版本 1）。社交空間沒用到新功能時只寫版本 1；用到章節清單、時間點、`supersede`、`resolve_conflict`、`correct` 或批次匯入時，照下表寫新格式（敘事單位、出處等級、作品、定案、退回、重開只在小說空間）。
@@ -252,6 +268,7 @@ npx github:yazelin/mycelium sync
 |---|---|---|---|
 | `insert_time_point`、`update_time_point`、`move_time_point`、`remove_time_point` | 2（用 `before` 時 3） | 時間點：插入、改名、移動、刪除 | 同名工具 |
 | `create_unit`、`update_unit`、`move_unit` | 2（用 `after` 指定單位時 3） | 敘事單位（作品、章、場） | 同名工具 |
+| `create_route`、`update_route` | 6 | 路線：分岔、改名稱與進入條件；其他操作帶 `route` 時也是 6 | 同名工具；清單用 `list_routes` |
 | `resolve_conflict` | 2 | 決定一筆待決定衝突 | `resolve_conflict` |
 | `supersede` | 2（新事實帶等級、作品、出處時 4） | 從某個時間點起取代事實 | `supersede` |
 | `correct` | 4 | 更正、撤回一條事實 | `correct` |

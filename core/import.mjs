@@ -24,15 +24,16 @@ import { opVersion } from './registry.mjs';
 import { keyBetween, isOrdKey } from './ordkey.mjs';
 import { workMismatchWhy, divergeCopy } from './canon.mjs';
 import { workChain, workIdOf } from './units.mjs';
+import { routeRow } from './routes.mjs';
 import { inheritStance, isBelief, BELIEF_WORD } from './beliefs.mjs';
 
-export const IMPORT_TYPES = ['insert_time_point', 'update_time_point', 'create_unit', 'update_unit', 'create_entity', 'add_alias',
+export const IMPORT_TYPES = ['insert_time_point', 'update_time_point', 'create_unit', 'update_unit', 'create_route', 'create_entity', 'add_alias',
   'log_episode', 'remember', 'supersede', 'diverge', 'correct', 'invalidate'];
 const ALLOWED = new Set(IMPORT_TYPES);
 // 每種操作的定義欄位：[巢狀物件的鍵（null 是 data 本身）, 欄位]
-const DEF = { create_entity: [null, 'entityId'], create_unit: [null, 'unitId'], remember: [null, 'factId'], add_alias: [null, 'aliasId'],
+const DEF = { create_entity: [null, 'entityId'], create_unit: [null, 'unitId'], create_route: [null, 'routeId'], remember: [null, 'factId'], add_alias: [null, 'aliasId'],
   log_episode: [null, 'episodeId'], supersede: ['fact', 'factId'], diverge: ['fact', 'factId'], correct: ['fact', 'factId'] };
-const TEXT_KEYS = new Set(['name', 'summary', 'title', 'label', 'alias', 'body', 'predicate', 'objectText', 'reason', 'quote', 'locator', 'path', 'source']);
+const TEXT_KEYS = new Set(['name', 'summary', 'title', 'label', 'alias', 'body', 'predicate', 'objectText', 'reason', 'quote', 'locator', 'path', 'source', 'condition']);
 const TOP_KEYS = new Set(['type', 'data', 'authorDecided']);
 const GEN_KEY = /Gen$|^fromNode$|^fromPlaced$/;
 const DECIDED = '匯入不能直接定案，請標 authorDecided';
@@ -415,6 +416,8 @@ function fillGens(store, sp, subs, batchId) {
     }
   };
   const fill = ({ type, data: d }) => {
+    const routeGen = (id) => (filled(id) ? routeRow(db, space, id)?.created_op ?? null : null);
+    if (story) set(d, 'routeGen', routeGen(d.route));
     switch (type) {
       case 'log_episode': if (story) set(d, 'atGen', tp(d.at)); break;
       case 'remember':
@@ -458,6 +461,11 @@ function fillGens(store, sp, subs, batchId) {
         set(d, 'parentGen', gen('unit', d.parent));
         set(d, 'basedOnGen', gen('unit', d.basedOn));
         set(d, 'afterUnitGen', gen('unit', d.afterUnit));
+        break;
+      case 'create_route':
+        set(d, 'parentGen', routeGen(d.parent));
+        set(d, 'forkAtGen', tp(d.forkAt));
+        set(d, 'forkUnitGen', gen('unit', d.forkUnit));
         break;
       case 'update_unit': set(d, 'unitGen', gen('unit', d.unitId)); break;
       default: break;

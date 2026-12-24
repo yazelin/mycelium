@@ -7,6 +7,7 @@
 import { V5_WHEN, opVersion } from './registry.mjs';
 import { checkRef } from './refs.mjs';
 import { rankFor, cmpAt } from './events.mjs';
+import { routeCtx, factSeenOn, endOn } from './routes.mjs';
 
 export const BELIEF_WORD = { known: '知道', believed: '以為', suspects: '懷疑', unaware: '不知道' };
 const STANCES = new Set(['fact', 'claim', ...Object.keys(BELIEF_WORD)]);
@@ -103,8 +104,12 @@ export function beliefClash(db, space, d) {
   const before = (a, b) => cmpAt(rank, a, b) < 0;
   // 知道 X，就不能同時以為 X 的相反（claim 的 contradicts 是 X）；懷疑可以同時有好幾個方向，不在此限
   const denies = (stance, id) => (stance === 'believed' ? factOf(db, id)?.contradicts ?? null : null);
-  for (const f of db.prepare(`SELECT * FROM facts WHERE space = ? AND stance <> 'fact' AND stance IN ('known','believed','suspects','unaware') AND content_only = 0
+  // 支線：只跟這條路線看得到的信念比，結束時間也照這條路線算；寫主線時不比支線專屬的
+  const ctx = blank(d.route) ? null : routeCtx(db, space, d.route);
+  for (const row of db.prepare(`SELECT * FROM facts WHERE space = ? AND stance <> 'fact' AND stance IN ('known','believed','suspects','unaware') AND content_only = 0
       AND status = 'active' AND corrected_by IS NULL`).all(space ?? null)) {
+    if (ctx ? !factSeenOn(ctx, row) : !blank(row.route)) continue;
+    const f = ctx ? { ...row, valid_to: endOn(ctx, row).at } : row;
     if (f.audience !== 'public' && f.audience !== d.audience) continue;
     if ((f.work ?? null) !== (d.work ?? null) || root(f.subject_id) !== me) continue;
     const same = f.object_fact === objId

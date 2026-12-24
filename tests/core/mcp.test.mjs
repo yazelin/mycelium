@@ -44,9 +44,9 @@ test('initialize、tools/list、通知不回應', async () => {
   assert.deepEqual(out[0].result.capabilities, { tools: {} });
   assert.equal(out[0].result.serverInfo.name, 'mycelium');
   const names = out[1].result.tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['add_alias', 'affected_facts', 'case_check', 'casebook', 'check_sources', 'correct', 'create_unit', 'decide', 'diverge', 'get_entity', 'get_unit', 'import_story', 'insert_time_point', 'invalidate', 'knowledge_of', 'list_conflicts', 'list_events', 'list_merges', 'list_repairs', 'list_review', 'list_spaces',
+  assert.deepEqual(names, ['add_alias', 'affected_facts', 'case_check', 'casebook', 'check_sources', 'correct', 'create_route', 'create_unit', 'decide', 'diverge', 'get_entity', 'get_unit', 'import_story', 'insert_time_point', 'invalidate', 'knowledge_of', 'list_conflicts', 'list_events', 'list_merges', 'list_repairs', 'list_review', 'list_routes', 'list_spaces',
     'list_time_points', 'list_units', 'log_episode', 'mark_doc_synced', 'merge_entities', 'move_time_point', 'move_unit', 'neighbors', 'open_threads', 'recall', 'reject', 'remember', 'remove_time_point',
-    'resolve_conflict', 'resolve_merge', 'scene_brief', 'search', 'set_chapters', 'set_no_proactive', 'supersede', 'timeline', 'unmerge', 'update_time_point', 'update_unit', 'upsert_entity', 'who_knows']);
+    'resolve_conflict', 'resolve_merge', 'scene_brief', 'search', 'set_chapters', 'set_no_proactive', 'supersede', 'timeline', 'unmerge', 'update_route', 'update_time_point', 'update_unit', 'upsert_entity', 'who_knows']);
   const d = (n) => out[1].result.tools.find((t) => t.name === n).description;
   assert.match(d('recall'), /audiences 必填/);
   assert.match(d('upsert_entity'), /系統不會自動合併/);
@@ -78,7 +78,7 @@ test('剖析錯誤回 -32700，之後仍可用', async () => {
   const { out } = await session(['{壞掉', { jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
   assert.equal(out[0].error.code, -32700);
   assert.equal(out[0].id, null);
-  assert.equal(out[1].result.tools.length, 47);
+  assert.equal(out[1].result.tools.length, 50);
 });
 
 test('remember 與 log_episode 寫入並回傳同類事實', async () => {
@@ -247,7 +247,7 @@ test('敘事單位工具：建立、改屬性、調順序、換上層、列出�
   assert.deepEqual(body(out[8]).map((u) => u.id), ['卷二', '卷一']);
   const 章 = body(out[7])[3];
   assert.deepEqual([章.title, 章.status, 章.timeFrom, 章.timeTo, 章.parent, 章.present], ['倒敘的第一章', null, '一', '一', '卷一', []]);
-  for (const [i, re] of [[9, /最上層/], [10, /路線在第 2 步才開放/], [11, /晚於/], [12, /底下/], [13, /已被引用/], [14, /缺少必填參數：kind/]]) {
+  for (const [i, re] of [[9, /最上層/], [10, /找不到路線/], [11, /晚於/], [12, /底下/], [13, /已被引用/], [14, /缺少必填參數：kind/]]) {
     assert.equal(out[i].result.isError, true);
     assert.match(out[i].result.content[0].text, re);
   }

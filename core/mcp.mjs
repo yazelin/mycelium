@@ -21,6 +21,8 @@ const STANCE = { type: 'string', enum: ['fact', 'claim', 'known', 'believed', 's
 const CONTENT_ONLY = { type: 'boolean', description: '這條信念只是別人心裡或說詞裡的內容（例如「丙以為丁不知道」裡的「丁不知道」），不代表主詞真的這樣。' };
 const CONTRADICTS = { ...{ type: 'string' }, description: 'claim 否定的那條真事實的 id（可省）。給了才判斷得出誰誤信、誰說謊。' };
 const space = { type: 'string', description: '空間 id（必填）' };
+const ROUTE_R = { type: 'string', description: '路線的 id 或名稱（可省，省略是主線；給了敘事單位就用它所在的路線）' };
+const ROUTE_W = { type: 'string', description: '只發生在這條支線（路線的 id 或名稱；可省，省略是主線）。時間不能早於分岔點' };
 const audiences = { type: 'array', items: S, description: AUD_READ };
 const obj = (properties, required) => ({ type: 'object', properties, required });
 // Task 10：定案、退回的確認來源。MCP 只收對話來源。
@@ -64,7 +66,7 @@ export const TOOLS = [
   {
     name: 'remember',
     description: `記下一筆事實（主詞、謂詞、受詞）。主詞用 subjectId（人物），或 subject 指定種類（例如敘事單位：{"kind":"unit","id":"..."}），兩者擇一。受詞擇一：objectEntity、objectText、objectFact，或用 object 指定種類（{"kind":"unit"｜"time_point"｜"entity"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}）。例：某一章向讀者揭露一件事，subject 給那一章、predicate「揭露」、object 給那條事實；伏筆預計在哪裡收，object 給敘事單位或時間點。引用的對象要在同一個空間；敘事單位、時間點只能用在小說空間。回傳的候選或同類事實要自己判斷，系統不會自動合併；舊的要取代就用 supersedes 或 invalidate。${NARROW}${AUD_WRITE}`,
-    inputSchema: obj({ space, subjectId: S, subject: { type: 'object', description: '主詞的引用：{"kind":"entity"｜"unit","id":"..."}（跟 subjectId 擇一）' },
+    inputSchema: obj({ space, route: ROUTE_W, subjectId: S, subject: { type: 'object', description: '主詞的引用：{"kind":"entity"｜"unit","id":"..."}（跟 subjectId 擇一）' },
       predicate: S, objectEntity: S, objectText: S, objectFact: S,
       object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
       validFrom: { ...S, description: '從什麼時候起成立（必填；主詞或受詞是敘事單位時可省）' }, validTo: S,
@@ -84,16 +86,16 @@ export const TOOLS = [
   {
     name: 'invalidate',
     description: `把一筆事實標為從某時間起失效（不刪除）。事實改變時用，例如人物搬家、換武器。${NARROW}`,
-    inputSchema: obj({ space, factId: S, at: { ...S, description: '失效時間' }, by: { ...S, description: '取代它的事實 id（可省）' },
+    inputSchema: obj({ space, route: ROUTE_W, factId: S, at: { ...S, description: '失效時間' }, by: { ...S, description: '取代它的事實 id（可省）' },
       audience: { ...S, description: `這次根據的資訊來自哪個可見範圍，預設 'public'。${AUD_WRITE}` } }, ['space', 'factId', 'at']),
-    run: (st, a) => { st.invalidate(a.space, a.factId, a.at, a.by, a.audience ?? 'public'); return { ok: true }; },
+    run: (st, a) => { st.invalidate(a.space, a.factId, a.at, a.by, a.audience ?? 'public', { route: a.route }); return { ok: true }; },
   },
   {
     name: 'supersede',
     description: `從 at 起用一條新事實取代舊事實（舊事實保留、在 at 之前照樣查得到）。新事實沒給的主詞、謂詞沿用舊事實，受詞要給。`
       + `at 要晚於舊事實的開始；同一時間點的改寫是更正，不是取代。舊事實已被取代、或在 at 已不成立就會被拒絕。`
       + `兩台裝置各自取代同一條事實時，後到者會被擱置成待決衝突（list_conflicts）。${NARROW}${AUD_WRITE}`,
-    inputSchema: obj({ space, oldFactId: S, at: { ...S, description: '從什麼時候起被取代（必填）' }, predicate: S, subjectId: S,
+    inputSchema: obj({ space, route: ROUTE_W, oldFactId: S, at: { ...S, description: '從什麼時候起被取代（必填）' }, predicate: S, subjectId: S,
       subject: { type: 'object', description: '新事實的主詞引用（跟 subjectId 擇一，可省）' },
       objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
       validTo: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S,
@@ -258,9 +260,28 @@ export const TOOLS = [
     run: (st, a) => { st.removeTimePoint(a.space, a.id); return { ok: true }; },
   },
   {
+    name: 'create_route',
+    description: '小說空間：建一條支線（分岔劇情、多結局）。從 parent（省略是主線）在 forkAt 分出來：之前的事共用，分岔點當下與之後各記各的。分岔點與上層建立後不能改。不能再合回去。',
+    inputSchema: obj({ space, name: { ...S, description: '名稱，例如「信了管家」' }, parent: { ...S, description: '上層路線的 id 或名稱（可省）' }, forkAt: { ...S, description: '分岔的故事時間點（必填）' },
+      forkUnit: { ...S, description: '書裡從哪一場起不再共用（可省）；這一場與之後的主線場次，支線的讀者沒看過' }, condition: { ...S, description: '進入條件，給人看的文字（可省）' } }, ['space', 'name', 'forkAt']),
+    run: (st, a) => ({ routeId: st.createRoute(a.space, a) }),
+  },
+  {
+    name: 'update_route',
+    description: '改路線的名稱或進入條件。',
+    inputSchema: obj({ space, routeId: { ...S, description: '路線的 id 或名稱' }, name: S, condition: S }, ['space', 'routeId']),
+    run: (st, a) => { st.updateRoute(a.space, a.routeId, { name: a.name, condition: a.condition }); return { ok: true }; },
+  },
+  {
+    name: 'list_routes',
+    description: '列出這個空間的支線：名稱、上層、分岔點、進入條件。主線不在清單裡。',
+    inputSchema: obj({ space }, ['space']),
+    run: (st, a) => st.listRoutes(a.space),
+  },
+  {
     name: 'create_unit',
     description: "建立敘事單位（作品、卷、章、幕、場）。最上層只能是作品：不給 parent 時 kind 要是 'work'；其他種類一定要給 parent。書裡的先後由 after 決定：同層某個單位的 id（排在它之後）、null（同層最前）、省略（同層最後）。兩台裝置同時在同一個位置各加一個單位時，這幾個單位的排序鍵相同、依 id 排；這時指定 after 為其中一個，新單位會排到這一組的最後一個之後，要插進這一組中間，再用 move_unit 把後面那個移開。timeFrom、timeTo 是這一段涵蓋的故事時間點；present 是在場者的實體 id（只表示在場，不表示知道發生的事）；basedOn 只給作品用，指向它以哪一部作品為本。",
-    inputSchema: obj({ space, id: { ...S, description: '單位的 id，省略時自動產生' }, parent: { ...S, description: '上層單位的 id；作品不給' },
+    inputSchema: obj({ space, route: ROUTE_W, id: { ...S, description: '單位的 id，省略時自動產生' }, parent: { ...S, description: '上層單位的 id；作品不給' },
       kind: { ...S, description: "種類：最上層固定是 'work'，其餘自由文字（卷、章、幕、場）" }, title: S,
       after: { type: ['string', 'null'], description: '同層的單位 id：排在它之後；null：排在最前；省略：排在最後' },
       timeFrom: S, timeTo: S, status: { ...S, description: '例如 未寫、草稿、完稿、棄用' }, source: { ...S, description: '原作的卷章或檔案位置' },
@@ -304,13 +325,13 @@ export const TOOLS = [
   {
     name: 'get_unit',
     description: `取得單一敘事單位（作品、卷、章、場）：它的欄位、在場者（附名稱）、掛在它上面的事實（主詞或受詞是這個單位，例如這一章揭露了什麼、哪些伏筆埋在這裡或要在這裡收）。at 省略時只列還沒失效的事實。work：給了就只在這個單位屬於那部作品時回傳，事實也只回那部作品範圍內的。找不到回 null。${AUD_READ}`,
-    inputSchema: obj({ space, unitId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, unitId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
     run: (st, a) => st.getUnit(a.space, a.unitId, a),
   },
   {
     name: 'recall',
     description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要（時間點有標籤時寫成「標籤［id］」，at 要給 id）。${AUD_READ}`,
-    inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
+    inputSchema: obj({ space, route: ROUTE_R, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
       work: { ...S, description: WORK_R },
       noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
         description: 'exclude 略過不主動提的記憶，include 可供檢視，mentioned 只在這次文字提到時帶出。' } }, ['space', 'audiences']),
@@ -323,7 +344,7 @@ export const TOOLS = [
       + '「未記錄」不等於不知道，要用到就先問作者。'
       + '給 unitId 就從那一場取時間與在場者；'
       + `沒有單位時給 at、present，另給 beforeUnitId 才查得了伏筆與讀者已知。${AUD_READ}`,
-    inputSchema: obj({ space, unitId: { ...S, description: '要寫的那一場（id 或標題）' }, beforeUnitId: { ...S, description: '寫在哪個敘事單位之前（跟 unitId 擇一）' },
+    inputSchema: obj({ space, route: ROUTE_R, unitId: { ...S, description: '要寫的那一場（id 或標題）' }, beforeUnitId: { ...S, description: '寫在哪個敘事單位之前（跟 unitId 擇一）' },
       at: { ...S, description: '時間點 id（預設是那一場的 time_from）' }, present: { type: 'array', items: S, description: '在場者的 id 或名稱（會加上那一場已記的）' },
       topics: { type: 'array', items: S, description: '這一場的主題：人物、地點、物件、事件的 id 或名稱' }, factIds: { type: 'array', items: S, description: '特別關注的事實' },
       audiences, work: { ...S, description: WORK_R }, maxChars: { type: 'integer', description: '摘要字數上限，預設 4000' } }, ['space', 'audiences']),
@@ -334,28 +355,28 @@ export const TOOLS = [
     description: '小說空間：把一部作品記下的事對一遍，抓說不通的地方。人物：同時在兩地、死後還有行動、說出自己不知道的事、還沒發生就知道。因果：繞成一圈。'
       + '讀者：真相揭曉前沒看過線索、線索給了卻沒揭曉、錯誤說法一直沒澄清、證據沒給讀者看過。'
       + `死亡記成人物「死於」（給 validFrom）；線索記成「支持」「反駁」；讀者看到什麼記成敘事單位「揭露」。沒記的不猜。${AUD_READ}`,
-    inputSchema: obj({ space, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
     run: (st, a) => st.caseCheck(a.space, a),
   },
   {
     name: 'open_threads',
     description: '小說空間：寫到某一場時還沒收的伏筆，逾期的在前。記法：伏筆是 type 為 thread 的實體，用 remember 記「埋於」「收於」（object 是敘事單位）、'
       + `「預計收於」（敘事單位或時間點）、「棄用」（原因）；改預計就 supersede 或 correct 那一條。${AUD_READ}`,
-    inputSchema: obj({ space, unitId: { ...S, description: '哪一場（id 或標題）' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, unitId: { ...S, description: '哪一場（id 或標題）' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
     run: (st, a) => st.openThreads(a.space, a),
   },
   {
     name: 'who_knows',
     description: '小說空間：某個時間點誰知道一件事。分成知道、以為、誤信相反的說法、懷疑、明確不知道、'
       + `確定不知道（作者定案過這一場的知情名單完整）、未記錄。未記錄不等於不知道，不要自己推論。${AUD_READ}`,
-    inputSchema: obj({ space, factId: { ...S, description: '那件事（事實或說法）的 id' }, at: S, unitId: { ...S, description: '哪一場（可省）：在場者與預設時間點取自它' },
+    inputSchema: obj({ space, route: ROUTE_R, factId: { ...S, description: '那件事（事實或說法）的 id' }, at: S, unitId: { ...S, description: '哪一場（可省）：在場者與預設時間點取自它' },
       present: { type: 'array', items: S, description: '另外要列的人物 id（可省）' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'factId', 'audiences']),
     run: (st, a) => st.whoKnows(a.space, a),
   },
   {
     name: 'knowledge_of',
     description: `小說空間：一個人物在某個時間點知道、以為、懷疑、明確不知道哪些事，加上他到那時為止說過的話（標出跟事實不符、明知不符的）。寫他的台詞與推理前先查。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.knowledgeOf(a.space, a),
   },
   {
@@ -363,32 +384,32 @@ export const TOOLS = [
     description: '小說空間：辦案用的查詢。view：evidence 一個命題（factId）的支持、反駁、誰說的、相反的說法；statements 說詞清單（entityId 可省），標出不符事實、說謊、改口；'
       + 'causes 沿「導致」查一件事（entityId，事件也是實體）的前因（direction: back）或後果（forward）；whereabouts 某個時間點（at 必填）每個人實際在哪、各人說在哪（asOf 限定只算到何時為止說出口的）。'
       + `記法：說詞是「某人 說 claim」、證據是「某物 支持／反駁 claim 或事實」，都用 remember 加 objectFact；因果是「事件 導致 事件」；行蹤是「某人 在 某處」並給 validFrom、validTo。${AUD_READ}`,
-    inputSchema: obj({ space, view: { ...S, enum: ['evidence', 'statements', 'causes', 'whereabouts'] }, factId: S, entityId: S, entityIds: { type: 'array', items: S },
+    inputSchema: obj({ space, route: ROUTE_R, view: { ...S, enum: ['evidence', 'statements', 'causes', 'whereabouts'] }, factId: S, entityId: S, entityIds: { type: 'array', items: S },
       at: S, asOf: S, direction: { ...S, enum: ['back', 'forward'] }, depth: { type: 'integer' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'view', 'audiences']),
     run: (st, a) => st.casebook(a.space, a),
   },
   {
     name: 'get_entity',
     description: `取得單一人物的完整資料（別名、事實、關係）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, entityId: S, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.getEntity(a.space, a.entityId, a),
   },
   {
     name: 'search',
-    description: `全文搜尋人物、別名、事實與片段。${AUD_READ}`,
-    inputSchema: obj({ space, query: S, audiences, limit: { type: 'integer' }, work: { ...S, description: WORK_R } }, ['space', 'query', 'audiences']),
+    description: `全文搜尋人物、別名、事實與片段（比對字面，換個說法的詞要另外搜）。要讀內容時給 brief: true，一行一筆，省很多篇幅。${AUD_READ}`,
+    inputSchema: obj({ space, route: ROUTE_R, query: S, audiences, limit: { type: 'integer' }, brief: { type: 'boolean' }, maxChars: { type: 'integer' }, work: { ...S, description: WORK_R } }, ['space', 'query', 'audiences']),
     run: (st, a) => st.search(a.space, a.query, a),
   },
   {
     name: 'timeline',
     description: `依故事時間（valid_from）排列事實，可限定某個人物（主詞或受詞是他）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, entityId: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
     run: (st, a) => st.timeline(a.space, a),
   },
   {
     name: 'neighbors',
     description: `列出與某人物有關係的其他人物（可指定跳數）。${AUD_READ}`,
-    inputSchema: obj({ space, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
+    inputSchema: obj({ space, route: ROUTE_R, entityId: S, hops: { type: 'integer' }, at: S, audiences, work: { ...S, description: WORK_R } }, ['space', 'entityId', 'audiences']),
     run: (st, a) => st.neighbors(a.space, a.entityId, a),
   },
   {

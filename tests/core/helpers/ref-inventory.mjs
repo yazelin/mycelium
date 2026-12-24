@@ -96,6 +96,7 @@ export const INVENTORY = {
     v3Fields: ['afterUnit', 'afterUnitGen'], // 第五輪 I2：這些欄位有值就寫版本 3
     creates: { unitId: '同 id 再建立：內容指紋相同視為同一筆；不同就擱置成 unit_clash' },
     refs: {
+      route: { to: 'route', gen: 'routeGen', check: 'routes.mjs 的 refRoute：核對建立身分；上層單位的路線要在這條路線的鏈上', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
       parent: { to: 'unit', gen: 'parentGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '單位沒有刪除；同 id 另一次建立：unit_ref_held' },
       basedOn: { to: 'unit', gen: 'basedOnGen', check: 'refUnit 核對建立身分', held: '連鎖擱置成 unit_ref_held', gone: '同上' },
       timeFrom: { to: 'time_point', gen: null, check: '在清單裡、開始不晚於結束；同 id 有被擱置的插入就連鎖擱置', held: '連鎖擱置成 time_point_ref_held', gone: '不在：unit_time_missing；倒置：unit_time_inverted',
@@ -105,7 +106,28 @@ export const INVENTORY = {
       afterUnit: { to: 'unit', gen: 'afterUnitGen', check: 'Store 換算成排序鍵之外，指的單位與建立身分也寫進操作；套用層 refUnit 核對（第四輪 I4）',
         held: '連鎖擱置成 unit_ref_held', gone: '同 id 另一次建立：unit_ref_held' },
     },
-    plain: ['kind', 'title', 'ord', 'status', 'source', 'route', 'parentGen', 'basedOnGen'],
+    plain: ['kind', 'title', 'ord', 'status', 'source', 'parentGen', 'basedOnGen'],
+  },
+  // 路線（routes.mjs）：用到路線的操作一律版本 6（op-check.mjs 的 usesRoute）
+  create_route: {
+    writers: ['createRoute'], tools: ['create_route'],
+    v: { story: 6 },
+    creates: { routeId: '同 id 再建立：擱置成 route_clash' },
+    refs: {
+      parent: { to: 'route', gen: 'parentGen', check: 'refRoute 核對建立身分；分岔點不能早於上層的', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
+      forkAt: { to: 'time_point', gen: 'forkAtGen', check: 'pointWhy：在清單裡、比對擺放', held: '不適用', gone: '不在：route_time_missing；被移動、同 id 重新插入：route_time_moved' },
+      forkUnit: { to: 'unit', gen: 'forkUnitGen', check: 'refUnit 核對建立身分；要在上層路線看得到的地方', held: '連鎖擱置成 unit_ref_held', gone: '單位沒有刪除；同 id 另一次建立：unit_ref_held' },
+    },
+    plain: ['name', 'condition'],
+  },
+  update_route: {
+    writers: ['updateRoute'], tools: ['update_route'],
+    v: { story: 6 },
+    creates: {},
+    refs: {
+      routeId: { to: 'route', gen: 'routeGen', check: 'refRoute 核對建立身分', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
+    },
+    plain: ['field', 'value'],
   },
   update_unit: {
     writers: ['updateUnit'], tools: ['update_unit'],
@@ -178,6 +200,7 @@ export const INVENTORY = {
     v4Fields: ['canon', 'work', 'workGen', 'sourceRef', 'docSync'],
     creates: { factId: '同 id 再寫：版本 2 一律擱置成 fact_clash；版本 1 內容相同視為同一筆、不同就擱置成 fact_clash。全文索引維持先到者' },
     refs: {
+      route: { to: 'route', gen: 'routeGen', check: 'routes.mjs 的 refRoute：核對建立身分；事實的開始不能早於分岔點（route_before_fork）', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
       subjectId: { to: 'entity｜unit', gen: 'subjectGen', check: '版本 2：實體要在這個空間，單位用 refUnit；版本 1 不核對', held: '單位：連鎖擱置成 fact_ref_held', gone: '同 id 另一次建立的單位：fact_ref_held',
         note: `主體是實體時沒有身分欄位。${ENTITY_NOTE}`, genWhen: 'subjectKind' },
       objectEntity: { to: 'entity', gen: null, check: '版本 1 不核對（歷史語意）；版本 2 的操作改用 object', held: '不適用', gone: '不適用', note: ENTITY_NOTE },
@@ -205,6 +228,7 @@ export const INVENTORY = {
     v: { story: 2, social: 'refs' },
     creates: {},
     refs: {
+      route: { to: 'route', gen: 'routeGen', check: 'routes.mjs 的 refRoute：核對建立身分；失效的時間點不能早於分岔點；事實要在這條路線上看得到', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
       factId: { to: 'fact', gen: 'factGen', check: '版本 2：refFact 核對建立身分、檢查改完的區間；版本 1（社交空間）：那個 id 有寫入被擱置、不採用、相撞過就連鎖擱置，只改同一個空間的事實',
         held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；會讓事實倒置：fact_time_inverted；從來不存在：版本 2 略過並警告，版本 1 無聲略過（歷史語意）' },
       at: { to: 'time_point', gen: 'atGen', check: '版本 2：比對擺放；版本 1 不核對（歷史語意）', held: '不適用',
@@ -222,12 +246,13 @@ export const INVENTORY = {
     v: { story: 4, social: 2 },
     creates: { fact: '新事實：同 id 已存在擱置成 fact_clash；被擱置（任何種類）時衝突表登記它的 id（HELD_TARGET），之後只憑 id 的引用連鎖擱置；被 double_supersede 擱置時資料列在、status = held，帶身分的引用由 refFact 擋下' },
     refs: {
+      route: { to: 'route', gen: 'routeGen', check: 'routes.mjs 的 refRoute：核對建立身分；取代的時間點不能早於分岔點；同一條路線重複取代擱置成 route_double_supersede', held: '連鎖擱置成 route_ref_held', gone: '路線沒有刪除；同 id 另一次建立：route_ref_held' },
       oldFactId: { to: 'fact', gen: 'oldFactGen', genIn: ['story', 'social'], check: 'refFact：核對建立身分、status = held 也擋；at 要嚴格晚於它的開始；已被取代或在 at 已不成立就擱置成 double_supersede',
         held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；at 被並行移到它的開始之前：fact_time_inverted；從來不存在、在別的空間：略過並警告' },
       at: { to: 'time_point', gen: 'atGen', check: 'pointWhy：在清單裡、比對擺放（日期軸比字串）', held: '不適用',
         gone: '不在：fact_time_missing；被移動、同 id 重新插入、沒帶節點：fact_time_moved（改採後到者放行）' },
     },
-    plain: ['route'],
+    plain: [],
   },
   // Task 8：更正。新事實（fact，可省略＝只撤回）的欄位由 op-check.mjs 的 COR_FACT_FIELDS 核對
   correct: {
@@ -367,6 +392,7 @@ export const CONVERSIONS = [
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
+  create_route: ['create_route'], update_route: ['update_route'], list_routes: [],
   invalidate: ['invalidate'], case_check: [], scene_brief: [], open_threads: [], who_knows: [], knowledge_of: [], casebook: [], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
   list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],

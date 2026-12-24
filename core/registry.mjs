@@ -33,9 +33,12 @@ export const V4_WHEN = {
 // 版本 5：說詞與信念（beliefs.mjs）。只懂到版本 4 的程式會把未證實的說法當成真事實，所以要讓它停下。鍵是操作類型，值是 (data) => boolean。
 // 沒用到這些欄位的操作照舊寫原本的版本。
 export const V5_WHEN = {};
+// 版本 6：路線（routes.mjs）。只懂到版本 5 的程式會把支線的事當成主線的，所以要讓它停下。沒用到路線的操作照舊寫原本的版本。
+export const V6_WHEN = {};
 
 const has = (data, fields) => !!(fields && data && typeof data === 'object' && fields.some((f) => data[f] !== undefined));
 export function opVersion(type, data) {
+  if (V6_WHEN[type]?.(data)) return 6;
   if (V5_WHEN[type]?.(data)) return 5;
   if (has(data, V4_FIELDS[type]) || V4_WHEN[type]?.(data)) return 4;
   if (has(data, V3_FIELDS[type])) return 3;
