@@ -9,16 +9,24 @@ const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const all = (store, sql, ...p) => store.db.prepare(sql).all(...p);
 const blank = (v) => v == null || v === '';
 
-function context(store, space, { audiences, work, at }, who) {
+export function context(store, space, { audiences, work, at }, who) {
   const sp = spaceRow(store, space);
   if (sp.kind !== 'story') throw new Error(`${who} 只能用在小說空間（${space} 是 ${sp.kind}）`);
   if (!blank(at) && sp.time_axis === 'chapter' && !JSON.parse(sp.chapters_json ?? '[]').includes(at)) throw new Error(`未知的時間點：${at}`);
   const isVisible = scoped(visibility(store, audiences, who), scopeOf(store, space, work));
   const c = { store, sp, space, isVisible, at: blank(at) ? null : at };
-  c.facts = visibleFacts(store, space, isVisible);
   c.begun = (f) => c.at == null || blank(f.valid_from) || cmpTime(sp, f.valid_from, c.at) <= 0;
   c.active = (f) => activeAt(sp, f, c.at);
-  c.fact = (id) => get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', id ?? null, space);
+  const cache = new Map(); // 查詢期間資料不變，同一條只讀一次
+  c.fact = (id) => {
+    if (id == null) return undefined;
+    if (!cache.has(id)) cache.set(id, get(store, 'SELECT * FROM facts WHERE id = ? AND space = ?', id, space));
+    return cache.get(id);
+  };
+  c.facts = visibleFacts(store, space, isVisible);
+  c.minds = c.facts.filter((f) => isBelief(f.stance)); // 所有時間的信念
+  c.beliefs = c.minds.filter(c.active); // 查詢當下成立的
+  c.closings = c.facts.filter((f) => f.subject_kind === 'unit' && f.predicate === CLOSED && f.canon === 'decided');
   c.name = (id) => get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(id))?.name ?? id;
   c.person = (f) => ((f.subject_kind ?? 'entity') === 'entity' ? store.resolve(f.subject_id) : null);
   c.sentence = (f) => `${subjectLabel(store, f)}${f.predicate}${renderObject(store, f, isVisible).text}`;
@@ -38,13 +46,13 @@ function seenFact(c, id, what) {
   if (!f || !wholeSeen(c.store, f, c.isVisible)) throw new Error(`找不到${what}，或你沒有權限`);
   return f;
 }
-function entityIn(c, id) {
+export function entityIn(c, id) {
   const rid = typeof id === 'string' ? c.store.resolve(id) : null;
   if (!rid || get(c.store, 'SELECT space FROM entities WHERE id = ?', rid)?.space !== c.space) throw new Error(`找不到人物：${id}`);
   return rid;
 }
 // 同一件事的各個版本：更正前後的事實算同一件（信念可能還指著更正前的那一條）。
-function versions(c, id) {
+export function versions(c, id) {
   const out = [id];
   for (let i = 0; i < out.length; i++) {
     for (const e of all(c.store, `SELECT fact_id, by_fact FROM fact_events WHERE kind = 'correct' AND status = 'active' AND by_fact IS NOT NULL
@@ -68,12 +76,22 @@ export function whoKnows(store, space, { factId, at, unitId, present = [], audie
     work ??= workOf(store.db, unit.id) ?? undefined;
   }
   const c = context(store, space, { audiences, work, at }, 'who_knows');
+  const list = [...new Set([...(unit?.present_json ? JSON.parse(unit.present_json) : []), ...present].map((id) => entityIn(c, id)))];
   const target = seenFact(c, factId, '這條事實');
+  const out = mindsOn(c, target, { unit, list });
+  const head = framed(target) ? `【說法】「${c.sentence(target)}」` : `【事情】${c.sentence(target)}`;
+  return { ...out, text: [head, ...Object.keys(MIND_LABEL).filter((k) => out[k].length)
+    .map((k) => `- ${MIND_LABEL[k]}：${out[k].map((r) => (r.factId ? r.text : r.name)).join('；')}`)].join('\n') };
+}
+export const MIND_LABEL = { known: '知道', believed: '以為（相信這個說法）', believedOpposite: '誤信相反的說法', suspects: '懷疑', unaware: '明確不知道', closed: '確定不知道', unrecorded: '未記錄' };
+
+// 對一個命題，各人的狀態分組。list：在場名單（已換成合併後的 id）；unit：哪一場（可空）。scene_brief 也用。
+export function mindsOn(c, target, { unit = null, list = [] } = {}) {
+  const { store } = c;
   const same = versions(c, target.id);
   const out = { known: [], believed: [], believedOpposite: [], suspects: [], unaware: [], closed: [], unrecorded: [] };
   const has = new Set();
-  for (const f of c.facts) {
-    if (!isBelief(f.stance) || !c.active(f)) continue;
+  for (const f of c.beliefs) {
     const g = c.fact(f.object_fact);
     const opposite = g?.stance === 'claim' && same.has(g.contradicts);
     if (!same.has(f.object_fact) && !opposite) continue;
@@ -84,8 +102,7 @@ export function whoKnows(store, space, { factId, at, unitId, present = [], audie
     // 懷疑、知道、不知道「相反的說法」：照原句列在同名的組裡，標明對象是相反的說法
     if (key) out[key].push(row); else out[f.stance].push({ ...row, aboutOpposite: true });
   }
-  const list = [...new Set([...(unit?.present_json ? JSON.parse(unit.present_json) : []), ...present].map((id) => entityIn(c, id)))];
-  const closing = c.facts.filter((f) => f.subject_kind === 'unit' && f.predicate === CLOSED && f.canon === 'decided' && same.has(f.object_fact));
+  const closing = c.closings.filter((f) => same.has(f.object_fact));
   const inScene = (id) => closing.some((f) => {
     const u = get(store, 'SELECT * FROM units WHERE id = ?', f.subject_id);
     if (unit ? u.id !== unit.id : c.at == null || blank(u.time_from)) return false;
@@ -100,9 +117,7 @@ export function whoKnows(store, space, { factId, at, unitId, present = [], audie
     if (inScene(id)) out.closed.push({ entityId: id, name: c.name(id), factId: null, text: `${c.name(id)}：不知道（依完整的知情名單）` });
     else if (list.includes(id)) out.unrecorded.push({ entityId: id, name: c.name(id), factId: null, text: `${c.name(id)}：未記錄` });
   }
-  const label = { known: '知道', believed: '以為（相信這個說法）', believedOpposite: '誤信相反的說法', suspects: '懷疑', unaware: '明確不知道', closed: '確定不知道', unrecorded: '未記錄' };
-  const head = framed(target) ? `【說法】「${c.sentence(target)}」` : `【事情】${c.sentence(target)}`;
-  return { ...out, text: [head, ...Object.keys(label).filter((k) => out[k].length).map((k) => `- ${label[k]}：${out[k].map((r) => (r.factId ? r.text : r.name)).join('；')}`)].join('\n') };
+  return out;
 }
 
 // 一個人知道、以為、懷疑、明確不知道的事，四組分開；said 是他到這個時間點為止說過的話。
@@ -124,7 +139,7 @@ export function knowledgeOf(store, space, { entityId, at, audiences, work } = {}
 
 // 說詞：謂詞「說」的事實。改口是用新的說詞取代舊的，舊的照列並標「之後改口」。
 //   falseTo：這句話跟哪條事實不符；lying：說的當下他知道那件事（明知不符）。說話的人當時的想法沒有紀錄時 knew 是「未記錄」。
-function statementsOf(c, only = null) {
+export function statementsOf(c, only = null) {
   const rows = [];
   for (const f of c.facts) {
     if (f.predicate !== '說' || !f.object_fact || !c.begun(f)) continue;
@@ -135,7 +150,7 @@ function statementsOf(c, only = null) {
     let knew = null;
     if (x) {
       const same = versions(c, x.id);
-      const mind = c.facts.filter((b) => isBelief(b.stance) && c.person(b) === id && activeAt(c.sp, b, blank(f.valid_from) ? c.at : f.valid_from)
+      const mind = c.minds.filter((b) => c.person(b) === id && activeAt(c.sp, b, blank(f.valid_from) ? c.at : f.valid_from)
         && (same.has(b.object_fact) || b.object_fact === f.object_fact));
       knew = mind.some((b) => b.stance === 'known' && same.has(b.object_fact)) ? '明知不符'
         : mind.some((b) => b.stance === 'believed' && b.object_fact === f.object_fact) ? '他自己信以為真' : '他當時的想法未記錄';
