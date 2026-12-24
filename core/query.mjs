@@ -5,7 +5,7 @@
 import { nameKey } from './names.mjs';
 import { cmpTime, activeAt, rankOf } from './time.mjs';
 import { REF_KINDS } from './refs.mjs';
-import { toUnit, workOf, workChain } from './units.mjs';
+import { toUnit, workOf, workChain, workIdOf } from './units.mjs';
 import { checkAudience } from './apply.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
@@ -61,12 +61,13 @@ const live = (f) => f != null && (f.status == null || f.status === 'active');
 //   範圍外：事實的 work 非空而且不在 chain 裡，不回傳（客體是範圍外的事實時跟看不到一樣，整條不呈現）。
 //   已被更正：corrected_by 非空（不分作品的生效更正），或給了 W 而有 work 在 chain 裡的生效更正，不回傳。
 //   第三輪：給了 W 時，更正的新事實若被鏈上範圍較具體的另一筆更正蓋過（最具體範圍勝出），也不回傳。
-// 沒給 work 不做作品過濾。範圍掛在 isVisible 函式上（isVisible.scope），跟可見範圍一起傳到每一道濾網。
+// work 可以給作品的 id 或標題（units.mjs 的 workIdOf）。沒給 work 不做作品過濾。範圍掛在 isVisible 函式上（isVisible.scope），跟可見範圍一起傳到每一道濾網。
 function scopeOf(store, space, work) {
   if (work == null) return { chain: null };
-  const u = typeof work === 'string' ? get(store, 'SELECT kind FROM units WHERE id = ? AND space = ?', work, space) : null;
+  const id = workIdOf(store.db, space, work);
+  const u = typeof id === 'string' ? get(store, 'SELECT kind FROM units WHERE id = ? AND space = ?', id, space) : null;
   if (!u || u.kind !== 'work') throw new Error(`作品範圍（work）要是這個空間的作品：${JSON.stringify(work)}`);
-  return { chain: new Set(workChain(store.db, work)) };
+  return { chain: new Set(workChain(store.db, id)) };
 }
 function scoped(isVisible, sc) {
   isVisible.scope = sc;
@@ -411,8 +412,10 @@ export function search(store, space, query, { audiences, limit = 20, work } = {}
 }
 
 // 以 nameKey 掃文字，找出所有（長度 ≥2 的）別名與正式名稱命中的實體。
+// 單字的名稱、別名只在小說空間、而且呼叫者用 names 指名時比對：拿一個字去掃文字會誤中別的詞。
 function scanNames(store, space, textKey, exactKeys, isVisible) {
   const cands = [];
+  const story = get(store, 'SELECT kind FROM spaces WHERE id = ?', space)?.kind === 'story';
   for (const e of all(store, 'SELECT id, name FROM entities WHERE space = ? AND name IS NOT NULL', space)) {
     cands.push([nameKey(e.name), e.id]);
   }
@@ -422,13 +425,23 @@ function scanNames(store, space, textKey, exactKeys, isVisible) {
   }
   const found = new Set();
   for (const [k, id] of cands) {
-    if (chars(k).length < 2) continue;
+    if (chars(k).length < 2) {
+      if (story && k !== '' && exactKeys.has(k)) found.add(store.resolve(id));
+      continue;
+    }
     if ((textKey && textKey.includes(k)) || exactKeys.has(k)) found.add(store.resolve(id));
   }
   return found;
 }
 
-function recallText(store, entities, facts, episodes, isVisible, maxChars) {
+// 摘要裡的故事時間：時間點有另取的標籤就寫「標籤［id］」（id 留著，之後查詢的 at 要用）；日期、沒取標籤的照舊只寫原值。
+function timeText(store, sp, t) {
+  if (sp.time_axis !== 'chapter') return t;
+  const label = get(store, 'SELECT label FROM time_points WHERE space = ? AND id = ? AND vacated = 0', sp.id, t)?.label;
+  return label == null || label === '' || label === t ? t : `${label}［${t}］`;
+}
+
+function recallText(store, sp, entities, facts, episodes, isVisible, maxChars) {
   const lines = [];
   const byId = new Map(entities.map((e) => [e.id, e]));
   const bySubject = new Map();
@@ -443,7 +456,7 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
     lines.push(`【${e.name}】${e.summary ? `（${e.summary}）` : ''}`);
     for (const f of fs) {
       const o = renderObject(store, f, isVisible);
-      const since = f.valid_from ? `（自 ${f.valid_from}）` : '';
+      const since = f.valid_from ? `（自 ${timeText(store, sp, f.valid_from)}）` : '';
       // 第四輪 M-c：帶作品的事實標作品名（不帶 work 查詢時會列出各作品的說法，讀的人要分得出來）
       const wt = f.work == null || f.work === '' ? null : (get(store, 'SELECT title FROM units WHERE id = ?', f.work)?.title ?? f.work);
       lines.push(`- ${f.predicate}：${o.text}${since}${wt != null ? `（${wt}）` : ''}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
@@ -451,7 +464,7 @@ function recallText(store, entities, facts, episodes, isVisible, maxChars) {
   }
   if (episodes.length) {
     lines.push('【相關紀錄】');
-    for (const ep of episodes) lines.push(`- ${ep.at ? `${ep.at}：` : ''}${ep.body}`);
+    for (const ep of episodes) lines.push(`- ${ep.at ? `${timeText(store, sp, ep.at)}：` : ''}${ep.body}`);
   }
   void byId;
   const out = [];
@@ -655,7 +668,7 @@ export function recall(store, space, {
   }
   for (const f of facts) if (marks.get('fact').has(f.id)) f.noProactive = true;
   for (const ep of episodes) if (markedEpisodes.has(ep.id)) ep.noProactive = true;
-  return { entities, facts, episodes, text: recallText(store, entities, facts, episodes, isVisible, maxChars) };
+  return { entities, facts, episodes, text: recallText(store, sp, entities, facts, episodes, isVisible, maxChars) };
 }
 
 // 單一敘事單位：它的欄位、在場者（附名稱）、掛在它上面的事實（主體或客體是這個單位；例：揭露、埋於、收於）。
@@ -667,7 +680,7 @@ export function getUnit(store, space, unitId, { at, audiences, work } = {}) {
   const isVisible = scoped(visibility(store, audiences, 'getUnit'), scopeOf(store, space, work));
   const row = typeof unitId === 'string' ? get(store, 'SELECT * FROM units WHERE id = ? AND space = ?', unitId, space) : null;
   if (!row) return null;
-  if (work != null && workOf(store.db, row.id) !== work) return null;
+  if (work != null && workOf(store.db, row.id) !== workIdOf(store.db, space, work)) return null;
   const unit = toUnit(row);
   const present = unit.present.map((id) => ({ id, name: entityRow(store, store.resolve(id))?.name ?? null }));
   const facts = all(store, `SELECT * FROM facts WHERE space = ?
@@ -847,7 +860,9 @@ export function authorSourceFacts(store, space) {
 //   relayed：對話轉述的定案（canon = decided、relayed = 1），供作者事後覆核。
 //   proposedEndsHigher：生效的失效、取代事件，新事實是 proposed（或失效沒有 by），舊事實是 decided 或 source；依事件 hlc。
 //     舊事實、新事實（有的話）都要看得到才列（規則同 docFacts）。回 { eventId, oldFactId, newFactId }。
-//   unrated：等級是 proposed 的生效事實（依 id）。pendingConflicts：看得到的待決衝突數（同 listConflicts）。repairs：待修復紀錄數（同 listRepairs）。
+//   unrated：等級是 proposed 的生效事實（依 id）。不分作品已被更正的不列（查詢已經查不到，沒有要審的），
+//     但更正它的新事實這次看不到時照列：拿掉等於透露有一筆看不到的更正。
+//   pendingConflicts：看得到的待決衝突數（同 listConflicts）。repairs：待修復紀錄數（同 listRepairs）。
 //   被退回（rejected）的事實不生效，不會出現在任何一欄。
 export function listReview(store, space, { audiences } = {}) {
   spaceRow(store, space);
@@ -863,7 +878,8 @@ export function listReview(store, space, { audiences } = {}) {
       AND ((e.kind = 'end' AND e.by_fact IS NULL) OR n.canon = 'proposed') ORDER BY e.hlc, e.id`, space)
     .filter((e) => ok(e.fact_id) && (e.by_fact == null || ok(e.by_fact)))
     .map((e) => ({ eventId: e.id, oldFactId: e.fact_id, newFactId: e.by_fact ?? null }));
-  const unrated = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'proposed' ORDER BY id", space));
+  const unrated = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'proposed' ORDER BY id", space))
+    .filter((f) => f.corrected_by == null || f.corrected_by === ''); // docFacts 已把看不到的更正清成 null
   return { relayed, proposedEndsHigher, unrated, pendingConflicts: listConflicts(store, space, { status: 'pending', audiences }).length,
     repairs: listRepairs(store, space, { audiences }).length };
 }

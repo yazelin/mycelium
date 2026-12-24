@@ -34,7 +34,7 @@ test('listReview：隱藏的新事實不列、也不從舊事實的 superseded_b
   // 看得到私密範圍時照常帶 id
   const all = s.listReview('s1', { audiences: ['public', 'person:secret'] });
   assert.equal(all.unrated.find((f) => f.id === old).superseded_by, succ);
-  assert.equal(all.unrated.find((f) => f.id === cOld).corrected_by, cEv);
+  assert.ok(!all.unrated.some((f) => f.id === cOld), '看得到更正時，被更正掉的舊說法沒有要審的，不列');
   s.close();
 });
 

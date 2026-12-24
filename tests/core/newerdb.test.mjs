@@ -63,6 +63,7 @@ const WRITE_CALLS = (i) => ({
   setNoProactive: (s) => s.setNoProactive('demo', { kind: 'fact', refId: i.fact, audience: 'public' }),
   remember: (s) => s.remember('demo', { subjectId: i.a, predicate: '喜歡', objectText: '茶', audience: 'public' }),
   invalidate: (s) => s.invalidate('demo', i.fact, '二', '測試'),
+  diverge: (s) => s.diverge('demo', i.fact, { at: '二', work: 'x', audience: 'public', objectText: '咖啡' }),
   supersede: (s) => s.supersede('demo', i.fact, { at: '二', audience: 'public', objectText: '咖啡' }),
   correct: (s) => s.correct('demo', i.fact, { fact: { objectText: '紅茶' }, reason: '聽錯了', audience: 'public' }),
   markDocSynced: (s) => s.markDocSynced('demo', i.fact),

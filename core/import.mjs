@@ -22,15 +22,15 @@ import { HANDLERS, expandSub } from './apply.mjs';
 import { REF_KINDS } from './refs.mjs';
 import { opVersion } from './registry.mjs';
 import { keyBetween, isOrdKey } from './ordkey.mjs';
-import { workMismatchWhy } from './canon.mjs';
-import { workChain } from './units.mjs';
+import { workMismatchWhy, divergeCopy } from './canon.mjs';
+import { workChain, workIdOf } from './units.mjs';
 
 export const IMPORT_TYPES = ['insert_time_point', 'update_time_point', 'create_unit', 'update_unit', 'create_entity', 'add_alias',
-  'log_episode', 'remember', 'supersede', 'correct', 'invalidate'];
+  'log_episode', 'remember', 'supersede', 'diverge', 'correct', 'invalidate'];
 const ALLOWED = new Set(IMPORT_TYPES);
 // 每種操作的定義欄位：[巢狀物件的鍵（null 是 data 本身）, 欄位]
 const DEF = { create_entity: [null, 'entityId'], create_unit: [null, 'unitId'], remember: [null, 'factId'], add_alias: [null, 'aliasId'],
-  log_episode: [null, 'episodeId'], supersede: ['fact', 'factId'], correct: ['fact', 'factId'] };
+  log_episode: [null, 'episodeId'], supersede: ['fact', 'factId'], diverge: ['fact', 'factId'], correct: ['fact', 'factId'] };
 const TEXT_KEYS = new Set(['name', 'summary', 'title', 'label', 'alias', 'body', 'predicate', 'objectText', 'reason', 'quote', 'locator', 'path', 'source']);
 const TOP_KEYS = new Set(['type', 'data', 'authorDecided']);
 const GEN_KEY = /Gen$|^fromNode$|^fromPlaced$/;
@@ -39,7 +39,7 @@ const NOT_OWN = '從 MCP 匯入只能取代、更正、失效同一份檔案裡�
   + '或由作者在本機用命令列 mycelium import 匯入';
 
 // 取代的作品跟舊事實不同時的指引（跟 store.mjs 的 WORK_ADVICE 同一句）
-const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實';
+const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實；diverge 會一次做完這兩步';
 // 可見範圍標籤的格式（同 apply.mjs、network.mjs）
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -84,8 +84,8 @@ export function parseStory(text) {
       }
       const [holderKey, defKey] = DEF[row.type] ?? [null, null];
       const holder = defKey == null ? null : holderKey == null ? d : isObj(d[holderKey]) ? d[holderKey] : null;
-      if (row.authorDecided && !(['remember', 'supersede', 'correct'].includes(row.type) && holder)) {
-        throw new LineError('authorDecided 只能標在會建立事實的行（remember，或帶 fact 的 supersede、correct）');
+      if (row.authorDecided && !(['remember', 'supersede', 'diverge', 'correct'].includes(row.type) && holder)) {
+        throw new LineError('authorDecided 只能標在會建立事實的行（remember，或帶 fact 的 supersede、diverge、correct）');
       }
       // 先換引用（同一行自己定義的代號還不算定義過），再處理定義
       const walk = (v, key, parentKey) => {
@@ -194,7 +194,8 @@ export function importStory(store, space, text, { label, author = false } = {}) 
         if (s.type === 'remember') {
           normalizeFact(d, story);
           if (story) d.canon ??= 'proposed';
-        } else if (s.type === 'supersede' || s.type === 'correct') {
+        } else if (s.type === 'supersede' || s.type === 'diverge' || s.type === 'correct') {
+          if (s.type === 'diverge' && !isObj(d.fact)) throw new LineError('diverge 要帶新事實（fact）');
           if (isObj(d.fact)) {
             normalizeFact(d.fact, true);
             if (story) d.fact.canon ??= 'proposed';
@@ -240,10 +241,10 @@ export function importStory(store, space, text, { label, author = false } = {}) 
     //    而且在重複判斷之後算（略過的那行的代號已經對到既有事實，不算新建）。第二輪 M1、M2。
     if (!author) {
       const madeFacts = new Set(kept.map((s) => (s.type === 'remember' ? s.data.factId
-        : (s.type === 'supersede' || s.type === 'correct') && isObj(s.data.fact) ? s.data.fact.factId : null)).filter(filled));
+        : (s.type === 'supersede' || s.type === 'diverge' || s.type === 'correct') && isObj(s.data.fact) ? s.data.fact.factId : null)).filter(filled));
       for (const s of kept) {
         const d = s.data;
-        const targets = s.type === 'invalidate' ? [d.factId] : s.type === 'supersede' || s.type === 'correct' ? [d.oldFactId]
+        const targets = s.type === 'invalidate' ? [d.factId] : s.type === 'supersede' || s.type === 'diverge' || s.type === 'correct' ? [d.oldFactId]
           : s.type === 'remember' && Array.isArray(d.supersedes) ? d.supersedes : [];
         if (targets.some((id) => !madeFacts.has(id))) errors.push({ line: s.line, message: NOT_OWN });
       }
@@ -302,7 +303,7 @@ export function importStory(store, space, text, { label, author = false } = {}) 
       for (const [code, id] of parsed.codes) msg = msg.split(id).join(code);
       throw lineErrors([{ line: s.line, message: s.line == null ? `自動補上的作品：${msg}` : msg }]);
     }
-    return { batchId, written: kept.filter((s) => s.line != null).length, skipped, pendingDecide };
+    return { batchId, written: kept.filter((s) => s.line != null && !s.extra).length, skipped, pendingDecide };
   });
 }
 
@@ -345,6 +346,36 @@ function fillGens(store, sp, subs, batchId) {
     if (aud.startsWith('person:') && old.audience.startsWith('person:')) throw new LineError(`不能用另一人的私下資訊改動這條事實：${old.id}（${old.audience}）`);
     throw new LineError(`不能用較私下的資訊改動較公開的事實：${old.id}（${old.audience}）`);
   };
+  // 新事實沒給的主詞、謂詞（withObject 時連客體）沿用舊事實，做跟 store.mjs 的 checkNotWider 同樣的變寬檢查。
+  const inherit = (f, old, withObject) => {
+    if (!isObj(f) || !old) return;
+    const inherited = f.subjectId == null || f.predicate == null || (withObject && f.object == null);
+    if (f.subjectId == null) {
+      f.subjectId = old.subject_id;
+      if (old.subject_kind != null && old.subject_kind !== 'entity') f.subjectKind = old.subject_kind;
+    }
+    f.predicate ??= old.predicate;
+    if (withObject && f.object == null && old.object_kind != null) {
+      f.object = old.object_kind === 'text' ? { kind: 'text', text: old.object_text } : { kind: old.object_kind, id: old.object_ref };
+    }
+    if (inherited && old.audience !== 'public' && f.audience !== old.audience) {
+      throw new LineError(`新事實的可見範圍（${f.audience}）比要改的事實 ${old.id} 寬：新事實沿用了它的主詞、謂詞或受詞，可見範圍要跟它相同`);
+    }
+  };
+  // diverge 行換成兩筆：續作範圍照抄的更正，加上從 at 起的取代（同 Store.diverge）。extra：不另算一行。
+  const expandDiverge = ({ data: d, line }) => {
+    const old = oldFact(d.oldFactId);
+    if (!old) throw new LineError(`找不到事實：${d.oldFactId}`);
+    const audience = d.fact.audience ?? 'public';
+    checkWidth(audience, old);
+    let copy;
+    try { copy = divergeCopy(db, old, d.work); } catch (e) { throw new LineError(e.message); }
+    const copyId = ulid();
+    return [
+      { type: 'correct', line, extra: true, data: { oldFactId: d.oldFactId, work: d.work, reason: d.reason ?? copy.reason, audience, fact: { factId: copyId, ...copy.fact } } },
+      { type: 'supersede', line, data: { oldFactId: copyId, at: d.at, fact: { ...d.fact, work: d.work } } },
+    ];
+  };
   const check = ({ type, data: d, basis }) => {
     if (type === 'remember') {
       checkEp(d);
@@ -360,7 +391,9 @@ function fillGens(store, sp, subs, batchId) {
         }
       }
     } else if (type === 'supersede') {
-      checkWidth(d.fact?.audience, oldFact(d.oldFactId)); // 第二輪補充：同 Store.supersede 的 checkWidth（作者入口也做）
+      const old = oldFact(d.oldFactId);
+      checkWidth(d.fact?.audience, old); // 第二輪補充：同 Store.supersede 的 checkWidth（作者入口也做）
+      inherit(d.fact, old, false); // 同 Store.supersede：沒給的主詞、謂詞沿用舊事實，客體不沿用
       checkEp(d.fact);
     } else if (type === 'invalidate') {
       checkWidth(basis ?? 'public', oldFact(d.factId)); // 同 Store.invalidate：沒給根據範圍就是 public
@@ -372,19 +405,8 @@ function fillGens(store, sp, subs, batchId) {
       }
       const f = d.fact;
       if (isObj(f) && old) {
-        const inherited = [...(f.subjectId == null ? ['subject'] : []), ...(f.predicate == null ? ['predicate'] : []), ...(f.object == null ? ['object'] : [])];
-        if (f.subjectId == null) {
-          f.subjectId = old.subject_id;
-          if (old.subject_kind != null && old.subject_kind !== 'entity') f.subjectKind = old.subject_kind;
-        }
-        f.predicate ??= old.predicate;
-        if (f.object == null && old.object_kind != null) {
-          f.object = old.object_kind === 'text' ? { kind: 'text', text: old.object_text } : { kind: old.object_kind, id: old.object_ref };
-        }
         f.audience ??= old.audience;
-        if (old.audience !== 'public' && f.audience !== old.audience && inherited.length) {
-          throw new LineError(`新事實的可見範圍（${f.audience}）比要改的事實 ${old.id} 寬：新事實沿用了它的主詞、謂詞或受詞，可見範圍要跟它相同`);
-        }
+        inherit(f, old, true);
       }
       checkEp(f);
     }
@@ -443,6 +465,12 @@ function fillGens(store, sp, subs, batchId) {
   try {
     for (let i = 0; i < subs.length; i++) {
       try {
+        if (story) {
+          try {
+            for (const o of [subs[i].data, subs[i].data.fact]) if (isObj(o) && o.work != null) o.work = workIdOf(db, space, o.work);
+          } catch (e) { throw new LineError(e.message); }
+        }
+        if (subs[i].type === 'diverge') subs.splice(i, 1, ...expandDiverge(subs[i]));
         check(subs[i]);
       } catch (e) {
         if (!(e instanceof LineError)) throw e;

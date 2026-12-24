@@ -84,6 +84,8 @@ function exercise() {
   call('supersede', 'st', f5, { ...base, at: 't1', objectText: '令牌', validTo: 't3', sourceEpisode: ep });
   const f6 = call('remember', 'st', { ...base, subject: { kind: 'unit', id: c1 }, predicate: '預計收於', object: { kind: 'time_point', id: 't2' }, validFrom: 't0' }).factId;
   call('supersede', 'st', f6, { ...base, at: 't2', object: { kind: 'time_point', id: 't3' } });
+  const f6b = call('remember', 'st', { ...base, subjectId: 丙, predicate: '住在', objectText: '山上', validFrom: 't0', work: w, sourceEpisode: ep }).factId;
+  call('diverge', 'st', f6b, { ...base, work: w2, at: 't2', objectText: '海邊', validTo: 't3' });
   // Task 8：等級、作品範圍、出處；更正（新事實主體是單位、客體是事實、明給開始與結束、帶作品；只撤回）
   const f7 = call('remember', 'st', { ...base, subjectId: 甲, predicate: '是', objectText: '工匠', validFrom: 't1', canon: 'source', work: w,
     sourceRef: REF }).factId;

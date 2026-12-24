@@ -214,7 +214,7 @@ test('emitBatch 的「第 i 筆」換算回原檔行號（含空行與註解行�
   const { s } = emptyStory();
   const text = ['# 開頭的註解', '', JSON.stringify({ type: 'create_entity', data: { entityId: '@甲', type: 'person', name: '甲' } }),
     '   ', '# 中間的註解',
-    JSON.stringify({ type: 'add_alias', data: { aliasId: '@a', entityId: '@甲', alias: '甲' } }), // 別名至少兩個字（emitBatch 試跑時擋下）
+    JSON.stringify({ type: 'add_alias', data: { aliasId: '@a', entityId: '@甲', alias: ' ' } }), // 別名不能是空的（emitBatch 試跑時擋下）
   ].join('\n');
   const m = msgOf(() => importStory(s, 's1', text));
   assert.match(m, /^第 6 行：/);

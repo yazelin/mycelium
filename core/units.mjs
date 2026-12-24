@@ -59,6 +59,7 @@
 //   - unit_clash 比的是目前的狀態：先到的建立之後被改過，再到一筆跟原始建立相同的重複建立會被擱置。
 //
 // 處理函式不讀系統時間、亂數、檔案系統；結果只由「依 (hlc, dev, id) 排序後的操作序列」決定。
+import { nameKey } from './names.mjs';
 import { createHash } from 'node:crypto';
 import { nul, holdOp, heldWrite, V2_TYPES, V3_FIELDS, TIME_REF_OPS } from './registry.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, timeRefProblem, reinsertWhy } from './timepoints.mjs';
@@ -177,6 +178,18 @@ export function workChain(db, workId) {
     cur = u.based_on;
   }
   return out;
+}
+
+// 作品的 id 或標題換成 id。標題用 nameKey 比對（忽略空白、全形半形、大小寫）；id 優先。
+// 找不到就原樣回傳，由呼叫端照原本的規則報錯；同名的作品不只一部時丟錯，不猜。
+export function workIdOf(db, space, work) {
+  if (typeof work !== 'string' || work === '') return work;
+  if (get(db, 'SELECT id FROM units WHERE id = ? AND space = ?', work, nul(space))) return work;
+  const key = nameKey(work);
+  const hits = key === '' ? [] : db.prepare("SELECT id, title FROM units WHERE space = ? AND kind = 'work' ORDER BY id").all(nul(space))
+    .filter((u) => nameKey(u.title) === key);
+  if (hits.length > 1) throw new Error(`有 ${hits.length} 部作品的標題都是「${work}」，請改給作品的 id：${hits.map((u) => u.id).join('、')}`);
+  return hits[0]?.id ?? work;
 }
 
 // 把 unitId 掛到 parent 底下會不會成環：從 parent 沿上層往上走，碰到 unitId 就是。

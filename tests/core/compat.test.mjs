@@ -11,6 +11,7 @@ import { rebuild } from '../../core/sync.mjs';
 import { snapshotStore, digest } from '../../scripts/compat-snapshot.mjs';
 import { buildOps, serialize, DROP_OP_ID } from './fixtures/v3/make.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { undoSingleCharRecall } from './helpers/v3-diff.mjs';
 
 process.env.GIT_AUTHOR_NAME = '測試';
 process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
@@ -49,6 +50,9 @@ test('格式 3 夾具：開啟、重開、整份重建，查詢結果與資料�
   const snap = want();
   const check = (s) => {
     const got = snapshotStore(s);
+    const { queries, changed } = undoSingleCharRecall(s, got.queries, snap.results);
+    assert.ok(changed > 0, '夾具裡要有單字名稱的人物');
+    got.queries = queries;
     assert.deepEqual(got.queries, snap.results);
     assert.deepEqual(got.tables, snap.tables);
     assert.equal(digest(got), digest({ queries: snap.results, tables: snap.tables }));
