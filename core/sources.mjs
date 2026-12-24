@@ -48,9 +48,11 @@ const lineOfLocator = (locator) => {
 };
 
 // 正規化後的檔案內容裡，長度 len、雜湊等於 hash 的每一處開頭位置
-function occurrences(cps, len, hash) {
+// only(i)：只試這些位置（省掉的位置不算雜湊）
+function occurrences(cps, len, hash, only = null) {
   const out = [];
   for (let i = 0; i + len <= cps.length; i++) {
+    if (only && !only(i)) continue;
     if (`sha256:${sha(join(cps, i, i + len))}` === hash) out.push(i);
   }
   return out;
@@ -66,7 +68,9 @@ export function makeSourceRef({ path: p, locator, fileText, quote, commit }) {
   const { cps, lines } = flatten(fileText ?? '');
   const len = [...q].length;
   const hash = `sha256:${sha(q)}`;
-  const hits = occurrences(cps, len, hash);
+  const chars = [...q];
+  // 手上有引用的原文，先比字，字都對才算雜湊
+  const hits = occurrences(cps, len, hash, (i) => chars.every((c, k) => cps[i + k] === c));
   if (!hits.length) throw new Error(`引用的文字不在 ${p} 裡`);
   // 同一段文字出現好幾次：前後文取行號那一處（沒有就取第一處）
   const want = lineOfLocator(locator);
@@ -99,8 +103,6 @@ export function locate(ref, readFile, listFiles) {
   const len = ref.quote_len;
   const want = lineOfLocator(ref.locator);
   const [preHalf, postHalf] = [ref.context_hash.slice(7, 39), ref.context_hash.slice(39)];
-  const files = [...new Set(listFiles())].sort();
-  const others = files.filter((f) => f !== ref.path);
   const load = (f) => {
     const text = readFile(f);
     return text == null ? null : flatten(text);
@@ -108,6 +110,8 @@ export function locate(ref, readFile, listFiles) {
   const own = load(ref.path);
   // 1. 原檔
   if (own) {
+    // 多半還在原本那一行：先只看那一行，在就不用掃整份檔案
+    if (want != null && occurrences(own.cps, len, ref.quote_hash, (i) => own.lines[i] === want).length) return { state: 'match', path: ref.path, line: want };
     const hits = occurrences(own.cps, len, ref.quote_hash);
     if (hits.length) {
       if (want != null) {
@@ -118,7 +122,8 @@ export function locate(ref, readFile, listFiles) {
       return same != null ? { state: 'match', path: ref.path, line: own.lines[same] } : { state: 'moved', path: ref.path, line: own.lines[hits[0]] };
     }
   }
-  // 2. 別的檔
+  // 2. 別的檔（原檔找不到才列：文件資料夾可能很大、在網路磁碟上）
+  const others = [...new Set(listFiles())].sort().filter((f) => f !== ref.path);
   const loaded = new Map(own ? [[ref.path, own]] : []);
   for (const f of others) {
     const t = load(f);
@@ -168,31 +173,43 @@ function mdFiles(root) {
 // 這個空間每條生效、帶出處位置、看得到的事實，回 [{ factId, state, path?, line? }]（依事實 id 排序）。
 // missing 的 path 是原本記的檔案（沒有行號），方便找。audiences 必填，可見範圍規則同 listRepairs（第二輪 C1、I1）。
 export function checkSources(store, space, { root, audiences } = {}) {
-  const files = docFiles(root);
-  return runChecks(files, store.sourceFacts(space, { audiences }), root);
+  checkRoot(root);
+  return runChecks(store.sourceFacts(space, { audiences }), root);
 }
 
 // 作者本機的全量檢查（命令列 check-sources 用）：不分可見範圍，列出每條生效、帶出處的事實。不接 MCP。
 export function checkSourcesAsAuthor(store, space, { root } = {}) {
-  const files = docFiles(root);
-  return runChecks(files, store.authorSourceFacts(space), root);
+  checkRoot(root);
+  return runChecks(store.authorSourceFacts(space), root);
 }
 
-function docFiles(root) {
+function checkRoot(root) {
   if (typeof root !== 'string' || root === '' || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new Error(`找不到文件資料夾（root）：${root}`);
-  return mdFiles(root);
 }
 
-function runChecks(files, facts, root) {
-  const set = new Set(files);
+// 這個檔會不會被 mdFiles 列出來（規則相同：.md 檔、不在 .git 與 node_modules 裡、路上沒有符號連結），不必走整個資料夾。
+function isDocFile(root, rel) {
+  const segs = rel.split('/');
+  if (!rel.endsWith('.md') || segs.some((s) => s === '.git' || s === 'node_modules')) return false;
+  let at = root;
+  return segs.every((s, i) => {
+    at = path.join(at, s);
+    const st = fs.lstatSync(at, { throwIfNoEntry: false });
+    return !!st && (i === segs.length - 1 ? st.isFile() : st.isDirectory());
+  });
+}
+
+function runChecks(facts, root) {
+  let files = null;
+  const listFiles = () => (files ??= mdFiles(root));
   const cache = new Map();
   const readFile = (p) => {
-    if (!set.has(p)) return null; // 只讀 root 底下列出來的檔
-    if (!cache.has(p)) cache.set(p, fs.readFileSync(path.join(root, ...p.split('/')), 'utf8'));
+    // 只讀 root 底下算文件的檔
+    if (!cache.has(p)) cache.set(p, isDocFile(root, p) ? fs.readFileSync(path.join(root, ...p.split('/')), 'utf8') : null);
     return cache.get(p);
   };
   return facts.map(({ id, sourceRef: ref }) => {
-    const at = locate(ref, readFile, () => files);
+    const at = locate(ref, readFile, listFiles);
     return { factId: id, ...at, ...(at.state === 'missing' ? { path: ref.path } : {}) };
   });
 }
