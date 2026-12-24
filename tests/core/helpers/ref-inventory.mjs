@@ -367,7 +367,7 @@ export const CONVERSIONS = [
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
-  invalidate: ['invalidate'], scene_brief: [], open_threads: [], who_knows: [], knowledge_of: [], casebook: [], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
+  invalidate: ['invalidate'], case_check: [], scene_brief: [], open_threads: [], who_knows: [], knowledge_of: [], casebook: [], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
   list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],
