@@ -168,7 +168,7 @@ const VIEW = {
     const total = r.proposed.length + r.relayed.length + r.conflicts.length + r.repairs.length;
     return h('div', { class: 'sheet' }, h('h1', {}, '待審'), !S.data.canDecide && h('p', { class: 'note' }, '這個頁面不是你從終端機開的，所以只能看和改，不能定案。要定案請在終端機執行 mycelium view。'),
       !total && h('p', { class: 'empty' }, '都審完了。AI 之後補的設定會出現在這裡。'),
-      r.conflicts.length > 0 && [h('h2', {}, '兩邊改得不一樣，要選一個'), r.conflicts.map((c) => h('div', { class: 'issue' }, h('p', {}, c.detail), h('div', { class: 'row' },
+      r.conflicts.length > 0 && [h('h2', {}, '兩邊改得不一樣，要選一個'), r.conflicts.map((c) => h('div', { class: 'clash' }, c.facts.length ? h('ul', {}, c.facts.map((x) => factRow(x.fact, { who: true, actions: false, note: x.role }))) : null, h('details', {}, h('summary', {}, '系統紀錄的原因'), h('p', { class: 'empty' }, c.detail)), h('div', { class: 'row' },
         [['keep_first', '保留先寫的'], ['take_second', '改用後寫的']].map(([choice, text]) => h('button', { class: 'act', disabled: !S.data.canDecide, onclick: async () => { try { await write('resolve', { id: c.id, choice }, '已決定'); } catch (x) { toast(x.message); } } }, text)))))],
       r.proposed.length > 0 && [h('h2', {}, 'AI 補的，你還沒看', h('small', {}, `${r.proposed.length} 條`)), list(r.proposed, { who: true })],
       r.relayed.length > 0 && [h('h2', {}, 'AI 說你在對話裡定案的', h('small', {}, '不對就重開')), list(r.relayed, { who: true })],

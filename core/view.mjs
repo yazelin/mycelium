@@ -174,7 +174,13 @@ const READ = {
   },
 };
 function conflicts(st, c) {
-  return st.listConflicts(c.sp.id, { status: 'pending', audiences: c.opts.audiences }).map((x) => ({ id: x.conflictId, kind: x.kind, detail: x.detail }));
+  return st.listConflicts(c.sp.id, { status: 'pending', audiences: c.opts.audiences }).map((x) => {
+    // held_by 是這筆衝突的是「後寫的」；跟它撞到的那筆操作（against）建立的是「先寫的」；其餘是兩邊都想改的那條
+    const facts = x.facts.map((id) => get(st, 'SELECT * FROM facts WHERE id = ?', id)).filter(Boolean);
+    const first = new Set([x.against, ...all(st, 'SELECT id FROM facts WHERE created_op = ?', x.against ?? '').map((r) => r.id), ...facts.map((f) => f.superseded_by)].filter(Boolean));
+    return { id: x.conflictId, kind: x.kind, detail: x.detail, facts: facts.map((f) => ({
+      role: f.held_by ? '後寫的' : first.has(f.id) ? '先寫的' : '原本', fact: factView(st, c, f) })) };
+  });
 }
 function waiting(st, c) {
   const r = st.listReview(c.sp.id, { audiences: c.opts.audiences });

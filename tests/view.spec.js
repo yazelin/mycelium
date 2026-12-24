@@ -141,3 +141,51 @@ test('手機寬度不會左右捲，時間改成下拉選單', async ({ page }) 
   await expect(page.locator('.fact').first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
 });
+
+test('重開後可以再改；整條拿掉可以復原', async ({ page, app }) => {
+  await tab(page, '人物與事物').click();
+  await page.locator('.cast').getByRole('button', { name: /甲某/ }).click();
+  await row(page, '帳房').getByRole('button', { name: '定案' }).click();
+  await expect(row(page, '帳房').getByRole('button', { name: '改' })).toHaveCount(0);
+  await row(page, '帳房').getByRole('button', { name: '重開' }).click();
+  await expect(row(page, '帳房').getByRole('button', { name: '改' })).toBeVisible();
+  const { makeSourceRef } = await import('../core/sources.mjs');
+  // 原文就有的（source）沒有退回鈕，要從「改」裡面整條拿掉
+  app.s.remember('demo', { subjectId: app.id('甲某'), predicate: '籍貫', objectText: '城東', validFrom: 't1', audience: 'public', author: 'AI', canon: 'source', sourceRef: makeSourceRef({ path: 'a.md', locator: 'L1', fileText: '甲某是城東人。\n', quote: '甲某是城東人。', commit: 'a'.repeat(40) }) });
+  await expect(row(page, '城東')).toBeVisible({ timeout: 9000 });
+  await expect(row(page, '城東').getByRole('button', { name: '退回' })).toHaveCount(0);
+  await row(page, '城東').getByRole('button', { name: '改' }).click();
+  await page.getByRole('button', { name: '整條拿掉' }).click();
+  await expect(row(page, '城東')).toHaveCount(0);
+  await page.locator('#toast').getByRole('button', { name: '復原' }).click();
+  await expect(row(page, '城東')).toBeVisible();
+});
+
+for (const [button, kept] of [['保留先寫的', '兩把鑰匙'], ['改用後寫的', '一支蠟燭']]) {
+  test(`兩台電腦改得不一樣：${button}`, async ({ page, app }) => {
+    const { openStore } = await import('../core/store.mjs');
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const [ops, other] = [path.join(app.root, 'ops'), path.join(app.root, 'other')];
+    const copy = (from, to) => { fs.mkdirSync(to, { recursive: true }); for (const f of fs.readdirSync(from)) if (f.endsWith('.jsonl') && !fs.existsSync(path.join(to, f))) fs.copyFileSync(path.join(from, f), path.join(to, f)); };
+    copy(ops, other);
+    const b = openStore({ dbPath: path.join(app.root, 'other.db'), opsDir: other, autoCommit: false });
+    const old = app.s.db.prepare("SELECT id FROM facts WHERE predicate = '帶著' AND object_text = '銅鑰匙'").get().id;
+    app.s.supersede('demo', old, { at: 't3', objectText: '兩把鑰匙', audience: 'public' });
+    await page.waitForTimeout(20);
+    b.supersede('demo', old, { at: 't3', objectText: '一支蠟燭', audience: 'public' });
+    b.close();
+    copy(other, ops);
+    // 下一次寫入會把另一台的紀錄讀進來
+    app.s.remember('demo', { subjectId: app.id('乙某'), predicate: '害怕', objectText: '打雷', validFrom: 't1', audience: 'public', author: 'AI' });
+    await tab(page, '待審').click();
+    await expect(page.getByRole('heading', { name: '兩邊改得不一樣，要選一個' })).toBeVisible({ timeout: 9000 });
+    for (const [text, role] of [['銅鑰匙', '原本'], ['兩把鑰匙', '先寫的'], ['一支蠟燭', '後寫的']]) await expect(page.locator('.clash .fact', { hasText: text })).toContainText(role);
+    await page.screenshot({ path: test.info().outputPath('clash.png') });
+    await page.getByRole('button', { name: button }).click();
+    await expect(page.locator('#toast')).toContainText('已決定');
+    await expect(page.getByRole('heading', { name: '兩邊改得不一樣，要選一個' })).toHaveCount(0);
+    const carrying = app.facts('甲某', 't3').filter((x) => x.startsWith('帶著')).map((x) => x.split(':')[1]);
+    expect(carrying).toEqual([kept]);
+  });
+}
