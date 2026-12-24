@@ -10,6 +10,7 @@ import { checkAudience } from './apply.mjs';
 import { framed, isBelief } from './beliefs.mjs';
 import { whoKnows, knowledgeOf, casebook } from './casebook.mjs';
 import { sceneBrief, openThreads } from './brief.mjs';
+import { caseCheck } from './casecheck.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
 export { REF_KINDS };
@@ -968,6 +969,7 @@ export function attachQueries(store) {
   store._warnedChapters ??= new Set();
   store.sceneBrief = (space, opts) => sceneBrief(memoized(store), space, opts);
   store.openThreads = (space, opts) => openThreads(memoized(store), space, opts);
+  store.caseCheck = (space, opts) => caseCheck(memoized(store), space, opts);
   store.whoKnows = (space, opts) => whoKnows(memoized(store), space, opts);
   store.knowledgeOf = (space, opts) => knowledgeOf(memoized(store), space, opts);
   store.casebook = (space, opts) => casebook(memoized(store), space, opts);

@@ -330,6 +330,14 @@ export const TOOLS = [
     run: (st, a) => st.sceneBrief(a.space, a),
   },
   {
+    name: 'case_check',
+    description: '小說空間：把一部作品記下的事對一遍，抓說不通的地方。人物：同時在兩地、死後還有行動、說出自己不知道的事、還沒發生就知道。因果：繞成一圈。'
+      + '讀者：真相揭曉前沒看過線索、線索給了卻沒揭曉、錯誤說法一直沒澄清、證據沒給讀者看過。'
+      + `死亡記成人物「死於」（給 validFrom）；線索記成「支持」「反駁」；讀者看到什麼記成敘事單位「揭露」。沒記的不猜。${AUD_READ}`,
+    inputSchema: obj({ space, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),
+    run: (st, a) => st.caseCheck(a.space, a),
+  },
+  {
     name: 'open_threads',
     description: '小說空間：寫到某一場時還沒收的伏筆，逾期的在前。記法：伏筆是 type 為 thread 的實體，用 remember 記「埋於」「收於」（object 是敘事單位）、'
       + `「預計收於」（敘事單位或時間點）、「棄用」（原因）；改預計就 supersede 或 correct 那一條。${AUD_READ}`,

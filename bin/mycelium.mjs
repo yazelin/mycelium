@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide、review、import、precheck。
+// 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide、review、import、precheck、case-check。
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -33,6 +33,7 @@ const USAGE = `用法：mycelium <指令> [選項]
                                                                           失敗把逐行錯誤（第 n 行：…）寫到標準錯誤，狀態碼 1
   precheck --space <id> --unit <那一場的 id 或標題> [--at <時間點>] [--present 甲,乙] [--topic 令牌,客棧] [--max 4000]
                                                                           動筆前檢查（不分可見範圍，作者本機用）；檢查不完整時狀態碼 1
+  case-check --space <id> [--work <作品 id 或標題>]                       案情檢查：抓彼此說不通的事實（不分可見範圍，作者本機用）；有抓到時狀態碼 1
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -45,14 +46,14 @@ function usageExit() {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review', 'import', 'precheck'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review', 'import', 'precheck', 'case-check'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
       chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' }, blocked: { type: 'string' }, file: { type: 'string' },
-      unit: { type: 'string' }, at: { type: 'string' }, present: { type: 'string' }, topic: { type: 'string' }, max: { type: 'string' },
+      work: { type: 'string' }, unit: { type: 'string' }, at: { type: 'string' }, present: { type: 'string' }, topic: { type: 'string' }, max: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -152,12 +153,18 @@ async function main() {
       }
       process.stdout.write(`已匯入 ${r.written} 筆，略過 ${r.skipped} 筆，待定案 ${r.pendingDecide.length} 筆\n`
         + r.pendingDecide.map((f) => `待定案：${f}\n`).join(''));
-    } else if (cmd === 'precheck') {
+    } else if (cmd === 'precheck' || cmd === 'case-check') {
       const id = need('space', '--space');
-      const unitId = need('unit', '--unit');
+      const unitId = cmd === 'precheck' ? need('unit', '--unit') : null;
       // 作者本機：帶上這個空間出現過的全部可見範圍
       const audiences = [...new Set(['public', ...['facts', 'episodes', 'aliases'].flatMap((t) => store.db.prepare(`SELECT DISTINCT audience AS a FROM ${t} WHERE space = ?`).all(id)
         .map((r) => r.a)).filter(Boolean)])];
+      if (cmd === 'case-check') {
+        const r = store.caseCheck(id, { audiences, ...(values.work ? { work: values.work } : {}) });
+        process.stdout.write(`${r.text}\n`);
+        if (r.issues.length) process.exitCode = 1;
+        return;
+      }
       const r = store.sceneBrief(id, { unitId, audiences, ...(values.at ? { at: values.at } : {}), present: splitChapters(values.present ?? ''), topics: splitChapters(values.topic ?? ''),
         ...(values.max ? { maxChars: Number(values.max) } : {}) });
       process.stdout.write(`${r.text}\n`);
