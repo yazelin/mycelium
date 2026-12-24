@@ -9,7 +9,6 @@
 //   update_route { routeId, routeGen, field: 'name' | 'condition', value }：逐欄位較晚者勝。
 //   remember、supersede、invalidate、create_unit 可以帶 route＋routeGen。更正的新事實沿用舊事實的路線。
 // 分岔點與上層路線建立後不能改（建錯了就另建一條）。
-import { DatabaseSync } from 'node:sqlite';
 import { nul, opVersion, V6_WHEN, HELD_TARGET, TIME_REF_OPS, holdOp, heldWrite } from './registry.mjs';
 import { rankFor, cmpAt, timeKey } from './events.mjs';
 import { REF_COUNTERS, ORDER_CHECKS, LIST_CHECKS } from './timepoints.mjs';
@@ -325,7 +324,8 @@ export function routeViews(db) {
       if (v) { views.delete(k); views.set(k, v); return v.ro; }
       const file = all(db, 'PRAGMA database_list').find((r) => r.name === 'main')?.file;
       if (!file) throw new Error('查路線要用檔案形式的資料庫');
-      const ro = new DatabaseSync(file, { readOnly: true });
+      // 用現有連線的類別：直接 import node:sqlite 會印實驗警告，從 sqlite.mjs 匯入會循環
+      const ro = new db.constructor(file, { readOnly: true });
       try {
         ro.exec('PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY');
         // 讀 data_version 要在投影之前：投影途中有人寫，下次就會重做
