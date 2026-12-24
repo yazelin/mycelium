@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // 菌絲體命令列：init、chapters、mcp、export、sync、rebuild、check-sources、decide、review、import、precheck、case-check。
+import { spawn } from 'node:child_process';
+import { startView } from '../core/view.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -34,6 +36,7 @@ const USAGE = `用法：mycelium <指令> [選項]
   precheck --space <id> --unit <那一場的 id 或標題> [--at <時間點>] [--present 甲,乙] [--topic 令牌,客棧] [--max 4000]
                                                                           動筆前檢查（不分可見範圍，作者本機用）；檢查不完整時狀態碼 1
   case-check --space <id> [--work <作品 id 或標題>] [--route <路線>]                       案情檢查：抓彼此說不通的事實（不分可見範圍，作者本機用）；有抓到時狀態碼 1
+  view [--port 4870] [--no-open]                                          在瀏覽器審閱與修改（只開在這台電腦）；作者自己從終端機開才能定案
 共用選項：--db <路徑>（預設 ~/.mycelium/mycelium.db）、--ops <目錄>（預設 ~/.mycelium/ops）、--allow-public（sync 預設只推 private repo；要推公開 repo 才加）`;
 
 // 章節清單用半形或全形逗號分隔，前後空白去掉、空項略過。
@@ -44,16 +47,22 @@ function usageExit() {
   process.exit(1);
 }
 
+// 用系統預設的瀏覽器開；開不起來不算錯，網址已經印出來了
+function openBrowser(url) {
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]];
+  try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); } catch { /* 沒有桌面環境 */ }
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review', 'import', 'precheck', 'case-check'].includes(cmd)) usageExit();
+  if (!['init', 'chapters', 'mcp', 'export', 'sync', 'rebuild', 'check-sources', 'decide', 'review', 'import', 'precheck', 'case-check', 'view'].includes(cmd)) usageExit();
   let values;
   try {
     ({ values } = parseArgs({ args: rest, options: {
       db: { type: 'string' }, ops: { type: 'string' }, 'require-private': { type: 'boolean' }, 'allow-public': { type: 'boolean' },
       space: { type: 'string' }, name: { type: 'string' }, kind: { type: 'string' }, axis: { type: 'string' },
       chapters: { type: 'string' }, root: { type: 'string' }, fact: { type: 'string' }, blocked: { type: 'string' }, file: { type: 'string' },
-      work: { type: 'string' }, route: { type: 'string' }, unit: { type: 'string' }, at: { type: 'string' }, present: { type: 'string' }, topic: { type: 'string' }, max: { type: 'string' },
+      port: { type: 'string' }, 'no-open': { type: 'boolean' }, work: { type: 'string' }, route: { type: 'string' }, unit: { type: 'string' }, at: { type: 'string' }, present: { type: 'string' }, topic: { type: 'string' }, max: { type: 'string' },
     } }));
   } catch (e) {
     process.stderr.write(`參數錯誤：${e.message}\n`);
@@ -169,6 +178,15 @@ async function main() {
         ...(values.max ? { maxChars: Number(values.max) } : {}) });
       process.stdout.write(`${r.text}\n`);
       if (!r.complete) process.exitCode = 1;
+    } else if (cmd === 'view') {
+      const port = values.port == null ? 4870 : Number(values.port);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) { process.stderr.write('--port 要是 0 到 65535 的整數\n'); process.exitCode = 1; return; }
+      const canDecide = !!(process.stdin.isTTY && process.stdout.isTTY);
+      const v = await startView(store, { port, canDecide });
+      process.stdout.write(`已開啟：${v.url}\n${canDecide ? '' : '不是從互動式終端機開的，所以不能定案或退回（可以看、可以改）。\n'}按 Ctrl+C 結束。\n`);
+      if (!values['no-open']) openBrowser(v.url);
+      await new Promise((r) => { process.once('SIGINT', r); process.once('SIGTERM', r); });
+      await v.close();
     } else if (cmd === 'mcp') {
       await runMcp(store);
     }

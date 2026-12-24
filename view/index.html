@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mycelium</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="where">
+    <select id="space" aria-label="空間"></select>
+    <select id="work" aria-label="作品"></select>
+    <select id="route" aria-label="路線"></select>
+  </div>
+  <nav id="tabs" aria-label="檢視"></nav>
+  <form id="find" role="search"><input id="q" type="search" placeholder="找人、物、設定裡的字" aria-label="搜尋" autocomplete="off"></form>
+</header>
+<div class="body">
+  <aside id="spine" aria-label="故事時間"></aside>
+  <main id="main" tabindex="-1"></main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<noscript>這個頁面需要開啟 JavaScript。</noscript>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
