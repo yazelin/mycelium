@@ -24,6 +24,7 @@ import { opVersion } from './registry.mjs';
 import { keyBetween, isOrdKey } from './ordkey.mjs';
 import { workMismatchWhy, divergeCopy } from './canon.mjs';
 import { workChain, workIdOf } from './units.mjs';
+import { inheritStance, isBelief, BELIEF_WORD } from './beliefs.mjs';
 
 export const IMPORT_TYPES = ['insert_time_point', 'update_time_point', 'create_unit', 'update_unit', 'create_entity', 'add_alias',
   'log_episode', 'remember', 'supersede', 'diverge', 'correct', 'invalidate'];
@@ -193,6 +194,7 @@ export function importStory(store, space, text, { label, author = false } = {}) 
         const d = s.data;
         if (s.type === 'remember') {
           normalizeFact(d, story);
+          if (isBelief(d.stance)) d.predicate ??= BELIEF_WORD[d.stance];
           if (story) d.canon ??= 'proposed';
         } else if (s.type === 'supersede' || s.type === 'diverge' || s.type === 'correct') {
           if (s.type === 'diverge' && !isObj(d.fact)) throw new LineError('diverge 要帶新事實（fact）');
@@ -330,6 +332,7 @@ function fillGens(store, sp, subs, batchId) {
   const factGens = (f) => {
     set(f, 'subjectGen', gen(f.subjectKind ?? 'entity', f.subjectId));
     if (isObj(f.object) && f.object.kind !== 'text') set(f, 'objectGen', gen(f.object.kind, f.object.id));
+    if (filled(f.contradicts)) set(f, 'contradictsGen', gen('fact', f.contradicts));
     set(f, 'validFromGen', tp(f.validFrom));
     set(f, 'validToGen', tp(f.validTo));
     set(f, 'sourceEpisodeGen', gen('episode', f.sourceEpisode));
@@ -354,7 +357,7 @@ function fillGens(store, sp, subs, batchId) {
       f.subjectId = old.subject_id;
       if (old.subject_kind != null && old.subject_kind !== 'entity') f.subjectKind = old.subject_kind;
     }
-    f.predicate ??= old.predicate;
+    f.predicate ??= inheritStance({ stance: f.stance }, old).predicate ?? old.predicate;
     if (withObject && f.object == null && old.object_kind != null) {
       f.object = old.object_kind === 'text' ? { kind: 'text', text: old.object_text } : { kind: old.object_kind, id: old.object_ref };
     }

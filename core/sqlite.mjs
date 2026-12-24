@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS facts(
   subject_kind TEXT DEFAULT 'entity', object_kind TEXT, object_ref TEXT, created_op TEXT, created_sig TEXT,
   status TEXT DEFAULT 'active', route TEXT, own_valid_to TEXT, held_by TEXT, created_v INTEGER,
   canon TEXT, work TEXT, corrected_by TEXT, source_ref_json TEXT, doc_state TEXT,
-  decision_json TEXT, decision_op TEXT, prior_canon TEXT, relayed INTEGER DEFAULT 0);
+  decision_json TEXT, decision_op TEXT, prior_canon TEXT, relayed INTEGER DEFAULT 0,
+  stance TEXT DEFAULT 'fact', content_only INTEGER DEFAULT 0, contradicts TEXT);
 -- 事實的失效、取代、更正（Task 7b，設計 5.8）：一筆一列，facts.valid_to、superseded_by 是由這張表算出的主線快取。
 -- status：active 生效、ignored 照舊程式的語意沒有效果、held 被擱置。src：寫這筆事件的操作是 'v1'（舊格式）或 'v2'（版本 2 以上）。見 events.mjs。
 CREATE TABLE IF NOT EXISTS fact_events(
@@ -118,6 +119,7 @@ CREATE INDEX IF NOT EXISTS entities_space ON entities(space);
 CREATE INDEX IF NOT EXISTS facts_space_pred ON facts(space, predicate);
 CREATE INDEX IF NOT EXISTS facts_subject ON facts(subject_id);
 CREATE INDEX IF NOT EXISTS facts_object ON facts(object_kind, object_ref);
+CREATE INDEX IF NOT EXISTS facts_stance ON facts(stance) WHERE stance <> 'fact';
 CREATE INDEX IF NOT EXISTS facts_object_fact ON facts(object_fact);
 CREATE INDEX IF NOT EXISTS fact_events_fact ON fact_events(fact_id);
 CREATE INDEX IF NOT EXISTS fact_events_route_at ON fact_events(space, route, at);
@@ -201,7 +203,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 //     （確認用目前的點）；以前被清單保守登記的誤報點擋住、決議不生效。
 // 28：最終審查 I1：內容指紋（created_sig）改取操作檔保存的 JSON 形狀；舊庫寫入端留下的指紋（值為 undefined 的鍵算成 null）要照新規則重建。
 // 29：新增不主動提的標記，從 set_no_proactive 操作重建。
-export const REPLAY_REV = 29;
+// 30：說詞與信念（stance、content_only、contradicts）。
+export const REPLAY_REV = 30;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();

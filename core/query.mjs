@@ -7,6 +7,8 @@ import { cmpTime, activeAt, rankOf } from './time.mjs';
 import { REF_KINDS } from './refs.mjs';
 import { toUnit, workOf, workChain, workIdOf } from './units.mjs';
 import { checkAudience } from './apply.mjs';
+import { framed, isBelief } from './beliefs.mjs';
+import { whoKnows, knowledgeOf, casebook } from './casebook.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
 export { REF_KINDS };
@@ -14,7 +16,7 @@ export { REF_KINDS };
 const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const all = (store, sql, ...p) => store.db.prepare(sql).all(...p);
 
-function spaceRow(store, space) {
+export function spaceRow(store, space) {
   const row = get(store, 'SELECT * FROM spaces WHERE id = ?', space);
   if (!row) throw new Error(`找不到空間：${space}`);
   if (typeof row.chapters_json === 'string') row.chapters = JSON.parse(row.chapters_json);
@@ -24,7 +26,7 @@ function spaceRow(store, space) {
 
 // 可見範圍標籤一律字串完全相同才算數：person: 的對象不經 resolve，
 // 合併後原帳號的私下紀錄不會擴散給合併後的整個人物。
-function visibility(store, audiences, who) {
+export function visibility(store, audiences, who) {
   if (!Array.isArray(audiences) || audiences.length === 0) {
     throw new Error(`${who} 要指定能看哪些可見範圍`);
   }
@@ -62,14 +64,14 @@ const live = (f) => f != null && (f.status == null || f.status === 'active');
 //   已被更正：corrected_by 非空（不分作品的生效更正），或給了 W 而有 work 在 chain 裡的生效更正，不回傳。
 //   第三輪：給了 W 時，更正的新事實若被鏈上範圍較具體的另一筆更正蓋過（最具體範圍勝出），也不回傳。
 // work 可以給作品的 id 或標題（units.mjs 的 workIdOf）。沒給 work 不做作品過濾。範圍掛在 isVisible 函式上（isVisible.scope），跟可見範圍一起傳到每一道濾網。
-function scopeOf(store, space, work) {
+export function scopeOf(store, space, work) {
   if (work == null) return { chain: null };
   const id = workIdOf(store.db, space, work);
   const u = typeof id === 'string' ? get(store, 'SELECT kind FROM units WHERE id = ? AND space = ?', id, space) : null;
   if (!u || u.kind !== 'work') throw new Error(`作品範圍（work）要是這個空間的作品：${JSON.stringify(work)}`);
   return { chain: new Set(workChain(store.db, id)) };
 }
-function scoped(isVisible, sc) {
+export function scoped(isVisible, sc) {
   isVisible.scope = sc;
   return isVisible;
 }
@@ -163,11 +165,11 @@ export function correctionOverride(db, oldFactId, scopeWork, newWork) {
   return { by: cur, path };
 }
 // 這條事實本身能不能出現在查詢結果：生效、看得到、在作品範圍內、沒被更正
-function shown(store, f, isVisible) {
-  return live(f) && isVisible(f, 'fact') && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
+export function shown(store, f, isVisible) {
+  return !framed(f) && live(f) && isVisible(f, 'fact') && !outOfScope(f, isVisible.scope) && !corrected(store.db, f, isVisible.scope);
 }
 // 第三輪 C2：輸出裡指向別條事實的欄位，目標要整筆看得到才帶 id：生效、可見範圍、客體引用鏈逐層看得到（同 renderObject）。
-function wholeSeen(store, g, isVisible) {
+export function wholeSeen(store, g, isVisible) {
   return live(g) && isVisible(g, 'fact') && (!g.object_fact || renderObject(store, g, isVisible).ok);
 }
 // 待審閱的標記只追三層客體鏈（計畫 Task 8「7b 之後的更新」第 6 點）
@@ -177,7 +179,7 @@ const REVIEW_DEPTH = 3;
 const entitySubject = (f) => f.subject_kind == null || f.subject_kind === 'entity';
 
 // 主體的顯示名稱：實體用（合併後的）名稱，其他種類到登記表取（敘事單位是標題）。
-function subjectLabel(store, f) {
+export function subjectLabel(store, f) {
   if (entitySubject(f)) return get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.subject_id))?.name ?? f.subject_id;
   return REF_KINDS[f.subject_kind]?.label(store.db, f.subject_id, f.space) ?? f.subject_id;
 }
@@ -186,7 +188,7 @@ function subjectLabel(store, f) {
 // （敘事單位是標題、時間點是 label）。前兩個分支看舊欄位（實體、事實仍會回填），其餘依 object_kind 查登記表。
 // Task 8：被引用的事實在作品範圍外，跟看不到一樣整條不呈現；被引用的事實已被更正，照樣呈現（用更正前的句子），
 // 回 needsReview: true（三層客體鏈之內）。
-function renderObject(store, f, isVisible, depth = 1) {
+export function renderObject(store, f, isVisible, depth = 1) {
   if (f.object_entity) {
     const e = get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(f.object_entity));
     return { ok: true, text: e?.name ?? f.object_entity };
@@ -216,6 +218,10 @@ export function objectChainSeen(store, f, audiences, sc = { chain: null }) {
 // 輸出前把指向看不到的紀錄的欄位清成 null（只改輸出的副本，不動資料庫）。
 function cleanFact(store, f, isVisible) {
   const out = { ...f };
+  // 說詞與信念的欄位只在用到時才出現，一般事實的輸出跟以前相同
+  if (out.stance === 'fact') delete out.stance;
+  if (!out.content_only) delete out.content_only;
+  if (out.contradicts == null || !wholeSeen(store, get(store, 'SELECT * FROM facts WHERE id = ?', out.contradicts) ?? {}, isVisible)) delete out.contradicts;
   if (out.superseded_by) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.superseded_by);
     if (!g || !shown(store, g, isVisible) || !wholeSeen(store, g, isVisible)) out.superseded_by = null;
@@ -238,7 +244,7 @@ function cleanFact(store, f, isVisible) {
 
 // 取出某空間所有可見的事實（並丟掉內容引用了不可見事實的那些）。
 // subjects：只要這些實體當主體的事實（走主體索引，不掃整個空間）。
-function visibleFacts(store, space, isVisible, subjects) {
+export function visibleFacts(store, space, isVisible, subjects) {
   const sp = spaceRow(store, space);
   const rows = subjects
     ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_kind = 'entity'
@@ -400,7 +406,14 @@ export function search(store, space, query, { audiences, limit = 20, work } = {}
       if (e) push({ kind: 'entity', id: e.id, entityId: e.id, name: e.name, text: r.text });
     } else if (r.kind === 'fact') {
       const f = get(store, 'SELECT * FROM facts WHERE id = ?', r.ref_id);
-      if (f && shown(store, f, isVisible) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
+      // 命中未證實的說法或別人心裡的內容：改回引用它的那些紀錄（某人以為、某人說），原句不單獨出現
+      if (f && framed(f)) {
+        for (const c of carriers(store, f)) {
+          const o = shown(store, c, isVisible) ? renderObject(store, c, isVisible) : { ok: false };
+          if (o.ok) push({ kind: 'fact', id: c.id, entityId: entitySubject(c) ? store.resolve(c.subject_id) : null,
+            text: `${subjectLabel(store, c)}${c.predicate}${o.text}`, fact: cleanFact(store, c, isVisible) });
+        }
+      } else if (f && shown(store, f, isVisible) && (!f.object_fact || renderObject(store, f, isVisible).ok)) {
         push({ kind: 'fact', id: f.id, entityId: entitySubject(f) ? store.resolve(f.subject_id) : null, text: r.text, fact: cleanFact(store, f, isVisible) });
       }
     } else if (r.kind === 'episode') {
@@ -409,6 +422,34 @@ export function search(store, space, query, { audiences, limit = 20, work } = {}
     }
   }
   return hits;
+}
+
+// 引用這條紀錄的紀錄，一路往外找到不是 framed 的為止（最多跟信念的層數一樣深，再加一層說詞或證據）。
+export function carriers(store, f) {
+  const out = [];
+  let layer = [f.id];
+  for (let i = 0; i < 5 && layer.length; i++) {
+    const next = [];
+    for (const id of layer) {
+      for (const c of all(store, 'SELECT * FROM facts WHERE object_fact = ? ORDER BY id', id)) (framed(c) ? next : out).push(framed(c) ? c.id : c);
+    }
+    layer = next;
+  }
+  return out;
+}
+
+// 引用別條紀錄的那一句要加的註記：只看查詢當下，不提之後才發生的事。
+export function quoteNote(store, sp, f, isVisible, at) {
+  if (!f.object_fact) return '';
+  const g = get(store, 'SELECT * FROM facts WHERE id = ?', f.object_fact);
+  if (!g) return '';
+  if (g.stance === 'claim' && g.contradicts) {
+    const x = get(store, 'SELECT * FROM facts WHERE id = ?', g.contradicts);
+    const begun = x && (at == null || !x.valid_from || cmpTime(sp, x.valid_from, at) <= 0);
+    return begun && wholeSeen(store, x, isVisible) ? '（與設定不符）' : '';
+  }
+  if (!isBelief(f.stance) || framed(g) || !g.valid_to) return '';
+  return at == null || cmpTime(sp, g.valid_to, at) <= 0 ? '（此事在這個時間點已經結束）' : '';
 }
 
 // 以 nameKey 掃文字，找出所有（長度 ≥2 的）別名與正式名稱命中的實體。
@@ -435,13 +476,13 @@ function scanNames(store, space, textKey, exactKeys, isVisible) {
 }
 
 // 摘要裡的故事時間：時間點有另取的標籤就寫「標籤［id］」（id 留著，之後查詢的 at 要用）；日期、沒取標籤的照舊只寫原值。
-function timeText(store, sp, t) {
+export function timeText(store, sp, t) {
   if (sp.time_axis !== 'chapter') return t;
   const label = get(store, 'SELECT label FROM time_points WHERE space = ? AND id = ? AND vacated = 0', sp.id, t)?.label;
   return label == null || label === '' || label === t ? t : `${label}［${t}］`;
 }
 
-function recallText(store, sp, entities, facts, episodes, isVisible, maxChars) {
+function recallText(store, sp, entities, facts, episodes, isVisible, maxChars, at) {
   const lines = [];
   const byId = new Map(entities.map((e) => [e.id, e]));
   const bySubject = new Map();
@@ -459,7 +500,7 @@ function recallText(store, sp, entities, facts, episodes, isVisible, maxChars) {
       const since = f.valid_from ? `（自 ${timeText(store, sp, f.valid_from)}）` : '';
       // 第四輪 M-c：帶作品的事實標作品名（不帶 work 查詢時會列出各作品的說法，讀的人要分得出來）
       const wt = f.work == null || f.work === '' ? null : (get(store, 'SELECT title FROM units WHERE id = ?', f.work)?.title ?? f.work);
-      lines.push(`- ${f.predicate}：${o.text}${since}${wt != null ? `（${wt}）` : ''}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
+      lines.push(`- ${f.predicate}：${o.text}${quoteNote(store, sp, f, isVisible, at)}${since}${wt != null ? `（${wt}）` : ''}${o.needsReview ? '（引用的設定已被更正，待審閱）' : ''}`);
     }
   }
   if (episodes.length) {
@@ -668,7 +709,7 @@ export function recall(store, space, {
   }
   for (const f of facts) if (marks.get('fact').has(f.id)) f.noProactive = true;
   for (const ep of episodes) if (markedEpisodes.has(ep.id)) ep.noProactive = true;
-  return { entities, facts, episodes, text: recallText(store, sp, entities, facts, episodes, isVisible, maxChars) };
+  return { entities, facts, episodes, text: recallText(store, sp, entities, facts, episodes, isVisible, maxChars, at) };
 }
 
 // 單一敘事單位：它的欄位、在場者（附名稱）、掛在它上面的事實（主體或客體是這個單位；例：揭露、埋於、收於）。
@@ -900,6 +941,9 @@ export function authorBlockers(store, space, factId) {
 
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
+  store.whoKnows = (space, opts) => whoKnows(memoized(store), space, opts);
+  store.knowledgeOf = (space, opts) => knowledgeOf(memoized(store), space, opts);
+  store.casebook = (space, opts) => casebook(memoized(store), space, opts);
   store.recall = (space, opts) => recall(memoized(store), space, opts);
   store.isNoProactive = (space, kind, refId) => isNoProactive(store, space, kind, refId);
   store.listNoProactive = (space, opts) => listNoProactive(store, space, opts);

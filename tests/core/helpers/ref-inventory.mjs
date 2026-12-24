@@ -194,10 +194,11 @@ export const INVENTORY = {
       sourceEpisode: { to: 'episode', gen: 'sourceEpisodeGen', check: 'Store 寫入前要在這個空間；版本 2：refEpisode 核對建立身分；版本 1：那筆紀錄有寫入被擱置、不採用就連鎖擱置',
         held: '連鎖擱置成 fact_ref_held', gone: '紀錄沒有刪除；同 id 相撞：fact_ref_held；從來不存在：版本 2 略過並警告，版本 1 照舊寫入（歷史語意）並警告' },
       // Task 8：作品範圍（版本 4）
+      contradicts: { to: 'fact', gen: 'contradictsGen', check: 'beliefs.mjs 的 stanceWhy：checkRef 核對建立身分；指到的不是 stance = fact 就丟錯', held: '連鎖擱置成 fact_ref_held', gone: '同 id 另一條：fact_ref_held；從來不存在、在別的空間：略過並警告' },
       work: { to: 'unit', gen: 'workGen', check: 'canon.mjs 的 workWhy：REF_KINDS.unit.check 核對建立身分；指到的不是作品、不存在、或在社交空間就丟錯', held: '連鎖擱置成 fact_ref_held',
         gone: '單位沒有刪除；同 id 另一次建立：fact_ref_held' },
     },
-    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'canon', 'sourceRef', 'docSync'],
+    plain: ['predicate', 'audience', 'author', 'confidence', 'objectText', 'subjectKind', 'canon', 'sourceRef', 'docSync', 'stance', 'contentOnly'],
   },
   invalidate: {
     writers: ['invalidate'], tools: ['invalidate'],
@@ -366,7 +367,7 @@ export const CONVERSIONS = [
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
-  invalidate: ['invalidate'], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
+  invalidate: ['invalidate'], who_knows: [], knowledge_of: [], casebook: [], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
   list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],

@@ -34,8 +34,8 @@ const seedNode = (t) => `op-A-0001:${t.slice(1)}`;
 
 // ---- 8-1：操作格式版本 4、remember 的等級與作品範圍 ----
 
-test('版本 4：canon、work、workGen、sourceRef 是版本 4 的欄位；程式支援到版本 4', () => {
-  assert.equal(OP_VERSION, 4);
+test('版本 4：canon、work、workGen、sourceRef 是版本 4 的欄位；程式至少支援到版本 4', () => {
+  assert.ok(OP_VERSION >= 4);
   for (const f of ['canon', 'work', 'workGen', 'sourceRef']) assert.equal(opVersion('remember', { factId: 'x', [f]: 'v' }), 4, f);
   assert.equal(opVersion('remember', { factId: 'x', objectText: '城裡' }), 1);
   assert.equal(opVersion('supersede', { oldFactId: 'x', fact: { factId: 'y' } }), 2);
