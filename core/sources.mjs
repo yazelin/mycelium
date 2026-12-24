@@ -48,9 +48,11 @@ const lineOfLocator = (locator) => {
 };
 
 // 正規化後的檔案內容裡，長度 len、雜湊等於 hash 的每一處開頭位置
-function occurrences(cps, len, hash) {
+// only(i)：只試這些位置（省掉的位置不算雜湊）
+function occurrences(cps, len, hash, only = null) {
   const out = [];
   for (let i = 0; i + len <= cps.length; i++) {
+    if (only && !only(i)) continue;
     if (`sha256:${sha(join(cps, i, i + len))}` === hash) out.push(i);
   }
   return out;
@@ -66,7 +68,9 @@ export function makeSourceRef({ path: p, locator, fileText, quote, commit }) {
   const { cps, lines } = flatten(fileText ?? '');
   const len = [...q].length;
   const hash = `sha256:${sha(q)}`;
-  const hits = occurrences(cps, len, hash);
+  const chars = [...q];
+  // 手上有引用的原文，先比字，字都對才算雜湊
+  const hits = occurrences(cps, len, hash, (i) => chars.every((c, k) => cps[i + k] === c));
   if (!hits.length) throw new Error(`引用的文字不在 ${p} 裡`);
   // 同一段文字出現好幾次：前後文取行號那一處（沒有就取第一處）
   const want = lineOfLocator(locator);
@@ -108,6 +112,8 @@ export function locate(ref, readFile, listFiles) {
   const own = load(ref.path);
   // 1. 原檔
   if (own) {
+    // 多半還在原本那一行：先只看那一行，在就不用掃整份檔案
+    if (want != null && occurrences(own.cps, len, ref.quote_hash, (i) => own.lines[i] === want).length) return { state: 'match', path: ref.path, line: want };
     const hits = occurrences(own.cps, len, ref.quote_hash);
     if (hits.length) {
       if (want != null) {
