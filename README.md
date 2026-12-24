@@ -7,6 +7,7 @@
 | | 是什麼 | 給誰 |
 |---|---|---|
 | 記憶核心（下方） | 人、事、物關聯記憶，MCP／CLI | 任何 AI agent |
+| [`skills/mycelium-memory/`](skills/mycelium-memory/SKILL.md) | 教 AI 用記憶核心寫長篇、偵探、多結局故事 | 裝了記憶核心的 AI agent |
 | [`skills/mycelium/`](skills/mycelium/SKILL.md) | 長篇小說的設定管理，全部在終端機對話裡完成 | 寫長篇的人 ＋ 他的 agent |
 | [`effects/`](https://yazelin.github.io/mycelium/) | 捲動驅動的敘事效果庫（`mycelium-fx`） | 在網頁上連載小說的人 |
 
@@ -229,6 +230,12 @@ npx github:yazelin/mycelium sync
 - 規則沒寫 `適用於` 時照列並標明，免得漏掉紅線。
 - `open_threads` 單獨列某一場時還沒收的伏筆。
 - 只整理已經記下的內容，不讀稿子，也不判斷寫得對不對。
+
+### 給 AI 用的省篇幅寫法
+
+- `get_entity`、`timeline`、`neighbors`、`recall`、`search`、`list_units` 給 `brief: true`，只回一行一筆的文字（內容、時間、id）。拿近八百條設定的作品量，查一個主角從 8.4 萬字元降到約 6 千。
+- `entityId`、`subjectId`、`objectEntity` 可以直接給名字，`at`、`validFrom`、`validTo`、`forkAt` 可以給時間點的標籤。要完全相同；對到好幾個會報錯並列出 id，不猜。
+- 連線時會附一段使用說明（MCP `instructions`）。寫小說的完整流程在 [`skills/mycelium-memory/`](skills/mycelium-memory/SKILL.md)，把那個資料夾複製到 AI 的 skill 目錄就能用。
 
 ### 案情檢查（小說空間）
 

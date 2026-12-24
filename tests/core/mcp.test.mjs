@@ -549,3 +549,33 @@ test('MCP decide、reject 被擋：已定案、已退回、重複退回、找不
     '這條事實已經被退回，要定案請先由作者重開', '這條事實已經被退回', '找不到這條事實，或你沒有權限']);
   st.close();
 });
+
+test('人物與時間點可以直接給名稱：完全相同才算、同名報錯並列出 id、私下的別名不算；連線時附使用說明', async () => {
+  const A = { audience: 'public', author: 't' };
+  const { store, out } = await session([
+    { jsonrpc: '2.0', id: 0, method: 'initialize', params: {} },
+    call(1, 'insert_time_point', { space: 'demo', id: 'n3', label: '第三夜', after: '二' }),
+    call(2, 'upsert_entity', { space: 'demo', type: 'person', name: '甲某' }),
+    call(3, 'upsert_entity', { space: 'demo', type: 'person', name: '同名' }),
+    call(4, 'upsert_entity', { space: 'demo', type: 'item', name: '同名' }),
+    call(5, 'remember', { space: 'demo', subjectId: '甲某', predicate: '帶著', objectText: '銅鑰匙', validFrom: '第三夜', ...A }),
+    call(6, 'get_entity', { space: 'demo', entityId: '甲某', at: '第三夜', audiences: ['public'], brief: true }),
+    call(7, 'get_entity', { space: 'demo', entityId: '同名', audiences: ['public'] }),
+    call(8, 'remember', { space: 'demo', subjectId: '甲', predicate: '帶著', objectText: 'x', validFrom: '一', ...A }),
+    call(9, 'list_units', { space: 'demo', brief: true }),
+  ]);
+  const at = (id) => out.find((r) => r.id === id).result;
+  assert.match(at(0).instructions, /audiences/);
+  assert.match(at(0).instructions, /scene_brief/);
+  assert.match(JSON.parse(at(6).content[0].text).text, /帶著：銅鑰匙（自 第三夜［n3］）/);
+  assert.match(at(7).content[0].text, /對到 2 個人事物/);
+  assert.equal(at(8).isError, true);
+  assert.equal(JSON.parse(at(9).content[0].text).text, '沒有敘事單位');
+  store.addAlias('demo', store.db.prepare("SELECT id FROM entities WHERE name = '甲某'").get().id, '暗號', { audience: 'person:x' });
+  const input = new PassThrough(); const output = new PassThrough(); let buf = ''; output.on('data', (d) => { buf += d; });
+  const done = runMcp(store, { input, output });
+  input.write(JSON.stringify(call(1, 'get_entity', { space: 'demo', entityId: '暗號', audiences: ['public'] })) + '\n'); input.end();
+  await done;
+  assert.equal(JSON.parse(JSON.parse(buf).result.content[0].text), null);
+  store.close();
+});
