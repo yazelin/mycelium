@@ -85,7 +85,6 @@ export class OpLog {
     this.file = `${String(deviceName).replace(/[^\w.-]/g, '_')}-${device}.jsonl`;
     fs.mkdirSync(dir, { recursive: true });
     if (!fs.existsSync(path.join(dir, '.git'))) git(dir, ['init', '-q']);
-    this.identity = autoCommit ? gitIdentityArgs(dir) : [];
     // 關掉換行轉換，避免 Windows 的 autocrlf 改寫操作檔
     const attrs = path.join(dir, '.gitattributes');
     if (!fs.existsSync(attrs)) fs.writeFileSync(attrs, '* -text\n');
@@ -100,11 +99,18 @@ export class OpLog {
     // 設定檔也要進 git，其他裝置 clone 後才有 `* -text`
     if (autoCommit) {
       const cfg = ['.gitattributes', '.gitignore'];
-      git(dir, ['add', ...cfg]);
-      if (git(dir, ['status', '--porcelain', '--', ...cfg]).length > 0) {
+      // 多半已經提交過：先看狀態，沒有變動就不碰索引（開啟快，也不會跟同時開啟的程序搶 git 的索引鎖）
+      if (git(dir, ['--no-optional-locks', 'status', '--porcelain', '--', ...cfg]).length > 0) {
+        git(dir, ['add', ...cfg]);
         git(dir, [...this.identity, 'commit', '-q', '-m', 'init ops 目錄', '--', ...cfg]);
       }
     }
+  }
+
+  // 提交用的身分：第一次提交才查，只讀的程序不必付這個時間
+  get identity() {
+    this._identity ??= this.autoCommit ? gitIdentityArgs(this.dir) : [];
+    return this._identity;
   }
 
   // 鎖檔內容 {pid, tid, host, token}：釋放時憑 token 確認還是自己的鎖才刪。
