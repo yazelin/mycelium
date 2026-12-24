@@ -91,6 +91,7 @@ function exercise() {
     sourceRef: REF }).factId;
   call('correct', 'st', f7, { fact: { subject: { kind: 'unit', id: c1 }, object: { kind: 'fact', id: f1 }, validFrom: 't1', validTo: 't2', canon: 'source', sourceRef: REF, work: w2,
     sourceEpisode: ep }, work: w2, reason: '續作改寫', audience: 'public' });
+  const f7b = call('remember', 'st', { ...base, subjectId: 甲, predicate: '欠', objectText: '一頓飯', validFrom: 't0' }).factId;
   const f8 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '有', objectText: '刀' }).factId;
   call('correct', 'st', f8, { reason: '寫錯了', canon: 'derived', audience: 'public' });
   // Task 9：待修復紀錄
@@ -108,6 +109,14 @@ function exercise() {
     { type: 'add_alias', data: { aliasId: 'bt-a', entityId: 'bt-1', alias: '阿庚' } },
     { type: 'remember', data: { factId: 'bt-f', subjectId: 'bt-1', predicate: '住在', objectText: '城外', audience: 'public', canon: 'proposed' } },
   ], { label: '匯入示範' });
+  // 路線：從主線、從支線分出，帶分岔的場次；支線上的新增、取代、失效、單位
+  const r1 = call('createRoute', 'st', { name: '乙線', forkAt: 't1', forkUnit: c1, condition: '信了乙' });
+  const r2 = call('createRoute', 'st', { name: '孫線', parent: r1, forkAt: 't2' });
+  call('updateRoute', 'st', r2, { name: '孫線改', condition: '不信' });
+  const rf1 = call('remember', 'st', { ...base, subjectId: 乙, predicate: '帶著', objectText: '傘', validFrom: 't1', route: r1 }).factId;
+  call('supersede', 'st', rf1, { ...base, at: 't2', route: r1, objectText: '斗笠' });
+  call('invalidate', 'st', f7b, 't3', null, 'public', { route: '乙線' });
+  call('createUnit', 'st', { parent: w, kind: '章', title: '支線的章', route: r1 });
   const m1 = call('mergeEntities', 'st', 丙, 甲, '同一人');
   call('mergeEntities', 'st', 丙, 乙, '其實是乙');
   call('resolveMerge', 'st', m1);

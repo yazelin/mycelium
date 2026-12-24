@@ -19,11 +19,12 @@ import { checkConfirmation, verifyCommit, activeCorrections, endsByFact } from '
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy, divergeCopy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
   ROUTE_CLOSED, workChain, workIdOf } from './units.mjs';
+import { findRoute, listRoutes, routeViews, assertRouteTarget } from './routes.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
 export const TABLES = ['spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'no_proactive', 'merges', 'overwrites', 'conflicts', 'held_points', 'time_points',
-  'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'fts', 'fts_rows'];
+  'tp_alias', 'tp_removed', 'routes', 'units', 'unit_fields', 'unit_alias', 'applied', 'fts', 'fts_rows'];
 
 // 操作的最低格式：物件、id 為非空字串、hlc 為「13 位毫秒-4 位計數-裝置」、type 為字串。
 // 只看操作本身，每台裝置判斷一致。
@@ -306,13 +307,13 @@ const CONFIRMATION_KEYS = ['channel', 'ref', 'by', 'at', 'quote'];
 const confirmationOf = (c) => Object.fromEntries(CONFIRMATION_KEYS.filter((k) => c[k] !== undefined).map((k) => [k, c[k]]));
 
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
-  'createUnit', 'updateUnit', 'moveUnit',
+  'createUnit', 'updateUnit', 'moveUnit', 'createRoute', 'updateRoute',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
   'invalidate', 'supersede', 'diverge', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
   'decide', 'reject', 'reopen', 'emitBatch', 'setNoProactive'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
-export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts', 'whoKnows', 'knowledgeOf', 'casebook', 'sceneBrief', 'openThreads', 'caseCheck',
+export const READONLY = ['resolve', 'affectedFacts', 'listRepairs', 'findBySource', 'sourceFacts', 'authorSourceFacts', 'authorBlockers', 'listReview', 'listTimePoints', 'listRoutes', 'listUnits', 'listSpaces', 'findByHandle', 'listMerges', 'listConflicts', 'whoKnows', 'knowledgeOf', 'casebook', 'sceneBrief', 'openThreads', 'caseCheck',
   'recall', 'getEntity', 'search', 'timeline', 'neighbors', 'getUnit', 'listEvents', 'isNoProactive', 'listNoProactive', 'close'];
 export const INTERNAL = ['locked', 'markUnsupported', '_emit'];
 
@@ -329,6 +330,8 @@ const ENTRY_ADVICE = {
   double_correct: '這條事實在這個範圍已經被更正。用 list_events 看它的事件；要再改，更正那筆更正的新事實',
   corrected_target: '要改的事實已經被更正（或它的更正後的新事實已經被取代）。用 list_events 看它的事件；要接著改，對更正後的新事實操作',
   canon_downgrade: '這次更正的等級低於事實目前的等級。要用同等或更高等級的根據（例如原作明文 source）再更正',
+  route_before_fork: '分岔之前的事各路線共用：把它記在上層路線或主線（不給 route），或把時間改到分岔點之後',
+  route_double_supersede: '用 timeline 或 get_entity（給同一條 route）看這條路線現在成立的是哪一條，改取代那一條',
   default: '先用 list_conflicts 看這個空間的待決衝突，處理相關的那筆之後再重新寫入；或改寫成不引用有問題的對象',
 };
 // 連鎖擱置類：對象名稱、已結案時的替代做法
@@ -336,6 +339,7 @@ export const HELD_ADVICE = {
   time_point_ref_held: { what: '引用的時間點', alt: '改用另一個點當位置或時間（例如 before、after 指向別的點），或插一個新 id 的時間點再引用它' },
   unit_ref_held: { what: '引用的敘事單位', alt: '改引用別的敘事單位，或建一個新 id 的單位再引用它' },
   fact_ref_held: { what: '引用的事實或紀錄', alt: '改引用別的事實，或用新的 id 寫一筆事實再引用它' },
+  route_ref_held: { what: '引用的路線', alt: '改用別的路線，或建一個新 id 的路線再引用它' },
   merge_ref_held: { what: '引用的合併', alt: '改用新的合併 id 重新合併' },
   cross_space_ref: { what: '引用的事實', alt: '改引用這個空間裡別的事實，或用新的 id 寫一筆事實再引用它' },
 };
@@ -528,6 +532,11 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const u = typeof id === 'string' ? get('SELECT * FROM units WHERE id = ? AND space = ?', id, space) : null;
     if (!u) throw new Error(`找不到敘事單位：${id}`);
     return u;
+  };
+  // 寫入帶的路線：{ route, routeGen }；主線（空值、'main'）回空物件，操作內容跟沒有路線時相同。
+  const routeArg = (space, route) => {
+    const r = findRoute(db, space, route);
+    return r ? { route: r.id, routeGen: r.created_op } : {};
   };
   // 單位的時間範圍：每個點都要在清單裡（日期軸要是 ISO 格式），而且開始不晚於結束。
   const checkUnitTime = (sp, from, to) => {
@@ -797,7 +806,6 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // after：同層的單位 id（緊接在它之後）、null（同層最前）、省略（同層最後）。id 省略時自動產生。
     createUnit(space, { id, parent, kind, title, after, timeFrom, timeTo, route, status, source, present, basedOn } = {}) {
       const sp = unitSpace(space);
-      if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
       const unitId = id ?? ulid();
       if (typeof unitId !== 'string' || unitId.trim() === '') throw new Error(`敘事單位的 id 要是非空字串：${JSON.stringify(id)}`);
       if (get('SELECT 1 AS x FROM units WHERE id = ?', unitId)) throw new Error(`這個敘事單位已經存在：${unitId}`);
@@ -806,6 +814,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkKindLevel(data.kind, up === null);
       // 指向既有單位的引用都帶上它的建立身分（created_op），套用層用來確認指的是同一次建立的單位
       if (up !== null) data.parentGen = unitIn(space, up).created_op;
+      // 沒給路線時跟著上層單位
+      Object.assign(data, routeArg(space, route ?? (up === null ? null : unitIn(space, up).route)));
       let basedOnGen;
       if (basedOn != null) {
         if (data.kind !== 'work') throw new Error('basedOn 只能用在作品（work）上');
@@ -835,7 +845,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       const next = {};
       for (const [k, v] of Object.entries(patch ?? {})) {
         if (v === undefined) continue;
-        if (k === 'route') { if (v != null && v !== '') throw new Error(ROUTE_CLOSED); continue; }
+        if (k === 'route') { if (v != null && v !== '') throw new Error('敘事單位的路線建立後不能改，請在那條路線上另建一個'); continue; }
         if (k === 'ord' || k === 'after') throw new Error('調順序請用 moveUnit（MCP：move_unit）');
         if (!Object.hasOwn(FIELD, k)) throw new Error(`這個欄位不能用 updateUnit 改：${k}`);
         next[FIELD[k]] = unitFieldValue(FIELD[k], v);
@@ -1002,8 +1012,9 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     // Task 8：canon（小說空間缺省 proposed，社交空間不能給）、work（作品範圍：這個空間的作品）、sourceRef（出處位置）。
     // 小說空間的 remember 一律帶 canon，所以一律寫版本 4（舊程式遇到停下，不會丟掉等級與作品範圍）。
     remember(space, { subjectId, subject, predicate, objectEntity, objectText, objectFact, object, validFrom, validTo,
-      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef, docSync, stance, contentOnly, contradicts }) {
+      audience, sourceEpisode, confidence, author, supersedes, canon, work, sourceRef, docSync, stance, contentOnly, contradicts, route }) {
       checkAudience(audience);
+      const onRoute = routeArg(space, route);
       if (isBelief(stance)) predicate ??= BELIEF_WORD[stance];
       work = workIdOf(db, space, work);
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
@@ -1102,7 +1113,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         }
         if (srcEp != null) data.sourceEpisodeGen = srcEp.created_op;
       }
-      Object.assign(data, extra, stanceArgs(space, { stance, contentOnly, contradicts }));
+      Object.assign(data, extra, stanceArgs(space, { stance, contentOnly, contradicts }), onRoute);
+      for (const f of oldFacts) assertRouteTarget(f, null, '要取代的事實');
       if (data.stance !== undefined && !story) throw new Error('說詞與信念（stance、contentOnly、contradicts）只能用在小說空間');
       checkBeliefClash(db, space, data);
       const cls = (f) => (isBelief(f.stance) ? 'belief' : f.stance === 'claim' ? 'claim' : 'fact');
@@ -1120,11 +1132,12 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       // Task 8：不含已被更正的；帶作品時不含範圍外的（作品鏈之外的事實、在作品鏈內被更正的）
       const sc = work != null ? { chain: new Set(workChain(db, work)) } : { chain: null };
       const sameKindActive = all_(
-        `SELECT id, space, subject_id, predicate, object_entity, object_text, object_fact, object_ref, object_kind, audience, work, corrected_by, stance, content_only FROM facts
+        `SELECT id, space, subject_id, predicate, object_entity, object_text, object_fact, object_ref, object_kind, audience, work, corrected_by, stance, content_only, route FROM facts
          WHERE space = ? AND predicate = ? AND (valid_to IS NULL OR valid_to = '') AND subject_kind = ? AND status = 'active'
            AND corrected_by IS NULL AND subject_id IN (${subjIds.map(() => '?').join(',')})`,
         space, predicate ?? null, subjKind, ...subjIds)
         .filter((f) => f.audience === 'public' || f.audience === audience)
+        .filter((f) => f.route == null || f.route === onRoute.route)
         .filter((f) => !outOfScope(f, sc) && !corrected(db, f, sc))
         // 最終審查 I2：客體鏈逐層檢查（跟一般查詢相同），引用看不到或已退回、擱置的事實的整條不列
         .filter((f) => objectChainSeen(store, f, ['public', audience], sc))
@@ -1136,7 +1149,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     // audience：這次寫入根據的資訊範圍（預設公開）；較私下的資訊不能讓較公開的事實失效。
-    invalidate(space, factId, at, by, audience = 'public') {
+    // route：只在這條支線上失效（主線與別條支線不受影響）。
+    invalidate(space, factId, at, by, audience = 'public', { route } = {}) {
       checkAudience(audience);
       checkTime(db, space, at);
       checkWidth(space, audience, factId);
@@ -1163,6 +1177,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         if (node != null) data.atGen = node;
         if (byFact) data.byGen = byFact.created_op;
       }
+      assertRouteTarget(f, route, '要失效的事實');
+      Object.assign(data, routeArg(space, route));
       emit('invalidate', space, data, { strict: true });
     },
 
@@ -1219,7 +1235,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     supersede(space, oldFactId, { at, audience, predicate, subjectId, subject, objectEntity, objectText, objectFact, object,
       validTo, sourceEpisode, confidence, author, route, canon, work, sourceRef, docSync, stance, contentOnly, contradicts } = {}) {
       checkAudience(audience);
-      if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
+      const onRoute = routeArg(space, route);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if (!sp) throw new Error(`找不到空間：${space}`);
       work = workIdOf(db, space, work);
@@ -1235,11 +1251,15 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (old.valid_from != null && old.valid_from !== '' && !(cmpAt(rank, old.valid_from, at) < 0)) {
         throw new Error(`取代的時間點（${at}）要晚於事實的開始（${old.valid_from}）`);
       }
+      assertRouteTarget(old, onRoute.route, '要取代的事實');
+      // 支線上取不取代得了由套用層照那條路線算（主線後來的取代、失效不影響支線）
+      if (onRoute.route == null) {
       const prev = activeSupersedes(db, old.id)[0]; // 不論有沒有時間（第二輪 I1）
       if (prev) throw new Error(`這條事實已經被 ${prev.by_fact} 取代，請改取代那一條`);
       const inh = inheritedTerm(db, old); // 更正的新事實沿用了舊事實的取代（Task 8 第二輪 C1）
       if (inh?.by != null && !inh.scoped) throw new Error(`這條事實是更正後的新事實，它沿用了被更正那條的取代（已經被 ${inh.by} 取代），請改取代那一條`);
       if (endedAt(db, old, at, rank) !== null) throw new Error(`這條事實在 ${at} 已經不成立`);
+      }
       if (subject != null && subjectId != null) throw new Error('subject 與 subjectId 擇一，不能同時給');
       const sub = subject != null ? refArgIn(space, subject, 'subject')
         : subjectId != null ? { kind: 'entity', id: subjectId } : { kind: old.subject_kind ?? 'entity', id: old.subject_id };
@@ -1283,7 +1303,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
         if (ww) throw new Error(`${ww}：${WORK_ADVICE}`);
       }
       Object.assign(fact, canonArgs(sp, { canon, work: work ?? (sp.kind === 'story' ? old.work ?? undefined : undefined), sourceRef, docSync }));
-      const data = { oldFactId, oldFactGen: old.created_op, at, route: null, fact };
+      const data = { oldFactId, oldFactGen: old.created_op, at, route: null, ...onRoute, fact };
       const node = sp.time_axis === 'chapter' ? pointNode(db, space, at) : null;
       if (node != null) data.atGen = node;
       emit('supersede', space, data, { strict: true });
@@ -1537,7 +1557,37 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       return emit('batch', space, data, { id: probe.id, at: probe.hlc });
     },
 
+    // ---- 路線（routes.mjs）----
+    // 建一條支線：從 parent（省略是主線）在 forkAt 分出來。forkUnit：書裡從哪一場起不再共用（讀者看過什麼、伏筆埋了沒照它算）。
+    createRoute(space, { id, name, parent, forkAt, forkUnit, condition } = {}) {
+      const sp = unitSpace(space);
+      const up = findRoute(db, space, parent);
+      const routeId = id ?? ulid();
+      if (get('SELECT 1 AS x FROM routes WHERE id = ?', routeId)) throw new Error(`這條路線已經存在：${routeId}`);
+      if (typeof name === 'string' && get('SELECT 1 AS x FROM routes WHERE space = ? AND name = ?', space, name)) throw new Error(`已經有一條路線叫「${name}」`);
+      if (name === 'main' || name === '主線') throw new Error('「主線」是保留的名稱');
+      checkTime(db, space, forkAt);
+      const data = { routeId, name, forkAt };
+      const node = sp.time_axis === 'chapter' ? pointNode(db, space, forkAt) : null;
+      if (node != null) data.forkAtGen = node;
+      if (up) { data.parent = up.id; data.parentGen = up.created_op; }
+      if (forkUnit != null) { data.forkUnit = forkUnit; data.forkUnitGen = unitIn(space, forkUnit).created_op; }
+      if (condition != null) data.condition = condition;
+      emit('create_route', space, data, { strict: true });
+      return routeId;
+    },
+    updateRoute(space, route, patch = {}) {
+      const r = findRoute(db, space, route);
+      if (!r) throw new Error('主線不能改');
+      for (const k of Object.keys(patch)) if (!['name', 'condition'].includes(k)) throw new Error(`路線只能改 name、condition（分岔點與上層建立後不能改）：${k}`);
+      for (const [field, value] of Object.entries(patch)) {
+        if (value !== undefined && (value ?? null) !== r[field]) emit('update_route', space, { routeId: r.id, routeGen: r.created_op, field, value }, { strict: true });
+      }
+    },
+    listRoutes: (space) => { unitSpace(space); return listRoutes(db, space); },
+
     close() {
+      store._routeViews.close();
       db.close();
     },
   };
@@ -1546,6 +1596,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     const f = store[k];
     store[k] = (...args) => locked(() => f.apply(store, args));
   }
+  store._routeViews = routeViews(db);
   attachQueries(store);
   // 所有讀寫入口先看黏著狀態（close、locked、resolve、markUnsupported 例外）。
   for (const [k, f] of Object.entries(store)) {

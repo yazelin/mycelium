@@ -30,7 +30,7 @@ function cfgWith(ops) {
 test('新版支援到版本 5（說詞與信念）；舊程式（f045fce）只到版本 2', async (t) => {
   const old = await oldCore();
   if (!old) return t.skip(`拿不到 ${OLD}`);
-  assert.equal(OP_VERSION, 5);
+  assert.equal(OP_VERSION, 6);
   assert.equal(old.OP_VERSION, 2);
 });
 
@@ -176,4 +176,23 @@ test('版本 5：d9fa151（支援到版本 4）遇到說法就停下，包在批
   const s = openStore(cfgWith([...baseOps(), plain, claim]));
   assert.equal(s.db.prepare("SELECT stance FROM facts WHERE id = 'f2'").get().stance, 'claim');
   s.close();
+});
+
+// ---- 版本 6：路線。只懂到版本 5 的程式會把支線的事當成主線的，所以要停下 ----
+test('版本 6：67b7d4b（支援到版本 5）遇到路線就停下，包在批次裡也一樣；沒用到路線的紀錄照常開啟', async (t) => {
+  const old = await loadOld('67b7d4b');
+  if (!old) return t.skip('拿不到 67b7d4b');
+  assert.equal(old.OP_VERSION, 5);
+  const plain = mkOp('remember', { factId: 'f1', subjectId: 'e1', predicate: '住在', object: { kind: 'text', text: '城裡' }, audience: 'public', canon: 'proposed' }, 20, { v: 4 });
+  const { opVersion } = await import('../../core/registry.mjs');
+  const route = { routeId: 'r1', name: '乙線', forkAt: 't1' };
+  assert.equal(opVersion('create_route', route), 6);
+  assert.equal(opVersion('remember', { route: 'r1' }), 6);
+  assert.equal(opVersion('remember', { predicate: '住在', canon: 'proposed' }), 4);
+  const data = { label: '', ops: [{ type: 'create_route', v: 6, data: route }] };
+  assert.equal(opVersion('batch', data), 6);
+  old.openStore(cfgWith([...baseOps(), plain])).close();
+  for (const op of [mkOp('create_route', route, 21, { v: 6 }), mkOp('batch', data, 22, { v: 6 })]) {
+    assert.throws(() => old.openStore(cfgWith([...baseOps(), plain, op])), (e) => e instanceof old.UnsupportedOpError && e.opV === 6);
+  }
 });

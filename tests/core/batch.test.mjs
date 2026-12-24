@@ -183,6 +183,8 @@ test('producedIds／referencedIds：每一種操作類型一個案例，登記�
     create_unit: [{ data: { unitId: 'u', parent: 'w', basedOn: 'w0', present: ['e1', 'e2'], timeFrom: 'a', timeTo: 'b', afterUnit: 'u0' } }, ['unit:u'],
       ['unit:w', 'unit:w0', 'entity:e1', 'entity:e2', T('a'), T('b'), 'unit:u0']],
     update_unit: [{ data: { unitId: 'u', field: 'present', value: ['e1'] } }, [], ['unit:u', 'entity:e1']],
+    create_route: [{ data: { routeId: 'r', name: '乙線', parent: 'r0', forkAt: 'a', forkUnit: 'u' } }, ['route:r'], ['route:r0', T('a'), 'unit:u']],
+    update_route: [{ data: { routeId: 'r', field: 'name', value: '丙線' } }, [], ['route:r']],
     move_unit: [{ data: { unitId: 'u', parent: 'w', fromParent: 'w0', afterUnit: 'u0' } }, [], ['unit:u', 'unit:w', 'unit:w0', 'unit:u0']],
     create_entity: [{ data: { entityId: 'e1', type: 'person', name: '甲' } }, ['entity:e1'], []],
     update_entity: [{ data: { entityId: 'e1', field: 'name', value: '乙' } }, [], ['entity:e1']],
@@ -256,7 +258,7 @@ test('emitBatch：第二筆不合法，丟「第 2 筆」（錯誤帶 index）�
   const msg = (bad) => { try { s.emitBatch('soc', [ent('n1', '甲某'), bad]); } catch (e) { return e.message; } return null; };
   assert.equal(msg({ type: 'log_episode', data: { episodeId: 'p1', at: '2026-01-01', source: 's', audience: '亂寫', body: 'b' } }), '第 2 筆：未知的可見範圍：亂寫');
   assert.equal(msg({ type: 'add_alias', data: { aliasId: 'a1', entityId: 'n1', alias: '甲' } }), '第 2 筆：別名至少兩個字');
-  assert.equal(msg({ type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } }), '第 2 筆：格式版本要是 1 到 5 的整數：99');
+  assert.equal(msg({ type: 'create_entity', v: 99, data: { entityId: 'n2', type: 'person', name: '乙某' } }), '第 2 筆：格式版本要是 1 到 6 的整數：99');
   // remember 的變寬檢查（PRECHECKS.remember）：用私下的資訊取代公開的事實
   s.emitBatch('soc', [ent('n7', '庚某'), { type: 'remember', data: { factId: 'f7', subjectId: 'n7', predicate: '住在', objectText: '城裡', audience: 'public' } }]);
   assert.equal(msg({ type: 'remember', data: { factId: 'f8', subjectId: 'n7', predicate: '住在', objectText: '城外', audience: 'person:n7', supersedes: ['f7'] } }),
@@ -478,7 +480,7 @@ test('I2：emitBatch 的子操作明寫 v 要是合法整數、不低於內容�
   assert.deepEqual(msg(rem(1, { fromNode: 'n' })), ['第 2 筆：版本 1 的操作不能帶建立身分欄位（fromNode）', 1]);
   assert.deepEqual(msg(rem(undefined, { fromNode: 'n' })), ['第 2 筆：版本 1 的操作不能帶建立身分欄位（fromNode）', 1]);
   for (const v of [0, 2.5, '2', null]) {
-    assert.deepEqual(msg(rem(v)), [`第 2 筆：格式版本要是 1 到 5 的整數：${JSON.stringify(v)}`, 1], JSON.stringify(v));
+    assert.deepEqual(msg(rem(v)), [`第 2 筆：格式版本要是 1 到 6 的整數：${JSON.stringify(v)}`, 1], JSON.stringify(v));
   }
   assert.equal(lines(cfg).length, before);
   // 合法的版本 1：照寫，操作裡沒有 v 欄（跟單筆 emit 寫出的一樣）

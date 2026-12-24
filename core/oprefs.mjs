@@ -27,6 +27,7 @@ function factRefs(out, d, op) {
   tp(out, op, d.validFrom);
   tp(out, op, d.validTo);
   one(out, 'unit', d.work);
+  one(out, 'route', d.route);
 }
 
 const UNIT_VALUE = { present: 'entity', time_from: 'time_point', time_to: 'time_point' };
@@ -42,8 +43,10 @@ export const OPREFS = {
   remove_time_point: [() => {}, (o, d, op) => tp(o, op, d.id)],
   create_unit: [(o, d, op) => one(o, 'unit', d.unitId), (o, d, op) => {
     one(o, 'unit', d.parent); one(o, 'unit', d.basedOn); many(o, 'entity', d.present);
-    tp(o, op, d.timeFrom); tp(o, op, d.timeTo); one(o, 'unit', d.afterUnit);
+    tp(o, op, d.timeFrom); tp(o, op, d.timeTo); one(o, 'unit', d.afterUnit); one(o, 'route', d.route);
   }],
+  create_route: [(o, d) => one(o, 'route', d.routeId), (o, d, op) => { one(o, 'route', d.parent); tp(o, op, d.forkAt); one(o, 'unit', d.forkUnit); }],
+  update_route: [() => {}, (o, d) => one(o, 'route', d.routeId)],
   update_unit: [() => {}, (o, d, op) => {
     one(o, 'unit', d.unitId);
     const k = UNIT_VALUE[d.field];
@@ -57,8 +60,8 @@ export const OPREFS = {
   log_episode: [(o, d, op) => one(o, 'episode', d.episodeId), (o, d, op) => { tp(o, op, d.at); many(o, 'entity', d.entityIds); }],
   set_no_proactive: [() => {}, (o, d) => { if (d.kind === 'fact' || d.kind === 'episode') one(o, d.kind, d.refId); }],
   remember: [factId, (o, d, op) => factRefs(o, d, op)],
-  invalidate: [() => {}, (o, d, op) => { factId(o, d); tp(o, op, d.at); one(o, 'fact', d.by); }],
-  supersede: [(o, d, op) => one(o, 'fact', d.fact?.factId), (o, d, op) => { one(o, 'fact', d.oldFactId); tp(o, op, d.at); factRefs(o, d.fact, op); }],
+  invalidate: [() => {}, (o, d, op) => { factId(o, d); tp(o, op, d.at); one(o, 'fact', d.by); one(o, 'route', d.route); }],
+  supersede: [(o, d, op) => one(o, 'fact', d.fact?.factId), (o, d, op) => { one(o, 'fact', d.oldFactId); tp(o, op, d.at); one(o, 'route', d.route); factRefs(o, d.fact, op); }],
   correct: [(o, d, op) => one(o, 'fact', d.fact?.factId), (o, d, op) => { one(o, 'fact', d.oldFactId); one(o, 'unit', d.work); factRefs(o, d.fact, op); }],
   mark_doc_synced: [() => {}, factId],
   decide: [() => {}, factId],

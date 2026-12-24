@@ -106,6 +106,10 @@ CREATE TABLE IF NOT EXISTS units(
 CREATE TABLE IF NOT EXISTS unit_alias(alias TEXT PRIMARY KEY, unit_id TEXT);
 -- 單位各欄位最後一次被 update_unit 寫入的時間戳（逐欄位較晚者勝）；沒有列的欄位用 units.created_hlc。
 CREATE TABLE IF NOT EXISTS unit_fields(unit_id TEXT, field TEXT, hlc TEXT, PRIMARY KEY(unit_id, field));
+-- 路線（routes.mjs）：parent 空值表示直接從主線分出。
+CREATE TABLE IF NOT EXISTS routes(
+  id TEXT PRIMARY KEY, space TEXT, name TEXT, parent TEXT, fork_at TEXT, fork_unit TEXT, condition TEXT,
+  created_op TEXT, created_hlc TEXT, created_sig TEXT, name_hlc TEXT, condition_hlc TEXT);
 CREATE TABLE IF NOT EXISTS applied(op_id TEXT PRIMARY KEY, hlc TEXT);
 -- 庫檔自己的紀錄（不是操作衍生的內容）：schema、vectors 兩列，記建表當時的結構指紋。
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -136,6 +140,7 @@ CREATE INDEX IF NOT EXISTS tp_alias_node ON tp_alias(node);
 CREATE INDEX IF NOT EXISTS time_points_tree ON time_points(space, after_node, c_hlc, c_dev, c_op, c_idx);
 CREATE INDEX IF NOT EXISTS units_tree ON units(space, parent, ord);
 CREATE INDEX IF NOT EXISTS units_route ON units(space, route);
+CREATE INDEX IF NOT EXISTS routes_space ON routes(space);
 `;
 
 // 向量不是操作衍生的（嵌入流程另外寫入），重播不回來：其他表的結構變了不清它，只有這一段變了才清。
@@ -204,7 +209,8 @@ export const refKindsTag = () => Object.keys(REF_KINDS).sort().join(',');
 // 28：最終審查 I1：內容指紋（created_sig）改取操作檔保存的 JSON 形狀；舊庫寫入端留下的指紋（值為 undefined 的鍵算成 null）要照新規則重建。
 // 29：新增不主動提的標記，從 set_no_proactive 操作重建。
 // 30：說詞與信念（stance、content_only、contradicts）。
-export const REPLAY_REV = 30;
+// 31：路線（create_route、update_route，以及帶 route 的寫入）。
+export const REPLAY_REV = 31;
 // 庫檔裡記的指紋；沒有 meta 表（較早的開發版本建的）都是 null。
 function storedFingerprints(db) {
   const has = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
@@ -227,7 +233,7 @@ function expectedVectorColumns() {
 }
 const INDEXES = [...SCHEMA_DERIVED.matchAll(/CREATE INDEX IF NOT EXISTS (\w+)/g)].map((m) => m[1]);
 export const DERIVED = ['fts', 'fts_rows', 'spaces', 'entities', 'aliases', 'facts', 'fact_events', 'episodes', 'no_proactive', 'merges', 'overwrites',
-  'conflicts', 'held_points', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'applied', 'vectors', 'meta'];
+  'conflicts', 'held_points', 'time_points', 'tp_alias', 'tp_removed', 'units', 'unit_fields', 'unit_alias', 'routes', 'applied', 'vectors', 'meta'];
 // 裝操作衍生資料的表：少任何一張，剩下的表就跟 applied 對不起來，要整個清空重播。
 const REPLAYED = DERIVED.filter((t) => t !== 'vectors' && t !== 'meta');
 

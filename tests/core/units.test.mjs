@@ -134,7 +134,7 @@ test('最上層不是 work、非最上層是 work、route 非空、time_from 晚
   const n = s.oplog.readAll().length;
   assert.throws(() => s.createUnit('s1', { kind: '卷', title: '第一卷' }), /最上層.*work/);
   assert.throws(() => s.createUnit('s1', { parent: w, kind: 'work', title: '作品裡的作品' }), /work.*最上層/);
-  assert.throws(() => s.createUnit('s1', { parent: w, kind: '章', title: '支線章', route: 'r1' }), /路線在第 2 步才開放/);
+  assert.throws(() => s.createUnit('s1', { parent: w, kind: '章', title: '支線章', route: 'r1' }), /找不到路線：r1/);
   assert.throws(() => s.createUnit('s1', { parent: w, kind: '章', title: '倒著的章', timeFrom: 't2', timeTo: 't1' }), /時間範圍不對.*晚於/);
   assert.equal(s.oplog.readAll().length, n);
   assert.deepEqual(s.listUnits('s1').map((u) => u.id), [w]);
@@ -146,7 +146,7 @@ test('最上層不是 work、非最上層是 work、route 非空、time_from 晚
   const d = assertThreeWay(ops);
   assert.deepEqual(ids(d), ['w']);
   const msgs = warn.mock.calls.map((c) => String(c.arguments[0]));
-  for (const [op, re] of [[bad[0], /最上層/], [bad[1], /最上層/], [bad[2], /路線在第 2 步才開放/]]) {
+  for (const [op, re] of [[bad[0], /最上層/], [bad[1], /最上層/], [bad[2], /找不到路線：r1/]]) {
     assert.ok(msgs.some((m) => m.includes(`略過無法套用的操作 ${op.id}`) && re.test(m)), `${op.id} 應該被略過並警告`);
   }
   // 倒置：設計沒有規定套用層怎麼處理，先擱置成待決定衝突（資料留著，作者決定）
@@ -704,7 +704,7 @@ test('Store：updateUnit 只寫有變的欄位；兩端一起改時中間不會�
   assert.throws(() => s.updateUnit('s1', w, { kind: '卷' }), /work/);
   assert.throws(() => s.updateUnit('s1', c, { present: ['沒有這個人'] }), /在場者/);
   assert.throws(() => s.updateUnit('s1', c, { ord: 'a' }), /moveUnit|move_unit/);
-  assert.throws(() => s.updateUnit('s1', c, { route: 'r1' }), /路線在第 2 步才開放/);
+  assert.throws(() => s.updateUnit('s1', c, { route: 'r1' }), /路線建立後不能改/);
   assert.throws(() => s.updateUnit('s1', c, { parent: w }), /不能用 updateUnit 改/);
   assert.throws(() => s.updateUnit('s1', '沒有', { title: '甲' }), /找不到敘事單位/);
   assert.throws(() => s.updateUnit('s1', c, { title: 7 }), /title/);

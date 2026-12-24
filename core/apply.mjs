@@ -33,6 +33,7 @@ import { unitHandlers, unitTimeProblem, hold, workChain } from './units.mjs';
 import { REF_KINDS, checkRef, refFact, refEpisode, heldFactWrite, heldEpisodeWrite, pointWhy, legacyObject, objectOf, unknownRefKind } from './refs.mjs';
 import { addEvent, refreshCache, afterUpdate, supersedeBlocker, activeSupersedes, rankFor, cmpAt as cmpAtRank } from './events.mjs';
 import { ROUTE_CLOSED } from './units.mjs';
+import { routeHandlers, factRouteWhy, routeEndWhy, assertRouteTarget, routeRow } from './routes.mjs';
 import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, workWhy, canonRulesOn, rankOf, correctedTargetWhy, workMismatchWhy } from './canon.mjs';
 import { pointNode } from './timepoints.mjs';
 import { stanceWhy, inheritStance, checkSameClass } from './beliefs.mjs';
@@ -403,6 +404,7 @@ function rememberV2(db, op, opts = {}) {
   for (const oldId of d.supersedes ?? []) {
     const ct = correctedTargetWhy(db, oldId, opts, { what: '要取代', ends: 'supersede' });
     if (ct) return hold(db, op, ...ct);
+    assertRouteTarget(db.prepare('SELECT route FROM facts WHERE id = ?').get(oldId), null, '要取代的事實');
   }
 
   // 第二輪 I4：要取代的事實已經有生效的取代（不論有沒有時間）：跟 supersede 一樣整筆擱置成 double_supersede，
@@ -459,6 +461,7 @@ function factV2Check(db, sp, d, opts) {
   why ??= sw;
   // Task 8：作品範圍是引用（帶作品的建立身分 workGen）；指到的不是作品就丟錯
   why ??= workWhy(db, sp, d.work, d.workGen);
+  why ??= factRouteWhy(db, sp, d);
   // 要取代的舊事實：每一條都帶建立身分（supersedesGen，跟 supersedes 等長），用 refFact 核對。
   // 對不上、沒帶、或它的寫入被擱置：整筆擱置，不取代別人的事實；從來不存在或在別的空間：丟錯。
   // 取代的效果沿用舊語意（還沒失效的舊事實，valid_to 設成這筆的 validFrom）。
@@ -500,6 +503,7 @@ function insertFactV2(db, sp, d, op, { obj, subjectKind }, { status = 'active', 
       d.confidence ?? 1, nul(d.author), nul(op.hlc), subjectKind, kind, obj?.ref ?? null, String(op.id), contentSig(op), nul(d.validTo),
       status, nul(heldBy), Math.max(2, Number(op.v) || 2), nul(d.canon), nul(d.work), d.sourceRef == null ? null : JSON.stringify(d.sourceRef),
       d.docSync === 'pending' ? 'pending' : null, d.stance ?? 'fact', d.contentOnly ? 1 : 0, nul(d.contradicts));
+  if (d.route != null && d.route !== '') db.prepare('UPDATE facts SET route = ? WHERE id = ?').run(d.route, d.factId);
   ftsSet(db, 'fact', d.factId, sp.id, [d.predicate, obj?.text].filter((x) => x != null && x !== '').join(' '));
 }
 
@@ -516,9 +520,9 @@ function supersede(db, op, opts = {}) {
   for (const [k, v] of [['oldFactId', d.oldFactId], ['at', d.at]]) {
     if (typeof v !== 'string' || v === '') throw new Error(`supersede 的 ${k} 要是非空字串：${JSON.stringify(v)}`);
   }
-  if (!blank(d.route)) throw new Error(ROUTE_CLOSED);
   const nf = d.fact;
   if (nf === null || typeof nf !== 'object' || Array.isArray(nf)) throw new Error(`supersede 的 fact 要是物件：${JSON.stringify(nf)}`);
+  if (!blank(nf.route)) throw new Error('路線寫在 supersede 上（route），不寫在新事實上');
   if (nf.validFrom !== undefined || nf.supersedes !== undefined || nf.supersedesGen !== undefined) {
     throw new Error('supersede 的新事實不能另給 validFrom 或 supersedes（新事實的開始就是 at）');
   }
@@ -528,7 +532,8 @@ function supersede(db, op, opts = {}) {
   if (unknown !== null) return hold(db, op, 'fact_kind_unknown', null, `這個程式不認得的引用種類：${unknown}（較新版的程式寫的就升級；打錯的就選保留先到者）`);
   const old = refFact(db, sp, d.oldFactId, d.oldFactGen, '要取代的事實');
   const fd = { ...inheritStance(nf, old.f), validFrom: d.at, validFromGen: d.atGen };
-  if (old.f) checkSameClass(old.f, fd);
+  if (!blank(d.route)) { fd.route = d.route; fd.routeGen = d.routeGen; }
+  if (old.f) { checkSameClass(old.f, fd); assertRouteTarget(old.f, d.route, '要取代的事實'); }
   if (old.f && old.f.valid_from === d.at) throw new Error(`取代的時間點跟事實 ${old.f.id} 的開始相同：同一時間點的改寫是更正，請用 correct`);
   // 第四輪、第五輪 C-1：明寫的作品要等於舊事實的作品（沒寫作品的舊格式操作照舊）
   if (old.f && canonRulesOn(sp) && !blank(nf.work)) {
@@ -550,6 +555,16 @@ function supersede(db, op, opts = {}) {
   const ct = correctedTargetWhy(db, old.f.id, opts, { what: '要取代', ends: 'supersede' });
   if (ct) return hold(db, op, ...ct);
 
+  if (!blank(d.route)) {
+    const r = routeEndWhy(db, sp, old.f, d, '取代的時間點');
+    if (r.why) return hold(db, op, ...r.why);
+    if (r.superseded || r.ended) {
+      return hold(db, op, 'route_double_supersede', old.f.id, `事實 ${old.f.id} 在這條路線上已經被取代，或在 ${d.at} 已經不成立；這筆取代擱置，新事實 ${nf.factId} 沒有寫入（只能保留先到者）`);
+    }
+    insertFactV2(db, sp, fd, op, chk);
+    addEvent(db, { id: op.id, space: sp.id, factId: old.f.id, kind: 'supersede', route: d.route, at: d.at, byFact: nf.factId, status: 'active', op });
+    return undefined;
+  }
   const event = (status) => addEvent(db, { id: op.id, space: sp.id, factId: old.f.id, kind: 'supersede', at: d.at, byFact: nf.factId, status, op });
   const blocker = supersedeBlocker(db, old.f, d.at);
   if (blocker !== null) {
@@ -629,6 +644,8 @@ function correct(db, op, opts = {}) {
     if (old.f && canonRulesOn(sp) && (fd.work ?? null) !== (d.work ?? old.f.work ?? null)) {
       throw new Error(`更正的新事實的作品（${fd.work ?? '不分作品'}）要等於這次更正的範圍（${d.work ?? old.f.work ?? '不分作品'}）`);
     }
+    // 路線沿用舊事實的
+    if (old.f && !blank(old.f.route)) { fd.route = old.f.route; fd.routeGen = routeRow(db, sp.id, old.f.route)?.created_op; }
     chk = factV2Check(db, sp, fd, opts);
     why ??= chk.why;
     const cur = db.prepare('SELECT created_op FROM facts WHERE id = ?').get(nf.factId);
@@ -719,6 +736,16 @@ function invalidateV2(db, op, opts) {
   if (ct) return hold(db, op, ...ct);
   const f = target.f;
   const blank = (v) => v == null || v === '';
+  assertRouteTarget(f, d.route, '要失效的事實');
+  if (!blank(d.route)) {
+    const r = routeEndWhy(db, sp, f, d, '失效的時間點');
+    if (r.why) return hold(db, op, ...r.why);
+    if (unitTimeProblem(db, sp, blank(f.valid_from) ? null : f.valid_from, d.at)?.problem === 'inverted') {
+      return hold(db, op, 'fact_time_inverted', f.id, `失效之後事實 ${f.id} 會變成開始（${f.valid_from}）晚於結束（${d.at}）`);
+    }
+    addEvent(db, { id: op.id, space: sp.id, factId: f.id, kind: 'end', route: d.route, at: d.at, byFact: d.by, status: r.ended ? 'ignored' : 'active', op });
+    return undefined;
+  }
   const end = (status) => addEvent(db, { id: op.id, space: sp.id, factId: f.id, kind: 'end', at: d.at, byFact: d.by, status, op });
   if (!blank(f.valid_to) && cmpAt(db, sp.id, f.valid_to, d.at) <= 0) { end('ignored'); return undefined; }
   const tp = unitTimeProblem(db, sp, blank(f.valid_from) ? null : f.valid_from, d.at);
@@ -871,6 +898,7 @@ export const HANDLERS = {
   resolve_conflict: resolveConflict,
   mark_doc_synced: markDocSynced,
   ...decideHandlers, // Task 10：decide、reject、reopen（decide.mjs）
+  ...routeHandlers, // create_route、update_route（routes.mjs）
   batch: applyBatch, // Task 11：批次操作（設計 5.11）
 };
 
@@ -1017,7 +1045,8 @@ RESOLVERS.corrected_target = (db, row, choice) => {
 // 套用層對 2 與 3 用同一套語意，差別只在讓只懂版本 2 的程式停下。版本 4（Task 8）：等級、作品範圍、出處與 correct（registry.mjs 的 V4_FIELDS、V4_WHEN），
 // 套用層對 2 到 4 用同一套語意（新欄位沒出現就等於沒給），差別只在讓只懂到版本 3 的程式停下。
 // 版本 5：說詞與信念（beliefs.mjs），只有用到那些欄位的操作才寫。
-export const OP_VERSION = 5;
+// 版本 6：路線（routes.mjs），只有用到路線的操作才寫。
+export const OP_VERSION = 6;
 
 // 看得到操作但看不懂（格式版本高於程式支援，或類型不認得）：必須停下，不可略過、不可記成已處理。
 // 跟「看得懂但資料有誤」（一般 Error，重播時略過並警告）分開。

@@ -234,10 +234,10 @@ test('Store.supersede：同一時間點丟「請用 correct」；已不成立丟
   s.close();
 });
 
-test('supersede 帶非空 route：Store 丟「路線在第 2 步才開放」；較私下的資訊不能取代較公開的事實', () => {
+test('supersede 帶非空 route：路線不存在就丟錯；較私下的資訊不能取代較公開的事實', () => {
   const { s, 甲 } = story();
   const f = s.remember('s1', { ...W, subjectId: 甲, predicate: '住在', objectText: '城裡', validFrom: 't2' }).factId;
-  assert.throws(() => s.supersede('s1', f, { ...W, at: 't6', route: 'r1' }), /路線在第 2 步才開放/);
+  assert.throws(() => s.supersede('s1', f, { ...W, at: 't6', route: 'r1' }), /找不到路線：r1/);
   assert.throws(() => s.supersede('s1', f, { ...W, audience: 'person:乙', at: 't6' }), /不能用較私下的資訊改動較公開的事實/);
   s.close();
 });

@@ -22,6 +22,12 @@ function usesStance(type, d) {
   return type === 'remember' ? has(d) : (type === 'supersede' || type === 'correct') && has(d.fact);
 }
 
+// 版本 6：帶了路線（route）的寫入，或批次裡任一筆子操作用到路線
+function usesRoute(type, d) {
+  if (type === 'batch') return (d.ops ?? []).some((o) => /_route$/.test(o.type) || usesRoute(o.type, o.data ?? {}));
+  return !blank(d.route);
+}
+
 export function knownFields(type) {
   const e = INVENTORY[type];
   const known = new Set([...Object.keys(e.creates).filter((k) => k !== 'open'), ...Object.keys(e.refs), ...e.plain,
@@ -52,7 +58,8 @@ export function checkOp(op, kind, axis = 'chapter') {
   const want4 = (e.v4Fields ?? []).some((k) => d[k] !== undefined) ? 4 : want3;
   // 版本 5：說詞與信念的欄位（新事實在 data、supersede／correct 的 data.fact，或批次裡任一筆子操作）有值就要寫版本 5
   const want5 = usesStance(op.type, d) ? 5 : want4;
-  if ((op.v ?? 1) !== want5) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want5}）：${JSON.stringify(op)}`);
+  const want6 = usesRoute(op.type, d) ? 6 : want5;
+  if ((op.v ?? 1) !== want6) throw new Error(`${op.type}（${kind} 空間）的格式版本不是盤點表寫的（要 ${want6}）：${JSON.stringify(op)}`);
   if (op.type === 'supersede') checkSupersedeFact(op, axis);
   if (op.type === 'correct' && op.data?.fact !== undefined) checkSupersedeFact(op, axis, COR_FACT_FIELDS);
   for (const [f, r] of Object.entries(e.refs)) {
