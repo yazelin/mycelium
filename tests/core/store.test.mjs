@@ -102,7 +102,7 @@ test('壞的 audience 在寫檔前就被擋下', () => {
 test('addAlias 太短丟錯；findByHandle', () => {
   const s = openStore(mkdirs());
   const { a } = seed(s);
-  assert.throws(() => s.addAlias(SP, a, '小'), /別名至少兩個字/);
+  assert.throws(() => s.addAlias(SP, a, ' '), /別名/);
   s.addAlias(SP, a, '@xiaoyu', { platform: 'line', isHandle: true });
   assert.deepEqual(s.findByHandle(SP, 'line', '@XiaoYu'), { entityId: a, resolvedId: a });
   assert.equal(s.findByHandle(SP, 'line', '@nobody'), null);

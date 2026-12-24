@@ -163,6 +163,10 @@ npx github:yazelin/mycelium sync
 - 不分作品被更正的事實不能再取代或失效，要接著改就對更正後的新事實操作；新事實的結束沿用舊事實的終止（例如舊事實之後被取代，新事實也在那個時間點結束）；作品範圍的更正，新事實自己被取代之後就不再沿用（那部作品有自己的時間線，查那部作品時原事實往下的取代不呈現）。兩台裝置一台更正、一台取代同一條事實時，後到者擱置成待決衝突 `corrected_target`。
 - 被更正的事實不再出現在查詢結果裡。引用它的事實（受詞鏈三層內）照樣回傳，但帶 `needs_review: true`，`recall` 的文字也會註明待審閱；`correct` 會回傳這些事實（`affected`），`affected_facts` 隨時可以再列一次（要帶 `audiences`）。
 - 作品範圍 `work`：事實可以只屬於某部作品（例如續作）。查詢帶 `work` 時只看那部作品與它的前作鏈範圍內的事實；在續作範圍內的更正只影響查續作的結果，原作照舊。更正的新事實的作品要等於更正的範圍（不分作品的更正，新事實的作品沿用舊事實的）。取代（`supersede`、`remember` 的 `supersedes`）的新事實作品要等於舊事實的作品，沒給時沿用舊事實的；要在續作另走時間線，先在續作範圍更正舊事實，再取代那條更正後的新事實。更正的新事實若在它自己的作品裡會被更具體的更正蓋過，寫入會被拒絕，請改更正蓋過它的那條。同一條事實可以同時有不同範圍的更正（例如原作勘誤一筆、續作另外改一筆），帶 `work` 查詢時取作品鏈上範圍最具體的那筆（續作的蓋過原作的，原作的蓋過不分作品的），每部作品只查到一種說法；不帶 `work` 的查詢照舊列出各作品的說法。同一範圍只能有一筆生效的更正。
+- `work` 在讀取工具、`supersede`、`diverge`、`correct` 與匯入裡可以給作品的 id 或標題；同名的作品不只一部時會報錯並列出 id。
+- `diverge`：續作從某個時間點起跟原作走不同的發展。一次寫入兩筆（在續作範圍照抄舊事實，再從那個時間點取代它），原作與那個時間點之前都不受影響。已定案的舊事實不能直接用，要先在續作範圍更正並由作者定案。
+- 單字稱呼：小說空間的別名可以只有一個字，只在 `recall` 用 `names` 指名時比對，不拿來掃 `text`（一個字會誤中別的詞）；社交空間的別名至少兩個字。
+- `recall` 的摘要文字裡，時間點有標籤時寫成「標籤［id］」；查詢的 `at` 要給 id。
 
 ### 出處位置與待修復紀錄（小說空間）
 
@@ -176,12 +180,12 @@ npx github:yazelin/mycelium sync
 
 - 作者拍板的等級 `decided` 只能用定案寫出，一般寫入與匯入寫不出來。定案一定要帶確認來源 `{ channel, ref, by, at, quote? }`，`channel` 是四種之一：`review_page`（本機審閱頁）、`cli`（命令列 `decide` 的終端機確認）、`commit`（設定文件裡標「作者定」的提交）、`conversation`（作者在對話裡說了算，由 agent 轉述；`quote` 必填，是作者的原話）。
 - MCP 的 `decide`、`reject` 只收 `conversation`。轉述的定案另外標成「轉述」，列在 `list_review` 的 `relayed` 給作者事後覆核；作者用命令列再定案一次就不再列。
-- `commit` 來源要給設定文件所在的 git repo：提交要存在、事實要有出處位置，那個提交裡出處檔案找得到引用文字，而且引用文字所在的那一段（前後以空行為界）含「作者定」。
+- `commit` 來源要給設定文件所在的 git repo：提交要存在、事實要有出處位置，那個提交裡出處檔案找得到引用文字，而且引用文字所在的那一段標了作者定。一段以空行或標題為界；表格一列自成一段，清單一項（含續行，不含下層項目）自成一段，別列的標記不算。認得的寫法：「作者定」「作者選定」「作者拍板」「作者確認」「作者更正」，中間可以夾日期（「作者 2026-01-02 定」）；「待作者定」「作者未定」這類還沒定的不算。
 - `reject`：作者說這條不要。之後任何查詢都不回傳它，引用它的事實也整筆不呈現。取代或結束了別條事實的事實不能退回（退回不會還原被它取代、結束的事實），會被拒絕；訊息只說有幾筆、不帶任何 id，作者用命令列 `review --blocked` 看細節。已被更正的事實不能定案，訊息同樣不帶 id。定案與退回其他被擋的情況（已定案要退回、已退回要定案、重複退回、找不到或被擱置）也都是固定文字、不帶 id，找不到與看不到用同一句「找不到這條事實，或你沒有權限」；`review --blocked` 的第一行列出這條事實目前的等級與狀態。
 - 定案過的要先重開才能退回，退回的要先重開才能定案。重開（程式裡是 `reopen`）回到定案前的等級，只給作者本機用，MCP 沒有這個工具。
 - 兩台裝置一台定案、一台更正同一條事實時，後到者擱置成待決衝突：更正等級低於定案是 `canon_downgrade`，定案碰上已生效的更正是 `decide_on_corrected`；一台定案、一台退回是 `decide_reject`。
 - 各種列表輸出裡指向別條事實的欄位（`superseded_by`、`corrected_by`、事件的 `byFact`），目標整筆看得到（含客體引用鏈）才帶 id，否則是 `null`。
-- `list_review`（要帶 `audiences`）：`relayed` 轉述的定案、`proposedEndsHigher` 由 `proposed` 結束了 `source` 或 `decided` 的事件（新事實是 `proposed`，或失效沒有給 `by`）、`unrated` 等級是 `proposed` 的事實、`pendingConflicts` 待決衝突數、`repairs` 待修復數。只列看得到的。
+- `list_review`（要帶 `audiences`）：`relayed` 轉述的定案、`proposedEndsHigher` 由 `proposed` 結束了 `source` 或 `decided` 的事件（新事實是 `proposed`，或失效沒有給 `by`）、`unrated` 等級是 `proposed` 的事實（不分作品已被更正的舊說法不列）、`pendingConflicts` 待決衝突數、`repairs` 待修復數。只列看得到的。
 - 核心保證的是每一條 `decided` 都有可以回頭查核的確認來源。有終端機權限的 agent 仍可能偽造提交或終端輸入，核心擋不住。
 
 ### 新操作一覽（故事記憶 1a）
@@ -195,9 +199,10 @@ npx github:yazelin/mycelium sync
 | `resolve_conflict` | 2 | 決定一筆待決定衝突 | `resolve_conflict` |
 | `supersede` | 2（新事實帶等級、作品、出處時 4） | 從某個時間點起取代事實 | `supersede` |
 | `correct` | 4 | 更正、撤回一條事實 | `correct` |
+| （`batch`，內含 `correct` 與 `supersede`） | 4 | 續作從某個時間點起另走，原作照舊 | `diverge` |
 | `mark_doc_synced` | 4 | 文件改好了，清掉待修復 | `mark_doc_synced` |
 | `decide`、`reject`、`reopen` | 4 | 定案、退回、重開 | `decide`、`reject`（MCP 只收對話來源）；命令列 `decide`；`reopen` 只在作者本機 |
-| `batch` | 4 | 一批子操作整批套用 | `import_story`；命令列 `import` |
+| `batch` | 4 | 一批子操作整批套用 | `import_story`、`diverge`；命令列 `import` |
 | `create_space`、`set_chapters` | 帶章節清單時 2 | 建空間、換章節清單 | 命令列 `init`、`chapters`；`set_chapters` |
 | `remember` | 1（帶等級、作品、出處或 `docSync` 時 4） | 原有語意不變 | `remember` |
 | `invalidate`、`create_entity`、`add_alias`、`log_episode`、`merge` 等其他原有類型 | 1 | 原有語意不變 | 原有工具 |
@@ -252,14 +257,15 @@ npx github:yazelin/mycelium decide --space <id> --fact <事實 id>
 
 一份 JSONL 整批匯入成一筆批次（上一節），任何一行有錯就整批不寫，錯誤逐行列出 `第 n 行：…`。MCP 工具是 `import_story { space, text, label }`，命令列是 `mycelium import --space <id> --file <路徑>`，程式裡是 `core/import.mjs` 的 `importStory(store, space, text, { label, author })`（只解析不寫入用 `parseStory(text)`）。範例檔在 `tests/core/fixtures/story-demo.jsonl`（甲、乙、丙、丁的虛構小故事）。
 
-- **每行**：`{ "type": <操作類型>, "data": <該操作的 data>, "authorDecided"?: true }`。空行與 `#` 開頭的行略過。類型只收：`insert_time_point`、`update_time_point`、`create_unit`、`update_unit`、`create_entity`、`add_alias`、`log_episode`、`remember`、`supersede`、`correct`、`invalidate`。
+- **每行**：`{ "type": <操作類型>, "data": <該操作的 data>, "authorDecided"?: true }`。空行與 `#` 開頭的行略過。類型只收：`insert_time_point`、`update_time_point`、`create_unit`、`update_unit`、`create_entity`、`add_alias`、`log_episode`、`remember`、`supersede`、`diverge`、`correct`、`invalidate`。`diverge` 的 `data` 是 `{ oldFactId, work, at, fact }`，匯入器展開成更正與取代兩筆。
 - **區域代號**：`@` 開頭的字串。寫在該行自己建立的紀錄的 id（`entityId`、`unitId`、`factId`、`aliasId`、`episodeId`，`supersede`／`correct` 的 `fact.factId`）是定義，換成新的 id；寫在其他欄位是引用，要在前面的行定義過（同一行不算）。同一個代號只能定義一次。文字欄位（`name`、`summary`、`title`、`label`、`alias`、`body`、`predicate`、`objectText`、`reason`、`quote`、`locator`、`path`、`source`、`object.text`）裡的 `@` 照原樣保存。定義欄位省略時自動給新 id。
 - **匯入器補的欄位**：建立身分（名稱以 `Gen` 結尾的欄位）跟單筆寫入一樣由匯入器補，檔案裡不能給；小說空間的等級沒給是 `proposed`；取代、更正的新事實沒給作品時沿用舊事實的；敘事單位沒給排序鍵時排在同一層最後；主詞可以寫 `subject: { kind, id }`，客體可以寫 `objectText` 等舊欄位或 `object`，匯入器換成各空間寫入時的形狀。`remember` 帶 `supersedes` 沒給作品時沿用舊事實的作品，並跟單筆寫入一樣檢查作品一致；`correct` 的新事實沒給的主詞、謂詞、客體、可見範圍沿用舊事實，沿用時可見範圍不能比舊事實寬，這次根據的 `audience` 也不能比舊事實私下。`sourceEpisode` 要是這個空間的紀錄（同一批前面建立的也可以）。`supersede` 的新事實、`invalidate` 跟單筆寫入一樣做根據範圍檢查：新事實的 `audience`（`invalidate` 可以在 data 裡給 `audience`，只用來檢查、不寫進操作，沒給就是 `public`）比要改的事實私下就拒絕，作者入口也一樣。
 - **不能直接定案**：`canon: "decided"` 被拒（`匯入不能直接定案，請標 authorDecided`）。作者定的事實標 `authorDecided: true`，照它的等級（`source` 或 `proposed`）寫入，回傳的 `pendingDecide` 列出這些事實，作者再用 `decide` 定案。
 - **重複匯入**：帶 `sourceRef` 的 `remember`，空間裡已有出處的 `path`、`quote_hash` 相同，而且主體、謂語、客體、可見範圍都相同的事實，這一行略過（`skipped` 加一），後面的行引用它的代號就對到既有的那條。只比同一個可見範圍的事實。全部略過時不寫批次，`batchId` 是 `null`。
 - **作品**：小說空間裡沒有任何作品、檔案裡也沒有時，最前面自動補一部（標題取空間名稱）。社交空間不補。
 - **既有的事實**：MCP 的 `import_story` 只能取代、更正、失效這一批真正新建的事實（`remember` 的 `supersedes` 也一樣；只算 `remember` 與帶 `fact` 的 `supersede`、`correct` 建立的事實，重複而略過的那行對到的既有事實不算），既有的事實請用 `supersede`、`correct`、`invalidate` 工具，它們寫入前會檢查可見範圍與變寬；違反的那一行回固定文字，不帶 id。作者在本機用命令列 `import` 沒有這項限制。
-- **限制**：`supersede` 的新事實不會沿用舊事實的主詞、謂詞（單筆寫入會），要寫齊；缺了會被拒絕，不會寫錯資料。重複匯入只對帶出處的 `remember` 略過；時間點、敘事單位、人物、別名、紀錄、取代、更正、失效每次都照寫（同名時間點、重複取代會被拒絕，人物會多一筆），要重匯的檔案請只放事實，其餘用 Store 或工具先建好。一批超過 50 MB 或 999999 筆會被拒絕，請分卷匯入。
+- **沿用**：`supersede`、`diverge` 的新事實沒給的主詞、謂詞沿用舊事實（跟單筆寫入一樣），受詞要寫；沿用時可見範圍不能比舊事實寬。
+- **限制**：重複匯入只對帶出處的 `remember` 略過；時間點、敘事單位、人物、別名、紀錄、取代、更正、失效每次都照寫（同名時間點、重複取代會被拒絕，人物會多一筆），要重匯的檔案請只放事實，其餘用 Store 或工具先建好。一批超過 50 MB 或 999999 筆會被拒絕，請分卷匯入。
 
 從作者的 Markdown 設定轉成 JSONL 由 agent 負責，核心只收 JSONL。檢查清單（設計第七節）：
 

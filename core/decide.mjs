@@ -196,8 +196,28 @@ RESOLVERS.decide_reject = (db, row, choice) => {
 };
 
 // ---- commit 來源的寫入前檢查（Store 用）----
+// 作者定的標記：「作者定」「作者選定」「作者拍板」「作者確認」「作者更正」，中間可以夾日期（「作者 2026-01-02 定」）。
+// 還沒定的不算（待作者定、等作者確認、不是作者定），「作者定義」「作者定期」這類別的詞也不算。
+const DATE = String.raw`(?:(?:\d{4}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?)`;
+export const AUTHOR_MARK = new RegExp(String.raw`(?<!待|未經|等|請|需|須|由|非|不是|沒有)作者(?:本人)?\s*${DATE}?\s*(?:已)?(?:定(?!義|期|位|時|價|前)|(?:選定|拍板|確認|更正)(?!前))`, 'u');
+
+// 第 i 行（從 0 起算）所在的那一段，回 [起, 迄]。以空行、標題為界；表格一列自成一段，清單一項（含它的續行，不含下層的項目）自成一段：
+// 整張表、整串清單常常沒有空行，一起算的話，別列的標記會讓沒標的那一列也過關。
+const ROW = /^\s*\|/u;
+const ITEM = /^\s*(?:[-*+]|\d+[.)、])\s+/u;
+const HEAD = /^#{1,6}\s/u;
+export function blockAt(lines, i) {
+  const wall = (l) => l === undefined || l.trim() === '' || ROW.test(l) || HEAD.test(l);
+  if (wall(lines[i])) return [i, i];
+  let a = i;
+  let b = i;
+  while (!ITEM.test(lines[a]) && !wall(lines[a - 1])) a--;
+  while (!wall(lines[b + 1]) && !ITEM.test(lines[b + 1])) b++;
+  return [a, b];
+}
+
 // 要有 repoDir；提交存在；事實有出處位置；那個提交裡出處檔案的內容用 locate 找得到引用文字（match 或 moved，同一個檔），
-// 而且引用文字所在的那一段（前後以空行為界）含「作者定」。任一項不成立就丟錯並說明是哪一項。
+// 而且引用文字所在的那一段（blockAt）標了作者定（AUTHOR_MARK）。任一項不成立就丟錯並說明是哪一項。
 export function verifyCommit({ repoDir, ref, sourceRefJson }) {
   if (typeof repoDir !== 'string' || repoDir === '') throw new Error('確認來源是 commit 時要給 repoDir（設定文件所在的 git repo）');
   if (typeof ref !== 'string' || !/^[0-9a-f]{4,64}$/i.test(ref)) throw new Error(`commit 來源的 ref 要是提交雜湊：${JSON.stringify(ref)}`);
@@ -219,11 +239,8 @@ export function verifyCommit({ repoDir, ref, sourceRefJson }) {
     throw new Error(`提交 ${ref} 的 ${sref.path} 裡找不到引用的文字（${at.state}）`);
   }
   const lines = text.split(/\r\n|\n|\r/u);
-  let a = at.line - 1;
-  let b = at.line - 1;
-  while (a > 0 && lines[a - 1].trim() !== '') a--;
-  while (b < lines.length - 1 && lines[b + 1].trim() !== '') b++;
-  if (!lines.slice(a, b + 1).join('\n').includes('作者定')) {
+  const [a, b] = blockAt(lines, at.line - 1);
+  if (!AUTHOR_MARK.test(lines.slice(a, b + 1).join('\n'))) {
     throw new Error(`提交 ${ref} 的 ${sref.path} 第 ${a + 1} 到 ${b + 1} 行（引用文字所在的那一段）沒有標「作者定」`);
   }
 }

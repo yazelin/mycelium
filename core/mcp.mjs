@@ -9,8 +9,8 @@ const PUBLIC_ONLY = '人物名稱、摘要與合併視為公開資訊，只能�
 const NARROW = '較私下的資訊不能改動較公開的事實：只有寫入範圍與舊事實相同，或寫入範圍是 public，才能取代（supersedes）或讓它失效。';
 const AUD_WRITE = "可見範圍標籤：'public'、'person:<人物 id>'、'group:<名稱>'、'role:<名稱>'。";
 const CANON = "canon 是出處等級（只用在小說空間；社交空間給了會被拒絕）：'source' 原作明文、'derived' 從明文推算、'proposed' AI 補的、作者還沒看（預設）。作者拍板的 decided 不能用這裡寫。";
-const WORK_W = '作品範圍：作品的單位 id（可省；省略表示各作品共用）。只屬於某部作品（例如續作）的設定才給。';
-const WORK_R = '作品的單位 id（可省）：給了只回這部作品（含它的前作鏈）範圍內的事實，續作的更正會蓋過原作的說法。';
+const WORK_W = '作品範圍：作品的單位 id 或標題（可省；省略表示各作品共用）。只屬於某部作品（例如續作）的設定才給。';
+const WORK_R = '作品的單位 id 或標題（可省）：給了只回這部作品（含它的前作鏈）範圍內的事實，續作的更正會蓋過原作的說法。';
 const SOURCE_REF = { type: 'object', description: '出處位置：{ path, locator, quote_len, quote_hash, context_hash, commit? }。canon 是 source 或 derived 時必填，proposed 可省。path 是文件資料夾底下 / 分隔的相對路徑；locator 寫 L 加行號（例 L42）才能驗位置；quote_len 是引用文字正規化（NFKC、去掉所有空白）後的字數；quote_hash 是 sha256: 加正規化後引用文字的 sha256 十六進位；context_hash 是 sha256: 加前 16 字與後 16 字各自 sha256 的前 32 個十六進位字元。' };
 
 const DOC_SYNC = { type: 'string', enum: ['pending'], description: "待修復紀錄（只用在小說空間）：給 'pending' 表示事實改了、設定文件還沒跟著改，會出現在 list_repairs；文件改好後用 mark_doc_synced 清掉。" };
@@ -52,7 +52,7 @@ export const TOOLS = [
   },
   {
     name: 'add_alias',
-    description: '替人物加別名、綽號或平台帳號（isHandle）。私下得知的綽號請把 audience 設成 person:<對象>。',
+    description: '替人物加別名、綽號或平台帳號（isHandle）。社交空間的別名至少兩個字；小說空間可以加單字稱呼，只有 recall 用 names 指名時比對，不會拿來掃 text。私下得知的綽號請把 audience 設成 person:<對象>。',
     inputSchema: obj({ space, entityId: S, alias: S, platform: S, isHandle: { type: 'boolean' }, audience: { ...S, description: AUD_WRITE } },
       ['space', 'entityId', 'alias']),
     run: (st, a) => ({ aliasId: st.addAlias(a.space, a.entityId, a.alias, a) }),
@@ -95,6 +95,19 @@ export const TOOLS = [
       canon: { ...S, description: CANON }, work: { ...S, description: `${WORK_W}省略時沿用舊事實的作品。` }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
     ['space', 'oldFactId', 'at', 'audience', 'author']),
     run: (st, a) => st.supersede(a.space, a.oldFactId, a),
+  },
+  {
+    name: 'diverge',
+    description: '續作從某個時間點起，跟原作的發展不同（原作照舊、那個時間點之前續作也照舊）。只用在小說空間。work 必填：以原作為本的那部作品；'
+      + '其他參數同 supersede。一次寫入兩筆：在續作範圍照抄舊事實，再從 at 起取代它。從頭就不同（同一個時間點的另一種說法）用 correct 給 work。'
+      + `已定案的舊事實不能用。回傳 { factId, copyFactId }。${NARROW}`,
+    inputSchema: obj({ space, oldFactId: S, work: { ...S, description: '續作的單位 id 或標題（必填）' }, at: { ...S, description: '從什麼時候起不同（必填）' },
+      predicate: S, subjectId: S, subject: { type: 'object', description: '新事實的主詞引用（可省，沿用舊事實）' },
+      objectEntity: S, objectText: S, objectFact: S, object: { type: 'object', description: '新事實的受詞引用，格式同 remember' },
+      validTo: S, reason: S, audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S,
+      canon: { ...S, description: CANON }, sourceRef: SOURCE_REF, docSync: DOC_SYNC },
+    ['space', 'oldFactId', 'work', 'at', 'audience', 'author']),
+    run: (st, a) => st.diverge(a.space, a.oldFactId, a),
   },
   {
     name: 'correct',
@@ -290,7 +303,7 @@ export const TOOLS = [
   },
   {
     name: 'recall',
-    description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要。${AUD_READ}`,
+    description: `開口前先喚醒記憶：依文字或人物名稱取回相關人物、事實與片段，並附一段可直接放進上下文的摘要（時間點有標籤時寫成「標籤［id］」，at 要給 id）。${AUD_READ}`,
     inputSchema: obj({ space, text: S, names: { type: 'array', items: S }, at: S, audiences, hops: { type: 'integer' }, maxChars: { type: 'integer' },
       work: { ...S, description: WORK_R },
       noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
@@ -324,7 +337,7 @@ export const TOOLS = [
   {
     name: 'import_story',
     description: '整批匯入一份 JSONL（設計第七節）：每行 {"type": 操作類型, "data": 該操作的 data, "authorDecided"?: true}，空行與 # 開頭的行略過。'
-      + '類型：insert_time_point、update_time_point、create_unit、update_unit、create_entity、add_alias、log_episode、remember、supersede、correct、invalidate。'
+      + '類型：insert_time_point、update_time_point、create_unit、update_unit、create_entity、add_alias、log_episode、remember、supersede、diverge、correct、invalidate。'
       + '區域代號用 @ 開頭（例 @甲、@f1）：寫在該行自己的 entityId、unitId、factId、aliasId、episodeId 或 fact.factId 是定義，其他欄位是引用（要先定義）。'
       + '整批一次寫入，任何一行有錯就整批不寫，錯誤逐行列出「第 n 行：…」。不能直接寫 decided：作者定的事實標 authorDecided，回傳的 pendingDecide 交給作者定案。'
       + '帶 sourceRef 的 remember 已有內容相同的事實（同一個可見範圍）就略過。這裡只能取代、更正、失效同一份檔案裡新建的事實；既有的事實用 supersede、correct、invalidate。'

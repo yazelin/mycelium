@@ -49,7 +49,7 @@ function openAndCheck(cfg) {
   const s = openStore(cfg);
   const snap = want();
   const got = snapshotStore(s);
-  assert.deepEqual(got.queries, snap.results);
+  assert.deepEqual(undoSingleCharRecall(s, got.queries, snap.results).queries, snap.results);
   assert.deepEqual(got.tables, snap.tables);
   assert.equal(version(s.db), SCHEMA_VERSION);
   const dump = dumpDb(s.db);
@@ -145,6 +145,7 @@ test('重播到一半當機（只套用了前幾筆）：下次開啟補完，�
 import { _hooks, SCHEMA_DERIVED, SCHEMA_VECTORS, SCHEMA_FINGERPRINT, schemaFingerprints, NewerDbError, REPLAY_REV } from '../../core/sqlite.mjs';
 import { mkOp, baseOps } from './helpers/threeway.mjs';
 import { mkTmp } from './helpers/tmp.mjs';
+import { undoSingleCharRecall } from './helpers/v3-diff.mjs';
 
 // 做出「只有待決定衝突、還沒有時間點」那個開發版本開過的庫檔：
 // 沒有 time_points、spaces 沒有 tp_incremental、沒有 meta（所以沒有指紋）；applied 記著全部操作、清單裡沒有 x。

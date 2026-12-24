@@ -265,7 +265,7 @@ export const INVENTORY = {
   // Task 11：批次操作（設計 5.11）。一律版本 4；子操作各自是本表的一列，emitBatch 試跑時逐筆過 op-check（子操作的欄位、版本照各自那一列核對）。
   // 批內的依賴用 core/oprefs.mjs 的 producedIds／referencedIds：引用到同批被擱置的子操作建立的紀錄，一併擱置成 batch_dependent。
   batch: {
-    writers: ['emitBatch'], tools: ['import_story'],
+    writers: ['emitBatch', 'diverge'], tools: ['import_story', 'diverge'],
     v: { story: 4, social: 4 },
     creates: {},
     refs: {},
@@ -366,7 +366,7 @@ export const CONVERSIONS = [
 // MCP 工具 → 它寫出的操作類型（只讀的工具是空陣列）。
 export const TOOL_OPS = {
   log_episode: ['log_episode'], upsert_entity: ['create_entity', 'update_entity'], add_alias: ['add_alias'], remember: ['remember'],
-  invalidate: ['invalidate'], supersede: ['supersede'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
+  invalidate: ['invalidate'], supersede: ['supersede'], diverge: ['batch'], correct: ['correct'], affected_facts: [], list_events: [], merge_entities: ['merge'], unmerge: ['unmerge'], list_merges: [], resolve_merge: ['resolve_merge'],
   list_conflicts: [], resolve_conflict: ['resolve_conflict'], set_chapters: ['set_chapters'], list_time_points: [],
   insert_time_point: ['insert_time_point'], update_time_point: ['update_time_point'], move_time_point: ['move_time_point'],
   remove_time_point: ['remove_time_point'], create_unit: ['create_unit'], update_unit: ['update_unit'], move_unit: ['move_unit'],

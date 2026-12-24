@@ -211,3 +211,28 @@ RESOLVERS.double_correct = correctResolver('dc_resolve', (db, { row, second, sp,
   }
   return null;
 });
+
+// ---- 續作從某個時間點另走（Store.diverge、匯入的 diverge 行共用）----
+// 作法是一批兩筆：先在續作範圍更正舊事實（內容照抄，讓續作有自己的時間線），再從 at 起取代那條照抄的事實。不需要新的操作類型。
+// 回照抄那筆更正要帶的 { reason, fact }（不含 factId）；不能這樣做就丟錯。看得到舊事實才呼叫（呼叫端先查可見範圍）。
+export function divergeCopy(db, old, work) {
+  const blank = (v) => v == null || v === '';
+  if (blank(work)) throw new Error('另走時間線要給作品（work）');
+  if (!blank(old.work) && old.work === work) throw new Error('這條事實本來就屬於這部作品，直接用 supersede 取代就好');
+  if (!blank(old.work) && !workChain(db, work).includes(old.work)) {
+    throw new Error(`作品 ${work} 不是以這條事實的作品（${old.work}）為本，查不到這條事實，沒有時間線可以另走`);
+  }
+  const prev = db.prepare("SELECT by_fact FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS ?").get(old.id, work);
+  if (prev) {
+    throw new Error(prev.by_fact ? `這條事實在這部作品已經另有說法（${prev.by_fact}），請直接用 supersede 取代那一條`
+      : '這條事實在這部作品已經撤回，沒有時間線可以另走');
+  }
+  if (old.canon === 'decided') {
+    throw new Error('這條事實已經定案，續作要另走請先在續作範圍更正並由作者定案，再取代那一條');
+  }
+  const fact = { audience: old.audience };
+  if (!blank(old.canon)) fact.canon = old.canon;
+  if (!blank(old.source_ref_json)) fact.sourceRef = JSON.parse(old.source_ref_json);
+  for (const [k, v] of [['sourceEpisode', old.source_episode], ['confidence', old.confidence], ['author', old.author]]) if (!blank(v)) fact[k] = v;
+  return { reason: '內容照舊；這部作品從之後的時間點起另走', fact };
+}

@@ -15,9 +15,9 @@ import { currentIds, pointRefs, orderViolation, pointNode, newlyInverted } from 
 import { keyBetween } from './ordkey.mjs';
 import { rankFor, cmpAt, activeTerms, activeSupersedes, endedAt, inheritedTerm } from './events.mjs';
 import { checkConfirmation, verifyCommit, activeCorrections, endsByFact } from './decide.mjs';
-import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy } from './canon.mjs';
+import { checkCanon, checkSourceRef, needSourceRef, checkDocSync, rankOf, globalCorrect, workMismatchWhy, divergeCopy } from './canon.mjs';
 import { siblings, orderedUnits, toUnit, wouldCycle, unitFieldValue, checkKindLevel, checkPresent, unitTimeProblem,
-  ROUTE_CLOSED, workChain } from './units.mjs';
+  ROUTE_CLOSED, workChain, workIdOf } from './units.mjs';
 
 const AUDIENCE_RE = /^(public|(person|group|role):.+)$/u;
 // 重建時清空的資料表（不含 vectors）。新增衍生資料表時要同時加進這裡與 sqlite.mjs 的 DERIVED。
@@ -181,8 +181,12 @@ function checkAudience(a) {
   if (typeof a !== 'string' || !AUDIENCE_RE.test(a)) throw new Error(`未知的可見範圍：${a}`);
 }
 
-function checkAliasText(alias) {
-  if ([...nameKey(alias)].length < 2) throw new Error('別名至少兩個字');
+// 小說空間收單字稱呼（只在指名查詢時比對，不拿來掃文字，見 query.mjs 的 scanNames）；社交空間照舊至少兩個字。
+function checkAliasText(db, space, alias) {
+  const n = [...nameKey(alias)].length;
+  const story = db.prepare('SELECT kind FROM spaces WHERE id = ?').get(space ?? null)?.kind === 'story';
+  if (story && n === 0) throw new Error('別名不能是空的');
+  if (!story && n < 2) throw new Error('別名至少兩個字');
 }
 
 // 根據的資訊範圍不能比要改動的事實更私下（public 一律放行）。訊息帶的是呼叫端自己給的 id。
@@ -200,7 +204,7 @@ function checkWidthOf(db, space, writeAud, factId) {
 // 各方法用的是同一組函式（checkAudience、checkTime、checkAliasText、checkWidth），不另寫一份。
 export const PRECHECKS = {
   add_alias(db, space, d) {
-    checkAliasText(d.alias);
+    checkAliasText(db, space, d.alias);
     if (d.audience != null) checkAudience(d.audience);
   },
   log_episode(db, space, d) {
@@ -302,7 +306,7 @@ const confirmationOf = (c) => Object.fromEntries(CONFIRMATION_KEYS.filter((k) =>
 export const WRITERS = ['createSpace', 'setChapters', 'insertTimePoint', 'updateTimePoint', 'moveTimePoint', 'removeTimePoint',
   'createUnit', 'updateUnit', 'moveUnit',
   'upsertEntity', 'addAlias', 'logEpisode', 'remember',
-  'invalidate', 'supersede', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
+  'invalidate', 'supersede', 'diverge', 'correct', 'mergeEntities', 'unmerge', 'resolveMerge', 'resolveConflict', 'markDocSynced',
   'decide', 'reject', 'reopen', 'emitBatch', 'setNoProactive'];
 // Store 物件上其餘的方法：只讀查詢（READONLY）與內部工具（INTERNAL）。新增方法一定要歸進 WRITERS、READONLY、INTERNAL 其中一份，
 // tests/core/ref-inventory.test.mjs 列舉 Store 上的每個方法核對；會寫操作的方法歸進 WRITERS，盤點表也要補一列。
@@ -413,11 +417,40 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     } finally { depth--; }
   });
 
+  // 把 fn 裡的好幾次寫入收成一筆批次（全有或全無）。fn 裡的 emit 只在 SAVEPOINT 裡試套、收下內容，後一筆看得到前一筆的結果；
+  // 收完一律回滾，再由 emitBatch 用同一個批次 id 正式寫出，子操作的建立身分才對得上。
+  let capture = null;
+  const asBatch = (space, label, fn) => locked(() => {
+    if (capture) throw new Error('內部錯誤：批次裡不能再開批次');
+    const probe = { id: ulid(), dev: device, hlc: hlc.now(), space };
+    capture = { probe, subs: [] };
+    let subs;
+    let out;
+    db.exec('SAVEPOINT as_batch');
+    try {
+      out = fn();
+      subs = capture.subs;
+    } finally {
+      capture = null;
+      db.exec('ROLLBACK TO as_batch');
+      db.exec('RELEASE as_batch');
+    }
+    store.emitBatch(space, subs, { label, id: probe.id });
+    return out;
+  });
+
   // strict：這筆操作若在套用層被擱置成衝突，就當成寫入失敗（回滾、不寫進操作檔、丟錯）。
   // 自己寫出的操作不該一寫就變成待決定衝突；各方法的寫入前檢查會先給好懂的錯誤，這裡是最後一道。
   // keepHeld：被擱置成這些種類時照樣寫進操作紀錄、留成待決衝突（不當成寫入失敗）。Task 8 第二輪 I2：看不到舊事實的更正。
   // id、at：呼叫端先取好的操作 id 與 hlc（emitBatch 試跑時要用同一組，子操作的建立身分才對得上）。
   const emit = (type, space, data, { strict = false, v2 = false, keepHeld = [], id = null, at = null } = {}) => locked(() => {
+    if (capture) {
+      const v = opVersion(type, data);
+      const sub = expandSub(capture.probe, { type, data, ...(v >= 2 ? { v } : {}) }, capture.subs.length);
+      if (HANDLERS[type](db, sub, {}) === 'held') throw new Error('這次寫入跟現有資料衝突，沒有寫入');
+      capture.subs.push({ type, data });
+      return sub;
+    }
     const op = { id: id ?? ulid(), dev: device, hlc: at ?? hlc.now(), type, space, data };
     // 版本 2 的新操作才帶 v；版本 1 的操作維持沒有 v 欄，與舊程式寫的逐位元相同。v2：呼叫端要求一律寫版本 2（套用層靠版本分辨新舊語意）。
     // 版本 3（第五輪 I2）：帶了版本 2 程式會忽略的新引用欄位。
@@ -575,7 +608,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
   ];
 
   // 第五輪 C-1：取代的作品跟舊事實不同時的指引
-  const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實';
+  const WORK_ADVICE = '較寬會讓新事實出現在舊事實看不到的作品，較窄會截斷其他作品的時間線。要在續作另走，請先在續作範圍更正（correct 給 work）舊事實，再取代那條更正後的新事實；diverge 會一次做完這兩步';
 
   // Task 8 第二輪 C1：不分作品已被更正的事實不能再取代、失效（查不到它，新事實也不會跟著變）；
   // 取代類另外不能在更正它的新事實已被取代之後再取代它（之後的時間點會有兩種說法）。套用層同樣擱置成 corrected_target。
@@ -896,7 +929,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
     },
 
     addAlias(space, entityId, alias, { platform, isHandle, audience } = {}) {
-      checkAliasText(alias);
+      checkAliasText(db, space, alias);
       // 實體要在這個空間（第四輪 I5）：不然別名成了孤兒，findByHandle 還會回傳不存在的人物
       if (!get('SELECT 1 AS x FROM entities WHERE id = ? AND space IS ?', entityId ?? null, space ?? null)) throw new Error(`找不到人物：${entityId}（要在空間 ${space} 裡）`);
       const aliasId = ulid();
@@ -1167,6 +1200,7 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       if (route != null && route !== '') throw new Error(ROUTE_CLOSED);
       const sp = get('SELECT * FROM spaces WHERE id = ?', space ?? null);
       if (!sp) throw new Error(`找不到空間：${space}`);
+      work = workIdOf(db, space, work);
       const old = get('SELECT * FROM facts WHERE id = ? AND space = ?', oldFactId ?? null, space);
       if (!old) throw new Error(`找不到事實：${oldFactId}`);
       assertFactLive(space, [oldFactId], '要取代');
@@ -1232,6 +1266,22 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       return { factId };
     },
 
+    // 續作（work）從 at 起跟舊事實走不同的發展；原作照舊。舊事實不分作品、或屬於這部作品的前作。參數同 supersede，work 必填。
+    // supersede 給了不同的作品照樣拒絕（多半是寫錯作品），要另走就明確用這個方法。
+    diverge(space, oldFactId, { work, reason, ...rest } = {}) {
+      checkAudience(rest.audience);
+      const old = get('SELECT * FROM facts WHERE id = ? AND space = ?', oldFactId ?? null, space ?? null);
+      if (!old) throw new Error(`找不到事實：${oldFactId}`);
+      checkWidth(space, rest.audience, oldFactId);
+      const w = workArg(space, workIdOf(db, space, work)).work;
+      const copy = divergeCopy(db, old, w);
+      return asBatch(space, '續作另走', () => {
+        const { factId: copyId } = store.correct(space, oldFactId, { fact: copy.fact, work: w, reason: reason ?? copy.reason, audience: rest.audience });
+        const { factId } = store.supersede(space, copyId, { ...rest, work: w });
+        return { factId, copyFactId: copyId };
+      });
+    },
+
     // Task 8：更正（同一個命題、同一個時間點的另一種說法）。fact 省略是只撤回。新事實沒給的主體、謂詞、客體、可見範圍沿用舊事實；
     // 開始一律沿用舊事實（套用層做，不寫進操作）；舊事實已經結束而沒給 validTo 時，結束沿用舊事實的（寫進操作、帶節點）。
     // work：這次更正的範圍（作品）；新事實的作品依序取 fact.work、work、舊事實的作品。audience：這次根據的資訊範圍（比照 supersede 的 checkWidth）。
@@ -1248,7 +1298,8 @@ export function openStore({ dbPath, opsDir, autoCommit = true }) {
       checkWidth(space, audience, oldFactId);
       const story = sp.kind === 'story';
       if (fact != null && (typeof fact !== 'object' || Array.isArray(fact))) throw new Error(`fact 要是物件：${JSON.stringify(fact)}`);
-      const f = fact ?? null;
+      work = workIdOf(db, space, work);
+      const f = fact == null ? null : fact.work == null ? fact : { ...fact, work: workIdOf(db, space, fact.work) };
       if (f && f.route != null && f.route !== '') throw new Error(ROUTE_CLOSED);
       if (f && f.supersedes !== undefined) throw new Error('更正的新事實不能帶 supersedes（要取代請用 supersede）');
       if (f && canon !== undefined) throw new Error('有新事實時等級寫在新事實上（fact.canon），不另給 canon');
