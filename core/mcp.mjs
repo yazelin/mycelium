@@ -318,9 +318,11 @@ export const TOOLS = [
   },
   {
     name: 'scene_brief',
-    description: '小說空間：動筆寫一場之前先查。一次給：適用的規則、在場的人的狀態與關係、各人知道或誤信什麼、說過什麼、資訊落差、未收的伏筆（逾期在前）、讀者已經知道的、待審閱。'
-      + '最前面的檢查狀態是「不完整」時先看原因；最後一段寫裁掉幾筆、去哪查。「未記錄」不等於不知道，要用到就先問作者。'
-      + `給 unitId 就從那一場取時間與在場者；沒有單位時給 at、present，另給 beforeUnitId 才查得了伏筆與讀者已知。${AUD_READ}`,
+    description: '小說空間：動筆寫一場之前先查。列出規則、在場者的狀態與關係、各人知道什麼、資訊落差、未收的伏筆、讀者已知、待審閱。'
+      + '檢查狀態是「不完整」時先看原因；最後一段寫裁掉幾筆、去哪查。'
+      + '「未記錄」不等於不知道，要用到就先問作者。'
+      + '給 unitId 就從那一場取時間與在場者；'
+      + `沒有單位時給 at、present，另給 beforeUnitId 才查得了伏筆與讀者已知。${AUD_READ}`,
     inputSchema: obj({ space, unitId: { ...S, description: '要寫的那一場（id 或標題）' }, beforeUnitId: { ...S, description: '寫在哪個敘事單位之前（跟 unitId 擇一）' },
       at: { ...S, description: '時間點 id（預設是那一場的 time_from）' }, present: { type: 'array', items: S, description: '在場者的 id 或名稱（會加上那一場已記的）' },
       topics: { type: 'array', items: S, description: '這一場的主題：人物、地點、物件、事件的 id 或名稱' }, factIds: { type: 'array', items: S, description: '特別關注的事實' },
