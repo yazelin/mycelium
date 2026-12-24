@@ -9,6 +9,7 @@ import { toUnit, workOf, workChain, workIdOf } from './units.mjs';
 import { checkAudience } from './apply.mjs';
 import { framed, isBelief } from './beliefs.mjs';
 import { whoKnows, knowledgeOf, casebook } from './casebook.mjs';
+import { sceneBrief, openThreads } from './brief.mjs';
 
 // 引用種類的登記表（定義與說明在 refs.mjs）。呈現時依事實的 object_kind 到這張表取顯示名稱。
 export { REF_KINDS };
@@ -78,9 +79,17 @@ export function scoped(isVisible, sc) {
 export function outOfScope(f, sc) {
   return sc?.chain != null && f.work != null && f.work !== '' && !sc.chain.has(f.work);
 }
+// 整批過濾前先記下有更正、取代連結的事實：不在裡面的一定沒被作品範圍的更正影響，不必逐條查。
+// 只在一次查詢內有效（sc 每次查詢新建）；單筆檢查不建這份名單。
+function markTouched(store, sc) {
+  if (sc?.chain == null || sc.touched) return;
+  sc.touched = new Set(all(store, `SELECT fact_id AS id FROM fact_events WHERE kind = 'correct' AND status = 'active'
+    UNION SELECT by_fact FROM fact_events WHERE kind IN ('correct', 'supersede') AND status = 'active' AND by_fact IS NOT NULL`).map((r) => r.id));
+}
 export function corrected(db, f, sc) {
   if (f.corrected_by != null && f.corrected_by !== '') return true;
   if (sc?.chain == null) return false;
+  if (sc.touched && !sc.touched.has(f.id)) return false;
   if (db.prepare("SELECT work FROM fact_events WHERE fact_id = ? AND kind = 'correct' AND status = 'active' AND work IS NOT NULL")
     .all(f.id).some((e) => sc.chain.has(e.work))) return true;
   return overridden(db, f, sc);
@@ -217,11 +226,18 @@ export function objectChainSeen(store, f, audiences, sc = { chain: null }) {
 
 // 輸出前把指向看不到的紀錄的欄位清成 null（只改輸出的副本，不動資料庫）。
 function cleanFact(store, f, isVisible) {
-  const out = { ...f };
   // 說詞與信念的欄位只在用到時才出現，一般事實的輸出跟以前相同
+  if (f.stance === 'fact' && !f.content_only && f.contradicts == null) {
+    const { stance, content_only, contradicts, ...plain } = f;
+    return cleanRefs(store, f, plain, isVisible);
+  }
+  const out = { ...f };
   if (out.stance === 'fact') delete out.stance;
   if (!out.content_only) delete out.content_only;
   if (out.contradicts == null || !wholeSeen(store, get(store, 'SELECT * FROM facts WHERE id = ?', out.contradicts) ?? {}, isVisible)) delete out.contradicts;
+  return cleanRefs(store, f, out, isVisible);
+}
+function cleanRefs(store, f, out, isVisible) {
   if (out.superseded_by) {
     const g = get(store, 'SELECT * FROM facts WHERE id = ?', out.superseded_by);
     if (!g || !shown(store, g, isVisible) || !wholeSeen(store, g, isVisible)) out.superseded_by = null;
@@ -246,6 +262,7 @@ function cleanFact(store, f, isVisible) {
 // subjects：只要這些實體當主體的事實（走主體索引，不掃整個空間）。
 export function visibleFacts(store, space, isVisible, subjects) {
   const sp = spaceRow(store, space);
+  if (!subjects) markTouched(store, isVisible.scope);
   const rows = subjects
     ? all(store, `SELECT * FROM facts WHERE space = ? AND subject_kind = 'entity'
         AND subject_id IN (${subjects.map(() => '?').join(',')})`, space, ...subjects)
@@ -454,7 +471,7 @@ export function quoteNote(store, sp, f, isVisible, at) {
 
 // 以 nameKey 掃文字，找出所有（長度 ≥2 的）別名與正式名稱命中的實體。
 // 單字的名稱、別名只在小說空間、而且呼叫者用 names 指名時比對：拿一個字去掃文字會誤中別的詞。
-function scanNames(store, space, textKey, exactKeys, isVisible) {
+export function scanNames(store, space, textKey, exactKeys, isVisible) {
   const cands = [];
   const story = get(store, 'SELECT kind FROM spaces WHERE id = ?', space)?.kind === 'story';
   for (const e of all(store, 'SELECT id, name FROM entities WHERE space = ? AND name IS NOT NULL', space)) {
@@ -897,6 +914,23 @@ export function authorSourceFacts(store, space) {
     .filter(live).map((f) => ({ id: f.id, sourceRef: JSON.parse(f.source_ref_json) }));
 }
 
+// 等級低的改動結束了較高等級的事實（listReview 的 proposedEndsHigher；scene_brief 只要這一欄，不必算整份審閱清單）。
+function lowerEndsHigher(store, space, isVisible) {
+  const seen = new Map();
+  const ok = (id) => {
+    if (!seen.has(id)) seen.set(id, docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE id = ?', id)).length === 1);
+    return seen.get(id);
+  };
+  return all(store, `SELECT e.id, e.fact_id, e.by_fact FROM fact_events e JOIN facts o ON o.id = e.fact_id LEFT JOIN facts n ON n.id = e.by_fact
+    WHERE e.space = ? AND e.status = 'active' AND e.kind IN ('end', 'supersede') AND o.canon IN ('decided', 'source')
+      AND ((e.kind = 'end' AND e.by_fact IS NULL) OR n.canon = 'proposed') ORDER BY e.hlc, e.id`, space)
+    .filter((e) => ok(e.fact_id) && (e.by_fact == null || ok(e.by_fact)))
+    .map((e) => ({ eventId: e.id, oldFactId: e.fact_id, newFactId: e.by_fact ?? null }));
+}
+export function proposedEnds(store, space, audiences) {
+  return lowerEndsHigher(store, space, strictVisibility(store, audiences, 'proposedEnds'));
+}
+
 // 審閱清單（Task 10，設計 5.5）。audiences 必填（第二輪 I2 的規則：非空、每個都是合法標籤；預設拒絕）。待主線確認：計畫寫 listReview(space)。
 //   relayed：對話轉述的定案（canon = decided、relayed = 1），供作者事後覆核。
 //   proposedEndsHigher：生效的失效、取代事件，新事實是 proposed（或失效沒有 by），舊事實是 decided 或 source；依事件 hlc。
@@ -908,17 +942,8 @@ export function authorSourceFacts(store, space) {
 export function listReview(store, space, { audiences } = {}) {
   spaceRow(store, space);
   const isVisible = strictVisibility(store, audiences, 'listReview');
-  const seen = new Map();
-  const ok = (id) => {
-    if (!seen.has(id)) seen.set(id, docFacts(store, isVisible, all(store, 'SELECT * FROM facts WHERE id = ?', id)).length === 1);
-    return seen.get(id);
-  };
   const relayed = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'decided' AND relayed = 1 ORDER BY id", space));
-  const proposedEndsHigher = all(store, `SELECT e.id, e.fact_id, e.by_fact FROM fact_events e JOIN facts o ON o.id = e.fact_id LEFT JOIN facts n ON n.id = e.by_fact
-    WHERE e.space = ? AND e.status = 'active' AND e.kind IN ('end', 'supersede') AND o.canon IN ('decided', 'source')
-      AND ((e.kind = 'end' AND e.by_fact IS NULL) OR n.canon = 'proposed') ORDER BY e.hlc, e.id`, space)
-    .filter((e) => ok(e.fact_id) && (e.by_fact == null || ok(e.by_fact)))
-    .map((e) => ({ eventId: e.id, oldFactId: e.fact_id, newFactId: e.by_fact ?? null }));
+  const proposedEndsHigher = lowerEndsHigher(store, space, isVisible);
   const unrated = docFacts(store, isVisible, all(store, "SELECT * FROM facts WHERE space = ? AND canon = 'proposed' ORDER BY id", space))
     .filter((f) => f.corrected_by == null || f.corrected_by === ''); // docFacts 已把看不到的更正清成 null
   return { relayed, proposedEndsHigher, unrated, pendingConflicts: listConflicts(store, space, { status: 'pending', audiences }).length,
@@ -941,6 +966,8 @@ export function authorBlockers(store, space, factId) {
 
 export function attachQueries(store) {
   store._warnedChapters ??= new Set();
+  store.sceneBrief = (space, opts) => sceneBrief(memoized(store), space, opts);
+  store.openThreads = (space, opts) => openThreads(memoized(store), space, opts);
   store.whoKnows = (space, opts) => whoKnows(memoized(store), space, opts);
   store.knowledgeOf = (space, opts) => knowledgeOf(memoized(store), space, opts);
   store.casebook = (space, opts) => casebook(memoized(store), space, opts);

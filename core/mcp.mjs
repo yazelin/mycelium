@@ -67,7 +67,7 @@ export const TOOLS = [
     inputSchema: obj({ space, subjectId: S, subject: { type: 'object', description: '主詞的引用：{"kind":"entity"｜"unit","id":"..."}（跟 subjectId 擇一）' },
       predicate: S, objectEntity: S, objectText: S, objectFact: S,
       object: { type: 'object', description: '受詞的引用：{"kind":"entity"｜"unit"｜"time_point"｜"fact","id":"..."}，或 {"kind":"text","text":"..."}（跟 objectEntity、objectText、objectFact 擇一）' },
-      validFrom: { ...S, description: '從什麼時候起成立（必填；主詞是敘事單位時可省）' }, validTo: S,
+      validFrom: { ...S, description: '從什麼時候起成立（必填；主詞或受詞是敘事單位時可省）' }, validTo: S,
       audience: { ...S, description: AUD_WRITE }, sourceEpisode: S, confidence: { type: 'number' }, author: S, supersedes: { type: 'array', items: S },
       canon: { ...S, description: CANON }, work: { ...S, description: WORK_W }, sourceRef: SOURCE_REF, docSync: DOC_SYNC,
       stance: STANCE, contentOnly: CONTENT_ONLY, contradicts: CONTRADICTS },
@@ -76,7 +76,7 @@ export const TOOLS = [
       // 主詞與 validFrom 的必填規則跟以前相同；只有主詞是敘事單位時 validFrom 可省（「某一章揭露某事」沒有故事時間）
       const miss = [];
       if (a.subjectId == null && a.subject == null) miss.push('subjectId');
-      if (a.validFrom == null && a.subject?.kind !== 'unit') miss.push('validFrom');
+      if (a.validFrom == null && a.subject?.kind !== 'unit' && a.object?.kind !== 'unit') miss.push('validFrom');
       if (miss.length) throw new Error(`缺少必填參數：${miss.join('、')}`);
       return st.remember(a.space, a);
     },
@@ -315,6 +315,24 @@ export const TOOLS = [
       noProactive: { ...S, enum: ['exclude', 'include', 'mentioned'], default: 'exclude',
         description: 'exclude 略過不主動提的記憶，include 可供檢視，mentioned 只在這次文字提到時帶出。' } }, ['space', 'audiences']),
     run: (st, a) => st.recall(a.space, a),
+  },
+  {
+    name: 'scene_brief',
+    description: '小說空間：動筆寫一場之前先查。一次給：適用的規則、在場的人的狀態與關係、各人知道或誤信什麼、說過什麼、資訊落差、未收的伏筆（逾期在前）、讀者已經知道的、待審閱。'
+      + '最前面的檢查狀態是「不完整」時先看原因；最後一段寫裁掉幾筆、去哪查。「未記錄」不等於不知道，要用到就先問作者。'
+      + `給 unitId 就從那一場取時間與在場者；沒有單位時給 at、present，另給 beforeUnitId 才查得了伏筆與讀者已知。${AUD_READ}`,
+    inputSchema: obj({ space, unitId: { ...S, description: '要寫的那一場（id 或標題）' }, beforeUnitId: { ...S, description: '寫在哪個敘事單位之前（跟 unitId 擇一）' },
+      at: { ...S, description: '時間點 id（預設是那一場的 time_from）' }, present: { type: 'array', items: S, description: '在場者的 id 或名稱（會加上那一場已記的）' },
+      topics: { type: 'array', items: S, description: '這一場的主題：人物、地點、物件、事件的 id 或名稱' }, factIds: { type: 'array', items: S, description: '特別關注的事實' },
+      audiences, work: { ...S, description: WORK_R }, maxChars: { type: 'integer', description: '摘要字數上限，預設 4000' } }, ['space', 'audiences']),
+    run: (st, a) => st.sceneBrief(a.space, a),
+  },
+  {
+    name: 'open_threads',
+    description: '小說空間：寫到某一場時還沒收的伏筆，逾期的在前。記法：伏筆是 type 為 thread 的實體，用 remember 記「埋於」「收於」（object 是敘事單位）、'
+      + `「預計收於」（敘事單位或時間點）、「棄用」（原因）；改預計就 supersede 或 correct 那一條。${AUD_READ}`,
+    inputSchema: obj({ space, unitId: { ...S, description: '哪一場（id 或標題）' }, audiences, work: { ...S, description: WORK_R } }, ['space', 'unitId', 'audiences']),
+    run: (st, a) => st.openThreads(a.space, a),
   },
   {
     name: 'who_knows',

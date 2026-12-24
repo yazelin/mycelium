@@ -87,6 +87,8 @@ const READ_CALLS = (i) => ({
   findBySource: (s) => s.findBySource('demo', '設定/人物.md', `sha256:${'a'.repeat(64)}`, { audiences: ['public'] }),
   sourceFacts: (s) => s.sourceFacts('demo', { audiences: ['public'] }),
   authorSourceFacts: (s) => s.authorSourceFacts('demo'),
+  sceneBrief: (s) => s.sceneBrief('demo', { present: [i.a], audiences: ['public'] }),
+  openThreads: (s) => s.openThreads('demo', { unitId: 'x', audiences: ['public'] }),
   whoKnows: (s) => s.whoKnows('demo', { factId: i.fact, audiences: ['public'] }),
   knowledgeOf: (s) => s.knowledgeOf('demo', { entityId: i.a, audiences: ['public'] }),
   casebook: (s) => s.casebook('demo', { view: 'statements', audiences: ['public'] }),
