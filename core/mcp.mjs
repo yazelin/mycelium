@@ -414,7 +414,7 @@ export const TOOLS = [
   },
   {
     name: 'case_check',
-    description: '小說空間：把一部作品記下的事對一遍，抓說不通的地方。人物：同時在兩地、死後還有行動、說出自己不知道的事、還沒發生就知道。因果：繞成一圈。'
+    description: '小說空間：把一部作品記下的事對一遍，抓說不通的地方。人物：同時在兩地、同一場的人行蹤對不上、死後還有行動、說出自己不知道的事、還沒發生就知道。因果：繞成一圈。'
       + '讀者：真相揭曉前沒看過線索、線索給了卻沒揭曉、錯誤說法一直沒澄清、證據沒給讀者看過。'
       + `死亡記成人物「死於」（給 validFrom）；線索記成「支持」「反駁」；讀者看到什麼記成敘事單位「揭露」。沒記的不猜。${AUD_READ}`,
     inputSchema: obj({ space, route: ROUTE_R, audiences, work: { ...S, description: WORK_R } }, ['space', 'audiences']),

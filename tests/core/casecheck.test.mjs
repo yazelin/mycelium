@@ -139,3 +139,108 @@ test('兩部以上作品要給作品；社交空間不能用', () => {
   assert.throws(() => k.s.caseCheck('soc', { audiences: P }), /只能用在小說空間/);
   k.s.close();
 });
+
+test('同一件東西同時在兩地抓；搬過去的不抓', () => {
+  const k = kase();
+  const 傘 = k.ent('item', '黑傘');
+  k.add(傘, '在', { objectText: '天井', validFrom: 't1', validTo: 't3' });
+  k.add(傘, '在', { objectText: '書房', validFrom: 't3', validTo: 't5' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(傘, '在', { objectText: '市集', validFrom: 't2', validTo: 't3' });
+  assert.deepEqual(k.kinds(), ['item_two_places']);
+  k.s.close();
+});
+
+test('昏迷：被抬去別處、醒來以後說話不抓；昏迷時說話或得知新的事抓', () => {
+  const k = kase();
+  const X = k.add(k.乙, '下毒於', { objectText: '那壺茶', validFrom: 't2' });
+  k.add(k.丙, '昏迷', { objectText: '叫不醒', validFrom: 't3', validTo: 't6' });
+  k.add(k.丙, '在', { objectText: '醫館', validFrom: 't4' });
+  k.add(k.丙, '說', { objectFact: X, validFrom: 't6' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(k.丙, '說', { objectFact: X, validFrom: 't4' });
+  k.add(k.丙, null, { stance: 'known', objectFact: X, validFrom: 't5' });
+  assert.deepEqual(k.kinds(), ['while_out', 'while_out']);
+  k.s.close();
+});
+
+test('一開始就告訴讀者、後來才有人否認的事，不算缺線索；先聽到謊話才揭曉的照抓', () => {
+  for (const [truthAt, lieAt, want] of [[1, 3, []], [3, 1, ['no_clue']]]) {
+    const k = kase();
+    const X = k.add(k.甲, '交代', { objectText: '留兩碗', validFrom: 't1' });
+    const lie = k.add(k.甲, '交代', { objectText: '今年不吃', validFrom: 't1', stance: 'claim', contradicts: X });
+    k.add(k.乙, '說', { objectFact: lie, validFrom: 't5' });
+    k.show(truthAt, { objectFact: X });
+    k.show(lieAt, { objectFact: lie });
+    assert.deepEqual(k.kinds(), want);
+    k.s.close();
+  }
+});
+
+test('伏筆先埋後收不抓；還沒埋就收抓', () => {
+  for (const [plant, pay, want] of [[1, 3, []], [2, 2, []], [3, 1, ['early_payoff']]]) {
+    const k = kase();
+    const H = k.ent('thread', '那碗粥');
+    k.add(H, '埋於', { object: { kind: 'unit', id: k.U[plant - 1] } });
+    k.add(H, '收於', { object: { kind: 'unit', id: k.U[pay - 1] } });
+    assert.deepEqual(k.kinds(), want);
+    k.s.close();
+  }
+});
+
+test('在場寫成場次的一般事實、規則寫成人物的一般事實：說明該記在哪裡；記對的不抓', () => {
+  const k = kase();
+  const 規 = k.s.upsertEntity('s1', { type: 'rule', name: '不說謊', summary: '甲某從頭到尾不說謊' }).entityId;
+  k.add(規, '適用於', { objectEntity: k.甲, validFrom: 't0' });
+  assert.deepEqual(k.kinds(), []);
+  k.s.remember('s1', { subject: { kind: 'unit', id: k.U[0] }, predicate: '在場', objectEntity: k.甲, ...A });
+  k.add(k.甲, '規則', { objectText: '不說謊', validFrom: 't0' });
+  const r = k.check();
+  assert.deepEqual(r.issues.map((x) => x.kind), ['misfiled', 'misfiled']);
+  assert.match(r.text, /寫進那一場的 present/);
+  assert.match(r.text, /type 是 rule 的實體/);
+  k.s.close();
+});
+
+test('在場名單跟行蹤對不上：抓；在宅子裡的不同房間、沒寫行蹤的不抓', () => {
+  const k = kase();
+  const [宅, 廚, 閣, 城] = ['宅子', '廚房', '閣樓', '城裡'].map((n) => k.ent('place', n));
+  for (const x of [廚, 閣]) k.add(x, '位於', { objectEntity: 宅 });
+  k.s.updateUnit('s1', k.U[0], { present: [k.甲, k.乙, k.丙, k.丁] });
+  k.add(k.甲, '在', { objectEntity: 宅, validFrom: 't4', validTo: 't6' });
+  k.add(k.乙, '在', { objectEntity: 廚, validFrom: 't4', validTo: 't6' });
+  k.add(k.丁, '在', { objectEntity: 城, validFrom: 't4', validTo: 't6' }); // 只寫到城：不比
+  assert.deepEqual(k.kinds(), []);
+  k.s.updateUnit('s1', k.U[0], { present: [k.乙, k.丙] });
+  k.add(k.丙, '在', { objectEntity: 閣, validFrom: 't4', validTo: 't6' });
+  const r = k.check();
+  assert.deepEqual(r.issues.map((x) => x.kind), ['scene_split']);
+  assert.match(r.issues[0].text, /丙某在閣樓/);
+  assert.equal(r.issues[0].factIds.length, 2);
+  k.s.close();
+});
+
+test('證物還沒出現讀者就看到：抓；同一場裡出現的不抓', () => {
+  for (const [n, from, want] of [[1, 't8', ['early_reveal']], [1, 't6', []], [1, 't5', []], [2, 't5', []]]) {
+    const k = kase();
+    const 鞋 = k.ent('item', '鞋印');
+    k.add(鞋, '在', { objectText: '門口', validFrom: from });
+    k.show(n, { objectEntity: 鞋 });
+    assert.deepEqual(k.kinds(), want, `${n} ${from}`);
+    k.s.close();
+  }
+});
+
+test('同一件證據又支持又反駁：抓；兩件證據各說各話不抓。只收不埋：抓', () => {
+  const k = kase();
+  const [傘, 鞋] = ['雨傘', '鞋印'].map((n) => k.ent('item', n));
+  const f = k.add(k.甲, '打破', { objectText: '花瓶', validFrom: 't1' });
+  k.add(傘, '支持', { objectFact: f, validFrom: 't1' });
+  k.add(鞋, '反駁', { objectFact: f, validFrom: 't1' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(傘, '反駁', { objectFact: f, validFrom: 't2' });
+  assert.deepEqual(k.kinds(), ['both_ways']);
+  k.add(k.ent('thread', '那碗粥'), '收於', { object: { kind: 'unit', id: k.U[1] } });
+  assert.deepEqual(k.kinds(), ['no_plant', 'both_ways']);
+  k.s.close();
+});
