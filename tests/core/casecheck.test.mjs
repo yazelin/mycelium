@@ -201,3 +201,46 @@ test('在場寫成場次的一般事實、規則寫成人物的一般事實：�
   assert.match(r.text, /type 是 rule 的實體/);
   k.s.close();
 });
+
+test('在場名單跟行蹤對不上：抓；在宅子裡的不同房間、沒寫行蹤的不抓', () => {
+  const k = kase();
+  const [宅, 廚, 閣, 城] = ['宅子', '廚房', '閣樓', '城裡'].map((n) => k.ent('place', n));
+  for (const x of [廚, 閣]) k.add(x, '位於', { objectEntity: 宅 });
+  k.s.updateUnit('s1', k.U[0], { present: [k.甲, k.乙, k.丙, k.丁] });
+  k.add(k.甲, '在', { objectEntity: 宅, validFrom: 't4', validTo: 't6' });
+  k.add(k.乙, '在', { objectEntity: 廚, validFrom: 't4', validTo: 't6' });
+  k.add(k.丁, '在', { objectEntity: 城, validFrom: 't4', validTo: 't6' }); // 只寫到城：不比
+  assert.deepEqual(k.kinds(), []);
+  k.s.updateUnit('s1', k.U[0], { present: [k.乙, k.丙] });
+  k.add(k.丙, '在', { objectEntity: 閣, validFrom: 't4', validTo: 't6' });
+  const r = k.check();
+  assert.deepEqual(r.issues.map((x) => x.kind), ['scene_split']);
+  assert.match(r.issues[0].text, /丙某在閣樓/);
+  assert.equal(r.issues[0].factIds.length, 2);
+  k.s.close();
+});
+
+test('證物還沒出現讀者就看到：抓；同一場裡出現的不抓', () => {
+  for (const [n, from, want] of [[1, 't8', ['early_reveal']], [1, 't6', []], [1, 't5', []], [2, 't5', []]]) {
+    const k = kase();
+    const 鞋 = k.ent('item', '鞋印');
+    k.add(鞋, '在', { objectText: '門口', validFrom: from });
+    k.show(n, { objectEntity: 鞋 });
+    assert.deepEqual(k.kinds(), want, `${n} ${from}`);
+    k.s.close();
+  }
+});
+
+test('同一件證據又支持又反駁：抓；兩件證據各說各話不抓。只收不埋：抓', () => {
+  const k = kase();
+  const [傘, 鞋] = ['雨傘', '鞋印'].map((n) => k.ent('item', n));
+  const f = k.add(k.甲, '打破', { objectText: '花瓶', validFrom: 't1' });
+  k.add(傘, '支持', { objectFact: f, validFrom: 't1' });
+  k.add(鞋, '反駁', { objectFact: f, validFrom: 't1' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(傘, '反駁', { objectFact: f, validFrom: 't2' });
+  assert.deepEqual(k.kinds(), ['both_ways']);
+  k.add(k.ent('thread', '那碗粥'), '收於', { object: { kind: 'unit', id: k.U[1] } });
+  assert.deepEqual(k.kinds(), ['no_plant', 'both_ways']);
+  k.s.close();
+});
