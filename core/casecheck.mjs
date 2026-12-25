@@ -9,10 +9,12 @@ import { context, versions, PLACE, CAUSE } from './casebook.mjs';
 const get = (store, sql, ...p) => store.db.prepare(sql).get(...p);
 const blank = (v) => v == null || v === '';
 export const DEATH = '死於';
+export const OUT = ['昏迷', '失去意識'];
 export const KINDS = {
-  two_places: '同一個人同時在兩地', after_death: '死了以後還有行動', spoke_unknown: '說出自己當時不知道的事', knew_early: '事情還沒發生就知道',
+  two_places: '同一個人（或同一件東西）同時在兩地', after_death: '死了以後還有行動', while_out: '昏迷的時候還有行動', spoke_unknown: '說出自己當時不知道的事', knew_early: '事情還沒發生就知道',
   cause_loop: '前因後果繞成一圈', no_clue: '真相揭曉了，但沒有記任何線索', late_clue: '真相揭曉前，讀者沒看過任何線索', open_lie: '讀者看過這個錯誤說法，真相一直沒揭曉',
-  unsolved: '線索給了，真相一直沒揭曉', hidden_clue: '證據從來沒給讀者看過',
+  unsolved: '線索給了，真相一直沒揭曉', hidden_clue: '證據從來沒給讀者看過', early_payoff: '伏筆還沒埋就收了',
+  misfiled: '記在查不到的地方，動筆前檢查不會列出來',
 };
 
 export function caseCheck(store, space, { audiences, work } = {}) {
@@ -29,6 +31,8 @@ export function caseCheck(store, space, { audiences, work } = {}) {
   for (const f of c.facts) { const id = c.person(f); if (id != null) { if (!by.has(id)) by.set(id, []); by.get(id).push(f); } }
   const isPerson = (id) => get(store, 'SELECT type FROM entities WHERE id = ?', id)?.type === 'person';
 
+  const isItem = (id) => get(store, 'SELECT type FROM entities WHERE id = ?', id)?.type === 'item';
+
   // ---- 人物的行動 ----
   // 地點的上層（地點實體自己的「在」「位於」）：在廚房也算在宅子裡，不是兩地
   const placeOf = (f) => (f.object_entity ? store.resolve(f.object_entity) : null);
@@ -39,7 +43,7 @@ export function caseCheck(store, space, { audiences, work } = {}) {
     return out;
   };
   for (const [id, fs] of by) {
-    if (!isPerson(id)) continue;
+    if (!isPerson(id) && !isItem(id)) continue;
     const at = fs.filter((f) => isPlace(f) && !blank(f.valid_from));
     at.forEach((a, i) => at.slice(i + 1).forEach((b) => {
       const [x, y] = [placeOf(a), placeOf(b)];
@@ -48,10 +52,17 @@ export function caseCheck(store, space, { audiences, work } = {}) {
       const start = cmpTime(sp, a.valid_from, b.valid_from) >= 0 ? a.valid_from : b.valid_from;
       if (activeAt(sp, a, start) && activeAt(sp, b, start)) add('two_places', [a.id, b.id], `${c.name(id)}在${when(start)}同時在${tx}和${ty}`);
     }));
+    if (!isPerson(id)) continue;
     const death = fs.find((f) => f.predicate === DEATH && (f.stance == null || f.stance === 'fact') && !blank(f.valid_from));
     if (death) {
       for (const f of fs) if (f !== death && after(f.valid_from, death.valid_from) && (isPlace(f) || f.predicate === '說' || isBelief(f.stance))) {
         add('after_death', [f.id, death.id], `${c.name(id)}${when(death.valid_from)}死了，${when(f.valid_from)}還有紀錄：${c.sentence(f)}`);
+      }
+    }
+    // 昏迷：人可以被抬走（在哪裡不算行動），但不會說話，也不會得知新的事
+    for (const o of fs.filter((f) => OUT.includes(f.predicate) && (f.stance == null || f.stance === 'fact') && !blank(f.valid_from))) {
+      for (const f of fs) if (f !== o && !blank(f.valid_from) && activeAt(sp, o, f.valid_from) && (f.predicate === '說' || ['known', 'believed', 'suspects'].includes(f.stance))) {
+        add('while_out', [f.id, o.id], `${c.name(id)}${when(o.valid_from)}昏迷，${when(f.valid_from)}還有紀錄：${c.sentence(f)}`);
       }
     }
     for (const f of fs) {
@@ -120,13 +131,35 @@ export function caseCheck(store, space, { audiences, work } = {}) {
     const shown = mine.map(seenAt).filter(Boolean).sort((a, b) => a.at - b.at)[0] ?? null;
     const told = first.get(id) ?? null;
     const s = `「${c.sentence(c.fact(id))}」`;
-    if (told && !mine.length) add('no_clue', [id], `${s}（${title(told.unit)}揭曉）`, { unitId: told.unit });
+    // 一開始就老實告訴讀者、後來才有人說謊否認的事，不是要靠線索猜的真相
+    const lieAt = [...lies].map((x) => first.get(x)?.at).filter((x) => x != null).sort((a, b) => a - b)[0];
+    const open = told && lieAt != null && told.at < lieAt;
+    if (open) { /* 不用線索 */ } else if (told && !mine.length) add('no_clue', [id], `${s}（${title(told.unit)}揭曉）`, { unitId: told.unit });
     else if (told && (!shown || shown.at >= told.at)) add('late_clue', [id, ...mine.map((f) => f.id)], `${s}（${title(told.unit)}揭曉；${shown ? `線索到${title(shown.unit)}才出現` : '線索沒有給讀者看過'}）`, { unitId: told.unit });
     else if (!told && shown) add('unsolved', [id], `${s}（線索最早在${title(shown.unit)}）`, { unitId: shown.unit });
     const lie = [...lies].find((x) => first.has(x));
     if (!told && lie) add('open_lie', [lie, id], `說法「${c.sentence(c.fact(lie))}」（${title(first.get(lie).unit)}）；真相是${s}`, { unitId: first.get(lie).unit });
   }
   if (first.size) for (const f of proofs) if (!seenAt(f)) add('hidden_clue', [f.id], c.sentence(f));
+
+  // ---- 伏筆先後 ----
+  const marks = new Map();
+  for (const f of real) if (['埋於', '收於'].includes(f.predicate) && f.object_kind === 'unit' && c.person(f) != null) {
+    const p = place(f.object_ref);
+    if (p == null) continue;
+    const m = marks.get(c.person(f)) ?? marks.set(c.person(f), { 埋於: [], 收於: [] }).get(c.person(f));
+    m[f.predicate].push({ p, f });
+  }
+  for (const [id, m] of marks) {
+    const [plant, pay] = [m.埋於, m.收於].map((x) => x.sort((a, b) => a.p - b.p)[0]);
+    if (plant && pay && pay.p < plant.p) add('early_payoff', [pay.f.id, plant.f.id], `「${c.name(id)}」在${title(pay.f.object_ref)}就收了，${title(plant.f.object_ref)}才埋`);
+  }
+
+  // ---- 記了卻不會被讀到的寫法 ----
+  for (const f of real) {
+    if (f.subject_kind === 'unit' && ['在場', '在場者', '出場'].includes(f.predicate)) add('misfiled', [f.id], `${title(f.subject_id)}的「${f.predicate}：${renderObject(store, f, c.isVisible).text}」不會被當成在場的人；請用 update_unit 寫進那一場的 present`);
+    if (f.subject_kind !== 'unit' && ['規則', '紅線', '禁忌'].includes(f.predicate)) add('misfiled', [f.id], `「${c.sentence(f)}」不會列在規則與紅線；請建一個 type 是 rule 的實體，摘要寫規則本文，再用「適用於」指向${c.name(c.person(f)) ?? '它管的人或作品'}`);
+  }
 
   const order = Object.keys(KINDS);
   issues.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));

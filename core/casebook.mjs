@@ -29,7 +29,8 @@ export function context(store, space, { audiences, work, at }, who) {
   c.closings = c.facts.filter((f) => f.subject_kind === 'unit' && f.predicate === CLOSED && f.canon === 'decided');
   c.name = (id) => get(store, 'SELECT name FROM entities WHERE id = ?', store.resolve(id))?.name ?? id;
   c.person = (f) => ((f.subject_kind ?? 'entity') === 'entity' ? store.resolve(f.subject_id) : null);
-  c.sentence = (f) => `${subjectLabel(store, f)}${f.predicate}${renderObject(store, f, isVisible).text}`;
+  // 客體是一段說明（八個字以上的自由文字）時加冒號，不然主詞、謂詞、說明會黏成一句讀不懂的話
+  c.sentence = (f) => { const o = renderObject(store, f, isVisible).text; return `${subjectLabel(store, f)}${f.predicate}${f.object_kind === 'text' && [...o].length >= 8 ? '：' : ''}${o}`; };
   c.note = (f) => quoteNote(store, sp, f, isVisible, c.at);
   c.when = (f) => (blank(f.valid_from) ? '' : `（${timeText(store, sp, f.valid_from)}）`);
   c.review = (f) => (f.needs_review ? '（引用的設定已被更正，待審閱）' : '');

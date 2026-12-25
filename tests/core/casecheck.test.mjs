@@ -139,3 +139,65 @@ test('兩部以上作品要給作品；社交空間不能用', () => {
   assert.throws(() => k.s.caseCheck('soc', { audiences: P }), /只能用在小說空間/);
   k.s.close();
 });
+
+test('同一件東西同時在兩地抓；搬過去的不抓', () => {
+  const k = kase();
+  const 傘 = k.ent('item', '黑傘');
+  k.add(傘, '在', { objectText: '天井', validFrom: 't1', validTo: 't3' });
+  k.add(傘, '在', { objectText: '書房', validFrom: 't3', validTo: 't5' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(傘, '在', { objectText: '市集', validFrom: 't2', validTo: 't3' });
+  assert.deepEqual(k.kinds(), ['two_places']);
+  k.s.close();
+});
+
+test('昏迷：被抬去別處、醒來以後說話不抓；昏迷時說話或得知新的事抓', () => {
+  const k = kase();
+  const X = k.add(k.乙, '下毒於', { objectText: '那壺茶', validFrom: 't2' });
+  k.add(k.丙, '昏迷', { objectText: '叫不醒', validFrom: 't3', validTo: 't6' });
+  k.add(k.丙, '在', { objectText: '醫館', validFrom: 't4' });
+  k.add(k.丙, '說', { objectFact: X, validFrom: 't6' });
+  assert.deepEqual(k.kinds(), []);
+  k.add(k.丙, '說', { objectFact: X, validFrom: 't4' });
+  k.add(k.丙, null, { stance: 'known', objectFact: X, validFrom: 't5' });
+  assert.deepEqual(k.kinds(), ['while_out', 'while_out']);
+  k.s.close();
+});
+
+test('一開始就告訴讀者、後來才有人否認的事，不算缺線索；先聽到謊話才揭曉的照抓', () => {
+  for (const [truthAt, lieAt, want] of [[1, 3, []], [3, 1, ['no_clue']]]) {
+    const k = kase();
+    const X = k.add(k.甲, '交代', { objectText: '留兩碗', validFrom: 't1' });
+    const lie = k.add(k.甲, '交代', { objectText: '今年不吃', validFrom: 't1', stance: 'claim', contradicts: X });
+    k.add(k.乙, '說', { objectFact: lie, validFrom: 't5' });
+    k.show(truthAt, { objectFact: X });
+    k.show(lieAt, { objectFact: lie });
+    assert.deepEqual(k.kinds(), want);
+    k.s.close();
+  }
+});
+
+test('伏筆先埋後收不抓；還沒埋就收抓', () => {
+  for (const [plant, pay, want] of [[1, 3, []], [2, 2, []], [3, 1, ['early_payoff']]]) {
+    const k = kase();
+    const H = k.ent('thread', '那碗粥');
+    k.add(H, '埋於', { object: { kind: 'unit', id: k.U[plant - 1] } });
+    k.add(H, '收於', { object: { kind: 'unit', id: k.U[pay - 1] } });
+    assert.deepEqual(k.kinds(), want);
+    k.s.close();
+  }
+});
+
+test('在場寫成場次的一般事實、規則寫成人物的一般事實：說明該記在哪裡；記對的不抓', () => {
+  const k = kase();
+  const 規 = k.s.upsertEntity('s1', { type: 'rule', name: '不說謊', summary: '甲某從頭到尾不說謊' }).entityId;
+  k.add(規, '適用於', { objectEntity: k.甲, validFrom: 't0' });
+  assert.deepEqual(k.kinds(), []);
+  k.s.remember('s1', { subject: { kind: 'unit', id: k.U[0] }, predicate: '在場', objectEntity: k.甲, ...A });
+  k.add(k.甲, '規則', { objectText: '不說謊', validFrom: 't0' });
+  const r = k.check();
+  assert.deepEqual(r.issues.map((x) => x.kind), ['misfiled', 'misfiled']);
+  assert.match(r.text, /寫進那一場的 present/);
+  assert.match(r.text, /type 是 rule 的實體/);
+  k.s.close();
+});
