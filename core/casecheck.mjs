@@ -11,7 +11,7 @@ const blank = (v) => v == null || v === '';
 export const DEATH = '死於';
 export const OUT = ['昏迷', '失去意識'];
 export const KINDS = {
-  two_places: '同一個人（或同一件東西）同時在兩地', after_death: '死了以後還有行動', while_out: '昏迷的時候還有行動', spoke_unknown: '說出自己當時不知道的事', knew_early: '事情還沒發生就知道',
+  two_places: '同一個人同時在兩地', item_two_places: '同一件物品同時在兩地', after_death: '死了以後還有行動', while_out: '昏迷的時候還有行動', spoke_unknown: '說出自己當時不知道的事', knew_early: '事情還沒發生就知道',
   cause_loop: '前因後果繞成一圈', no_clue: '真相揭曉了，但沒有記任何線索', late_clue: '真相揭曉前，讀者沒看過任何線索', open_lie: '讀者看過這個錯誤說法，真相一直沒揭曉',
   unsolved: '線索給了，真相一直沒揭曉', hidden_clue: '證據從來沒給讀者看過', early_payoff: '伏筆還沒埋就收了',
   misfiled: '記在查不到的地方，動筆前檢查不會列出來',
@@ -50,7 +50,7 @@ export function caseCheck(store, space, { audiences, work } = {}) {
       const [tx, ty] = [a, b].map((f) => renderObject(store, f, c.isVisible).text);
       if (tx === ty || (x && y && (inside(x).has(y) || inside(y).has(x)))) return;
       const start = cmpTime(sp, a.valid_from, b.valid_from) >= 0 ? a.valid_from : b.valid_from;
-      if (activeAt(sp, a, start) && activeAt(sp, b, start)) add('two_places', [a.id, b.id], `${c.name(id)}在${when(start)}同時在${tx}和${ty}`);
+      if (activeAt(sp, a, start) && activeAt(sp, b, start)) add(isItem(id) ? 'item_two_places' : 'two_places', [a.id, b.id], `${c.name(id)}在${when(start)}同時在${tx}和${ty}`);
     }));
     if (!isPerson(id)) continue;
     const death = fs.find((f) => f.predicate === DEATH && (f.stance == null || f.stance === 'fact') && !blank(f.valid_from));

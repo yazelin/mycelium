@@ -147,7 +147,7 @@ test('同一件東西同時在兩地抓；搬過去的不抓', () => {
   k.add(傘, '在', { objectText: '書房', validFrom: 't3', validTo: 't5' });
   assert.deepEqual(k.kinds(), []);
   k.add(傘, '在', { objectText: '市集', validFrom: 't2', validTo: 't3' });
-  assert.deepEqual(k.kinds(), ['two_places']);
+  assert.deepEqual(k.kinds(), ['item_two_places']);
   k.s.close();
 });
 
